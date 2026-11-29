@@ -22,6 +22,11 @@ const {
   matchLocalUsage,
   parseModelVariant,
   groupModelFamilies,
+  toggleMultiSelection,
+  matchesMultiCreators,
+  matchesMultiTiers,
+  pickRepresentativeVariant,
+  findBestCompareModelIds,
 } = await import(
   "data:text/javascript;base64," + Buffer.from(code).toString("base64")
 );
@@ -192,5 +197,76 @@ test("parseModelVariant and groupModelFamilies expose all effort tiers cleanly",
   assert.deepEqual(
     families[0].variants.map((v) => v.parsed.tierKey),
     ["max", "high", "medium", "low"],
+  );
+});
+
+test("multi-select helpers support toggling, multi-creator/tier filtering, and compare winners", () => {
+  assert.deepEqual(toggleMultiSelection(["OpenAI"], "Anthropic"), [
+    "OpenAI",
+    "Anthropic",
+  ]);
+  assert.deepEqual(toggleMultiSelection(["OpenAI", "Anthropic"], "OpenAI"), [
+    "Anthropic",
+  ]);
+
+  assert.equal(matchesMultiCreators("OpenAI", []), true);
+  assert.equal(matchesMultiCreators("OpenAI", ["OpenAI", "DeepSeek"]), true);
+  assert.equal(matchesMultiCreators("Google", ["OpenAI", "DeepSeek"]), false);
+
+  assert.equal(matchesMultiTiers("high", []), true);
+  assert.equal(matchesMultiTiers("high", ["max", "high"]), true);
+  assert.equal(matchesMultiTiers("low", ["max", "high"]), false);
+
+  const [family] = groupModelFamilies(
+    [
+      {
+        id: "m-max",
+        name: "Model X (Max)",
+        slug: "model-x-max",
+        creatorName: "OpenAI",
+        intelligenceIndex: 72.0,
+        priceInput1m: 15,
+        priceOutput1m: 60,
+      },
+      {
+        id: "m-high",
+        name: "Model X (High)",
+        slug: "model-x-high",
+        creatorName: "OpenAI",
+        intelligenceIndex: 68.5,
+        priceInput1m: 5,
+        priceOutput1m: 20,
+      },
+      {
+        id: "m-low",
+        name: "Model X (Low)",
+        slug: "model-x-low",
+        creatorName: "OpenAI",
+        intelligenceIndex: 61.0,
+        priceInput1m: 1,
+        priceOutput1m: 4,
+      },
+    ],
+    "intelligenceIndex",
+  );
+
+  // When both "high" and "low" are selected, representative prefers the higher-scoring matching tier ("high")
+  const rep = pickRepresentativeVariant(family, ["low", "high"], true);
+  assert.equal(rep.model.id, "m-high");
+
+  const models = family.variants.map((v) => v.model);
+  assert.deepEqual(
+    [...findBestCompareModelIds(models, (m) => m.intelligenceIndex, "max")],
+    ["m-max"],
+  );
+  assert.deepEqual(
+    [...findBestCompareModelIds(models, (m) => blendedPrice1m(m), "min")],
+    ["m-low"],
+  );
+  // Fewer than 2 valid values yields no winner highlight
+  assert.equal(
+    findBestCompareModelIds([models[0]], (m) => m.intelligenceIndex, "max")
+      .size,
+    0,
   );
 });

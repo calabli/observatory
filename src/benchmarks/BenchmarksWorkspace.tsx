@@ -6,6 +6,7 @@ import {
   Check,
   Cpu,
   Gauge,
+  GitCompareArrows,
   KeyRound,
   Layers,
   List,
@@ -32,7 +33,12 @@ import {
   getDimensionScore,
   groupModelFamilies,
   matchLocalUsage,
+  matchesMultiCreators,
+  matchesMultiTiers,
   parseModelVariant,
+  pickRepresentativeVariant,
+  shortModelLabel,
+  toggleMultiSelection,
   type BenchmarkDimensionKey,
   type BenchmarkModel,
   type BenchmarkSnapshot,
@@ -46,6 +52,7 @@ import {
   BenchmarkChartsPanel,
   type BenchmarkChartMode,
 } from "./BenchmarkCharts";
+import { ModelComparePanel } from "./ModelComparePanel";
 
 type SortColumn =
   | "score"
@@ -64,8 +71,8 @@ export function BenchmarksWorkspace() {
 
   const [dimension, setDimension] =
     useState<BenchmarkDimensionKey>("intelligenceIndex");
-  const [creatorFilter, setCreatorFilter] = useState<string>("all");
-  const [tierFilter, setTierFilter] = useState<"all" | ModelTierKey>("all");
+  const [selectedCreators, setSelectedCreators] = useState<string[]>([]);
+  const [selectedTiers, setSelectedTiers] = useState<ModelTierKey[]>([]);
   const [viewMode, setViewMode] = useState<TableViewMode>("grouped");
   const [onlyScored, setOnlyScored] = useState<boolean>(true);
   const [onlyLocal, setOnlyLocal] = useState<boolean>(false);
@@ -74,6 +81,9 @@ export function BenchmarksWorkspace() {
   const [sortCol, setSortCol] = useState<SortColumn>("score");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [comparedIds, setComparedIds] = useState<string[]>([]);
+  const [onlyCompared, setOnlyCompared] = useState<boolean>(false);
+  const [compareExpanded, setCompareExpanded] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [keyInput, setKeyInput] = useState<string>("");
   const [tierInput, setTierInput] = useState<"free" | "pro">("free");
@@ -236,35 +246,103 @@ export function BenchmarksWorkspace() {
     return map;
   }, [allFamilies, localMatches]);
 
-  // Top creators by model count under current onlyScored setting
+  const modelById = useMemo(() => {
+    const map = new Map<string, BenchmarkModel>();
+    for (const m of allModels) map.set(m.id, m);
+    return map;
+  }, [allModels]);
+
+  const comparedModels = useMemo(
+    () =>
+      comparedIds
+        .map((id) => modelById.get(id))
+        .filter((m): m is BenchmarkModel => m != null),
+    [comparedIds, modelById],
+  );
+
+  const comparedIdSet = useMemo(
+    () => new Set(comparedModels.map((m) => m.id)),
+    [comparedModels],
+  );
+
+  const onlyComparedActive = onlyCompared && comparedModels.length > 0;
+
+  const toggleCompare = (id: string) => {
+    setComparedIds((cur) => {
+      const next = toggleMultiSelection(cur, id);
+      if (next.length >= 2 && cur.length < 2) {
+        setCompareExpanded(true);
+      } else if (next.length === 0) {
+        setOnlyCompared(false);
+        setCompareExpanded(false);
+      }
+      return next;
+    });
+  };
+
+  const toggleFamilyCompare = (
+    family: ModelFamilyGroup,
+    rep: ModelFamilyVariant,
+  ) => {
+    const familyComparedIds = family.variants
+      .map((v) => v.model.id)
+      .filter((id) => comparedIdSet.has(id));
+    setComparedIds((cur) => {
+      const next =
+        familyComparedIds.length > 0
+          ? cur.filter((id) => !familyComparedIds.includes(id))
+          : [...cur, rep.model.id];
+      if (next.length >= 2 && cur.length < 2) {
+        setCompareExpanded(true);
+      } else if (next.length === 0) {
+        setOnlyCompared(false);
+        setCompareExpanded(false);
+      }
+      return next;
+    });
+  };
+
+  const clearCompared = () => {
+    setComparedIds([]);
+    setOnlyCompared(false);
+    setCompareExpanded(false);
+  };
+
+  // Top creators by model count under current onlyScored setting (always keeping selected creators visible)
   const creatorOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const m of allModels) {
       if (onlyScored && getDimensionScore(m, activeDimKey) == null) continue;
       counts.set(m.creatorName, (counts.get(m.creatorName) ?? 0) + 1);
     }
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 9)
-      .map(([name, count]) => ({ name, count }));
-  }, [allModels, onlyScored, activeDimKey]);
+    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const top = sorted.slice(0, 12);
+    const seen = new Set(top.map(([name]) => name));
+    for (const name of selectedCreators) {
+      if (!seen.has(name)) {
+        top.push([name, counts.get(name) ?? 0]);
+        seen.add(name);
+      }
+    }
+    return top.map(([name, count]) => ({ name, count }));
+  }, [allModels, onlyScored, activeDimKey, selectedCreators]);
 
   // Available effort tiers with counts
   const tierOptions = useMemo(() => {
     const counts = new Map<ModelTierKey, number>();
     for (const m of allModels) {
       if (onlyScored && getDimensionScore(m, activeDimKey) == null) continue;
-      if (creatorFilter !== "all" && m.creatorName !== creatorFilter) continue;
+      if (!matchesMultiCreators(m.creatorName, selectedCreators)) continue;
       const tier = parseModelVariant(m).tierKey;
       counts.set(tier, (counts.get(tier) ?? 0) + 1);
     }
-    return MODEL_TIER_DEFS.filter((d) => (counts.get(d.key) ?? 0) > 0).map(
-      (d) => ({
-        ...d,
-        count: counts.get(d.key) ?? 0,
-      }),
-    );
-  }, [allModels, onlyScored, activeDimKey, creatorFilter]);
+    return MODEL_TIER_DEFS.filter(
+      (d) => (counts.get(d.key) ?? 0) > 0 || selectedTiers.includes(d.key),
+    ).map((d) => ({
+      ...d,
+      count: counts.get(d.key) ?? 0,
+    }));
+  }, [allModels, onlyScored, activeDimKey, selectedCreators, selectedTiers]);
 
   // Global rank map for individual variants on active dimension
   const globalRankMap = useMemo(() => {
@@ -344,20 +422,22 @@ export function BenchmarksWorkspace() {
   // Filtered flat list (used by scatter plot + flat view)
   const filteredModels = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    const list = allModels.filter((m) => {
-      if (onlyScored && getDimensionScore(m, activeDimKey) == null)
-        return false;
-      if (creatorFilter !== "all" && m.creatorName !== creatorFilter)
-        return false;
-      if (tierFilter !== "all" && parseModelVariant(m).tierKey !== tierFilter)
-        return false;
-      if (onlyLocal && !localMatches.has(m.id)) return false;
-      if (q) {
-        const hay = `${m.name} ${m.slug} ${m.creatorName}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const list = onlyComparedActive
+      ? comparedModels
+      : allModels.filter((m) => {
+          if (onlyScored && getDimensionScore(m, activeDimKey) == null)
+            return false;
+          if (!matchesMultiCreators(m.creatorName, selectedCreators))
+            return false;
+          if (!matchesMultiTiers(parseModelVariant(m).tierKey, selectedTiers))
+            return false;
+          if (onlyLocal && !localMatches.has(m.id)) return false;
+          if (q) {
+            const hay = `${m.name} ${m.slug} ${m.creatorName}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
 
     const valOf = (m: BenchmarkModel): number | null => {
       switch (sortCol) {
@@ -391,11 +471,13 @@ export function BenchmarksWorkspace() {
       return a.name.localeCompare(b.name);
     });
   }, [
+    onlyComparedActive,
+    comparedModels,
     allModels,
     onlyScored,
     activeDimKey,
-    creatorFilter,
-    tierFilter,
+    selectedCreators,
+    selectedTiers,
     onlyLocal,
     localMatches,
     searchText,
@@ -406,46 +488,52 @@ export function BenchmarksWorkspace() {
   // Filtered model families (used by grouped view — keeps ALL effort tiers visible per family!)
   const filteredFamilies = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    const list = allFamilies.filter((f) => {
-      if (creatorFilter !== "all" && f.creatorName !== creatorFilter)
-        return false;
-      if (onlyLocal && !familyLocalMatch.has(f.familyKey)) return false;
-      if (tierFilter !== "all") {
-        const matchingTier = f.variants.some(
-          (v) =>
-            v.parsed.tierKey === tierFilter && (!onlyScored || v.score != null),
-        );
-        if (!matchingTier) return false;
-      } else if (onlyScored && f.bestScore == null) {
-        return false;
-      }
-      if (q) {
-        const hay =
-          `${f.familyName} ${f.creatorName} ${f.variants.map((v) => v.model.slug).join(" ")}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const list = onlyComparedActive
+      ? allFamilies.filter((f) =>
+          f.variants.some((v) => comparedIdSet.has(v.model.id)),
+        )
+      : allFamilies.filter((f) => {
+          if (!matchesMultiCreators(f.creatorName, selectedCreators))
+            return false;
+          if (onlyLocal && !familyLocalMatch.has(f.familyKey)) return false;
+          if (selectedTiers.length > 0) {
+            const matchingTier = f.variants.some(
+              (v) =>
+                matchesMultiTiers(v.parsed.tierKey, selectedTiers) &&
+                (!onlyScored || v.score != null),
+            );
+            if (!matchingTier) return false;
+          } else if (onlyScored && f.bestScore == null) {
+            return false;
+          }
+          if (q) {
+            const hay =
+              `${f.familyName} ${f.creatorName} ${f.variants.map((v) => v.model.slug).join(" ")}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
 
     const activeVariantOf = (f: ModelFamilyGroup): ModelFamilyVariant => {
-      if (tierFilter !== "all") {
-        const hit = f.variants.find((v) => v.parsed.tierKey === tierFilter);
-        if (hit) return hit;
+      if (onlyComparedActive) {
+        const picked = f.variants.find((v) => comparedIdSet.has(v.model.id));
+        if (picked) return picked;
       }
-      return f.primary;
+      return pickRepresentativeVariant(f, selectedTiers, onlyScored);
     };
 
     const valOf = (f: ModelFamilyGroup): number | null => {
       const rep = activeVariantOf(f);
+      const useRep = onlyComparedActive || selectedTiers.length > 0;
       switch (sortCol) {
         case "score":
-          return tierFilter !== "all" ? rep.score : f.bestScore;
+          return useRep ? rep.score : f.bestScore;
         case "intelligence":
-          return tierFilter !== "all"
+          return useRep
             ? (rep.model.intelligenceIndex ?? null)
             : f.bestIntelligence;
         case "engineering":
-          return tierFilter !== "all"
+          return useRep
             ? (rep.model.engineeringIndex ?? null)
             : f.bestEngineering;
         case "price":
@@ -473,16 +561,89 @@ export function BenchmarksWorkspace() {
       return a.familyName.localeCompare(b.familyName);
     });
   }, [
+    onlyComparedActive,
+    comparedIdSet,
     allFamilies,
-    creatorFilter,
+    selectedCreators,
     onlyLocal,
     familyLocalMatch,
-    tierFilter,
+    selectedTiers,
     onlyScored,
     searchText,
     sortCol,
     sortDir,
   ]);
+
+  const representativeOfFamily = (f: ModelFamilyGroup): ModelFamilyVariant => {
+    if (onlyComparedActive) {
+      const hit = f.variants.find((v) => comparedIdSet.has(v.model.id));
+      if (hit) return hit;
+    }
+    return pickRepresentativeVariant(f, selectedTiers, onlyScored);
+  };
+
+  const allVisibleGroupedChecked =
+    filteredFamilies.length > 0 &&
+    filteredFamilies.every((f) =>
+      f.variants.some((v) => comparedIdSet.has(v.model.id)),
+    );
+
+  const toggleSelectAllGrouped = () => {
+    if (allVisibleGroupedChecked) {
+      const visibleIds = new Set(
+        filteredFamilies.flatMap((f) => f.variants.map((v) => v.model.id)),
+      );
+      setComparedIds((cur) => {
+        const next = cur.filter((id) => !visibleIds.has(id));
+        if (next.length === 0) {
+          setOnlyCompared(false);
+          setCompareExpanded(false);
+        }
+        return next;
+      });
+    } else {
+      const toAdd = filteredFamilies
+        .filter((f) => !f.variants.some((v) => comparedIdSet.has(v.model.id)))
+        .map((f) => representativeOfFamily(f).model.id);
+      setComparedIds((cur) => {
+        const next = [...new Set([...cur, ...toAdd])];
+        if (next.length >= 2) setCompareExpanded(true);
+        return next;
+      });
+    }
+  };
+
+  const allVisibleFlatChecked =
+    filteredModels.length > 0 &&
+    filteredModels.every((m) => comparedIdSet.has(m.id));
+
+  const toggleSelectAllFlat = () => {
+    if (allVisibleFlatChecked) {
+      const visibleIds = new Set(filteredModels.map((m) => m.id));
+      setComparedIds((cur) => {
+        const next = cur.filter((id) => !visibleIds.has(id));
+        if (next.length === 0) {
+          setOnlyCompared(false);
+          setCompareExpanded(false);
+        }
+        return next;
+      });
+    } else {
+      const toAdd = filteredModels.map((m) => m.id);
+      setComparedIds((cur) => {
+        const next = [...new Set([...cur, ...toAdd])];
+        if (next.length >= 2) setCompareExpanded(true);
+        return next;
+      });
+    }
+  };
+
+  const scoreColumnTitle =
+    selectedTiers.length === 0
+      ? `最高${activeDimDef.shortLabel}`
+      : selectedTiers.length === 1
+        ? `${MODEL_TIER_DEFS.find((d) => d.key === selectedTiers[0])?.label} ${activeDimDef.shortLabel}`
+        : `已选 ${selectedTiers.length} 档 ${activeDimDef.shortLabel}`;
 
   const selectedModel = useMemo(
     () => allModels.find((m) => m.id === selectedId) ?? null,
@@ -807,57 +968,172 @@ export function BenchmarksWorkspace() {
               </div>
             </div>
 
-            {/* Creator Filter Row */}
-            <div className="bm-creator-row">
+            {/* Creator Filter Row (Multi-Select) */}
+            <div
+              className="bm-creator-row"
+              role="group"
+              aria-label="厂商多选筛选"
+            >
               <span className="bm-row-label">厂商</span>
               <button
                 type="button"
-                className={`bm-creator-pill ${creatorFilter === "all" ? "active" : ""}`}
-                onClick={() => setCreatorFilter("all")}
+                aria-pressed={selectedCreators.length === 0}
+                className={`bm-creator-pill ${selectedCreators.length === 0 ? "active" : ""}`}
+                onClick={() => setSelectedCreators([])}
               >
                 全部厂商
               </button>
-              {creatorOptions.map((c) => (
+              {creatorOptions.map((c) => {
+                const isSelected = selectedCreators.includes(c.name);
+                return (
+                  <button
+                    key={c.name}
+                    type="button"
+                    aria-pressed={isSelected}
+                    className={`bm-creator-pill ${isSelected ? "active" : ""}`}
+                    onClick={() =>
+                      setSelectedCreators((cur) =>
+                        toggleMultiSelection(cur, c.name),
+                      )
+                    }
+                  >
+                    {isSelected ? (
+                      <Check size={11} className="bm-pill-check" />
+                    ) : (
+                      <i style={{ background: creatorColor(c.name) }} />
+                    )}
+                    {c.name}
+                    <span>{c.count}</span>
+                  </button>
+                );
+              })}
+              {selectedCreators.length > 0 && (
                 <button
-                  key={c.name}
                   type="button"
-                  className={`bm-creator-pill ${creatorFilter === c.name ? "active" : ""}`}
-                  onClick={() =>
-                    setCreatorFilter((cur) => (cur === c.name ? "all" : c.name))
-                  }
+                  className="bm-creator-pill bm-clear-filter-pill"
+                  onClick={() => setSelectedCreators([])}
                 >
-                  <i style={{ background: creatorColor(c.name) }} />
-                  {c.name}
-                  <span>{c.count}</span>
+                  <X size={11} />
+                  清空 ({selectedCreators.length})
                 </button>
-              ))}
+              )}
             </div>
 
-            {/* Effort / Reasoning Tier Filter Row */}
-            <div className="bm-creator-row">
+            {/* Effort / Reasoning Tier Filter Row (Multi-Select) */}
+            <div
+              className="bm-creator-row"
+              role="group"
+              aria-label="等级多选筛选"
+            >
               <span className="bm-row-label">等级</span>
               <button
                 type="button"
-                className={`bm-creator-pill ${tierFilter === "all" ? "active" : ""}`}
-                onClick={() => setTierFilter("all")}
+                aria-pressed={selectedTiers.length === 0}
+                className={`bm-creator-pill ${selectedTiers.length === 0 ? "active" : ""}`}
+                onClick={() => setSelectedTiers([])}
               >
                 全部等级
               </button>
-              {tierOptions.map((t) => (
+              {tierOptions.map((t) => {
+                const isSelected = selectedTiers.includes(t.key);
+                return (
+                  <button
+                    key={t.key}
+                    type="button"
+                    aria-pressed={isSelected}
+                    className={`bm-creator-pill bm-tier-filter-pill tier-${t.key} ${isSelected ? "active" : ""}`}
+                    onClick={() =>
+                      setSelectedTiers((cur) =>
+                        toggleMultiSelection(cur, t.key),
+                      )
+                    }
+                  >
+                    {isSelected && (
+                      <Check size={11} className="bm-pill-check" />
+                    )}
+                    {t.label}
+                    <span>{t.count}</span>
+                  </button>
+                );
+              })}
+              {selectedTiers.length > 0 && (
                 <button
-                  key={t.key}
                   type="button"
-                  className={`bm-creator-pill bm-tier-filter-pill tier-${t.key} ${tierFilter === t.key ? "active" : ""}`}
-                  onClick={() =>
-                    setTierFilter((cur) => (cur === t.key ? "all" : t.key))
-                  }
+                  className="bm-creator-pill bm-clear-filter-pill"
+                  onClick={() => setSelectedTiers([])}
                 >
-                  {t.label}
-                  <span>{t.count}</span>
+                  <X size={11} />
+                  清空 ({selectedTiers.length})
                 </button>
-              ))}
+              )}
             </div>
           </div>
+
+          {/* Multi-Selected Models Compare Bar */}
+          {comparedModels.length > 0 && (
+            <div
+              className="bm-compare-bar"
+              role="region"
+              aria-label="已选模型对比栏"
+            >
+              <div className="bm-compare-bar-left">
+                <span className="bm-compare-bar-label">
+                  <GitCompareArrows size={13} />
+                  已选 {comparedModels.length} 个模型
+                </span>
+                <div className="bm-compare-chips">
+                  {comparedModels.map((m) => (
+                    <span key={m.id} className="bm-compare-chip">
+                      <i style={{ background: creatorColor(m.creatorName) }} />
+                      <button
+                        type="button"
+                        className="bm-compare-chip-name"
+                        onClick={() => setSelectedId(m.id)}
+                        title={`查看 ${m.name} 详情`}
+                      >
+                        {shortModelLabel(m)}
+                      </button>
+                      <button
+                        type="button"
+                        className="bm-compare-chip-x"
+                        aria-label={`移除 ${m.name}`}
+                        onClick={() => toggleCompare(m.id)}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div className="bm-compare-bar-actions">
+                <button
+                  type="button"
+                  aria-pressed={onlyComparedActive}
+                  className={`bm-chip-toggle bm-only-compared-btn ${onlyComparedActive ? "active" : ""}`}
+                  onClick={() => setOnlyCompared((v) => !v)}
+                >
+                  仅看已选 ({comparedModels.length})
+                </button>
+                {comparedModels.length >= 2 && (
+                  <button
+                    type="button"
+                    className={`bm-chip-toggle ${compareExpanded ? "active" : ""}`}
+                    onClick={() => setCompareExpanded((v) => !v)}
+                  >
+                    <GitCompareArrows size={12} />
+                    {compareExpanded ? "收起对比" : "展开对比"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bm-chip-toggle"
+                  onClick={clearCompared}
+                >
+                  清空已选
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Official Bar Chart & Pareto Scatter Plot */}
           <BenchmarkChartsPanel
@@ -870,8 +1146,25 @@ export function BenchmarksWorkspace() {
             onSelectModel={(id) =>
               setSelectedId((cur) => (cur === id ? null : id))
             }
+            comparedIds={comparedIdSet}
+            onToggleCompare={toggleCompare}
+            onlyCompared={onlyComparedActive}
             localMatches={localMatches}
           />
+
+          {/* Side-by-Side Multi-Model Comparison Panel */}
+          {compareExpanded && comparedModels.length >= 2 && (
+            <ModelComparePanel
+              models={comparedModels}
+              activeDimKey={activeDimKey}
+              globalRankMap={globalRankMap}
+              localMatches={localMatches}
+              onSelectModel={(id) => setSelectedId(id)}
+              onRemoveModel={toggleCompare}
+              onClearAll={clearCompared}
+              onCollapse={() => setCompareExpanded(false)}
+            />
+          )}
 
           {/* Selected Model Detail Card */}
           {selectedModel && (
@@ -882,6 +1175,9 @@ export function BenchmarksWorkspace() {
               activeDimKey={activeDimKey}
               activeDimLabel={activeDimDef.shortLabel}
               localMatch={localMatches.get(selectedModel.id) ?? null}
+              isCompared={comparedIdSet.has(selectedModel.id)}
+              comparedIds={comparedIdSet}
+              onToggleCompare={toggleCompare}
               onSelectSibling={(id) => setSelectedId(id)}
               onClose={() => setSelectedId(null)}
             />
@@ -901,8 +1197,8 @@ export function BenchmarksWorkspace() {
                 </h3>
                 <span className="bm-table-hint">
                   {viewMode === "grouped"
-                    ? "点击任意等级胶囊（Max / Xhigh / High / Medium / Low 等）查看该等级详细指标与全等级对比"
-                    : "每行对应一个独立推理等级，点击行查看全维度画像与同模型全等级对比"}
+                    ? "勾选左侧复选框（或按住 Cmd/Ctrl 点击等级胶囊）可多选对比；点击行或胶囊查看详情"
+                    : "勾选左侧复选框可多选对比多个等级变体，点击行查看全维度画像"}
                 </span>
               </div>
 
@@ -934,15 +1230,12 @@ export function BenchmarksWorkspace() {
                   </div>
                 ) : (
                   filteredFamilies.slice(0, 80).map((f) => {
-                    const rep =
-                      (tierFilter !== "all"
-                        ? f.variants.find(
-                            (v) => v.parsed.tierKey === tierFilter,
-                          )
-                        : null) ?? f.primary;
+                    const rep = representativeOfFamily(f);
                     const rank = familyRankMap.get(f.familyKey);
                     const score =
-                      tierFilter !== "all" ? rep.score : f.bestScore;
+                      onlyComparedActive || selectedTiers.length > 0
+                        ? rep.score
+                        : f.bestScore;
                     const tps = effectiveTps(rep.model);
                     const pct =
                       score != null
@@ -954,10 +1247,13 @@ export function BenchmarksWorkspace() {
                     const isFamilySelected = f.variants.some(
                       (v) => v.model.id === selectedId,
                     );
+                    const isFamilyCompared = f.variants.some((v) =>
+                      comparedIdSet.has(v.model.id),
+                    );
                     return (
                       <div
                         key={`mb-${f.familyKey}`}
-                        className={`bm-mobile-card${isFamilySelected ? " selected" : ""}`}
+                        className={`bm-mobile-card${isFamilySelected ? " selected" : ""}${isFamilyCompared ? " compared" : ""}`}
                         onClick={() =>
                           setSelectedId((cur) =>
                             cur === rep.model.id ? null : rep.model.id,
@@ -966,6 +1262,18 @@ export function BenchmarksWorkspace() {
                       >
                         <div className="bm-mobile-card-head">
                           <div className="bm-mobile-card-title">
+                            <button
+                              type="button"
+                              className={`bm-row-check-btn ${isFamilyCompared ? "checked" : ""}`}
+                              aria-label={`选择对比 ${f.familyName}`}
+                              aria-pressed={isFamilyCompared}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleFamilyCompare(f, rep);
+                              }}
+                            >
+                              {isFamilyCompared && <Check size={11} />}
+                            </button>
                             {rank != null && (
                               <span
                                 className={`bm-rank-num ${rank <= 3 ? `top-${rank}` : ""}`}
@@ -1028,18 +1336,27 @@ export function BenchmarksWorkspace() {
                 <table className="bm-table bm-table-grouped">
                   <thead>
                     <tr>
+                      <th className="col-check">
+                        <input
+                          type="checkbox"
+                          className="bm-checkbox"
+                          aria-label="全选或清空当前模型列表"
+                          checked={allVisibleGroupedChecked}
+                          disabled={filteredFamilies.length === 0}
+                          onChange={toggleSelectAllGrouped}
+                        />
+                      </th>
                       <th className="col-rank">#</th>
                       <th className="col-model">模型 / 厂商</th>
-                      <th className="col-tiers">全部等级（点击切换详情）</th>
+                      <th className="col-tiers">
+                        全部等级（点击详情 · Cmd/Ctrl 多选）
+                      </th>
                       <th
                         className="col-num sortable"
                         onClick={() => toggleSort("score")}
                       >
                         <span>
-                          {tierFilter === "all"
-                            ? `最高${activeDimDef.shortLabel}`
-                            : `${MODEL_TIER_DEFS.find((d) => d.key === tierFilter)?.label} ${activeDimDef.shortLabel}`}{" "}
-                          {renderSortIcon("score")}
+                          {scoreColumnTitle} {renderSortIcon("score")}
                         </span>
                       </th>
                       <th
@@ -1073,25 +1390,25 @@ export function BenchmarksWorkspace() {
                   <tbody>
                     {filteredFamilies.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="bm-table-empty">
+                        <td colSpan={9} className="bm-table-empty">
                           没有符合当前筛选条件的模型。
                         </td>
                       </tr>
                     ) : (
                       filteredFamilies.map((f) => {
-                        const rep =
-                          (tierFilter !== "all"
-                            ? f.variants.find(
-                                (v) => v.parsed.tierKey === tierFilter,
-                              )
-                            : null) ?? f.primary;
+                        const rep = representativeOfFamily(f);
                         const rank = familyRankMap.get(f.familyKey);
                         const local = familyLocalMatch.get(f.familyKey);
                         const score =
-                          tierFilter !== "all" ? rep.score : f.bestScore;
+                          onlyComparedActive || selectedTiers.length > 0
+                            ? rep.score
+                            : f.bestScore;
                         const tps = effectiveTps(rep.model);
                         const isFamilySelected = f.variants.some(
                           (v) => v.model.id === selectedId,
+                        );
+                        const isFamilyCompared = f.variants.some((v) =>
+                          comparedIdSet.has(v.model.id),
                         );
                         const pct =
                           score != null
@@ -1104,13 +1421,25 @@ export function BenchmarksWorkspace() {
                         return (
                           <tr
                             key={f.familyKey}
-                            className={`${isFamilySelected ? "selected" : ""} ${local ? "has-local" : ""}`}
+                            className={`${isFamilySelected ? "selected" : ""} ${isFamilyCompared ? "compared" : ""} ${local ? "has-local" : ""}`}
                             onClick={() =>
                               setSelectedId((cur) =>
                                 cur === rep.model.id ? null : rep.model.id,
                               )
                             }
                           >
+                            <td
+                              className="col-check"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                className="bm-checkbox"
+                                aria-label={`选择对比 ${f.familyName}`}
+                                checked={isFamilyCompared}
+                                onChange={() => toggleFamilyCompare(f, rep)}
+                              />
+                            </td>
                             <td className="col-rank">
                               {rank != null ? (
                                 <span
@@ -1152,23 +1481,41 @@ export function BenchmarksWorkspace() {
                               <div className="bm-tier-chips">
                                 {f.variants.map((v) => {
                                   const isPicked = v.model.id === selectedId;
+                                  const isChipCompared = comparedIdSet.has(
+                                    v.model.id,
+                                  );
                                   const isFiltered =
-                                    tierFilter !== "all" &&
-                                    v.parsed.tierKey === tierFilter;
+                                    selectedTiers.length > 0 &&
+                                    selectedTiers.includes(v.parsed.tierKey);
                                   return (
                                     <button
                                       key={v.model.id}
                                       type="button"
-                                      className={`bm-tier-chip tier-${v.parsed.tierKey} ${v.score == null ? "unscored" : ""} ${isPicked ? "active" : ""} ${isFiltered ? "highlighted" : ""}`}
-                                      title={`${v.model.name} · ${activeDimDef.shortLabel}: ${formatScore(v.score)} · 速度: ${formatTps(effectiveTps(v.model))}`}
-                                      onClick={() =>
+                                      className={`bm-tier-chip tier-${v.parsed.tierKey} ${v.score == null ? "unscored" : ""} ${isPicked ? "active" : ""} ${isChipCompared ? "compared" : ""} ${isFiltered ? "highlighted" : ""}`}
+                                      title={`${v.model.name} · ${activeDimDef.shortLabel}: ${formatScore(v.score)} · 速度: ${formatTps(effectiveTps(v.model))}（按住 Cmd/Ctrl 点击加入对比）`}
+                                      onClick={(e) => {
+                                        if (
+                                          e.metaKey ||
+                                          e.ctrlKey ||
+                                          e.shiftKey
+                                        ) {
+                                          e.preventDefault();
+                                          toggleCompare(v.model.id);
+                                          return;
+                                        }
                                         setSelectedId((cur) =>
                                           cur === v.model.id
                                             ? null
                                             : v.model.id,
-                                        )
-                                      }
+                                        );
+                                      }}
                                     >
+                                      {isChipCompared && (
+                                        <Check
+                                          size={10}
+                                          className="bm-pill-check"
+                                        />
+                                      )}
                                       <em>{v.parsed.tierLabel}</em>
                                       <b>{formatScore(v.score)}</b>
                                     </button>
@@ -1235,6 +1582,16 @@ export function BenchmarksWorkspace() {
                 <table className="bm-table">
                   <thead>
                     <tr>
+                      <th className="col-check">
+                        <input
+                          type="checkbox"
+                          className="bm-checkbox"
+                          aria-label="全选或清空当前变体列表"
+                          checked={allVisibleFlatChecked}
+                          disabled={filteredModels.length === 0}
+                          onChange={toggleSelectAllFlat}
+                        />
+                      </th>
                       <th className="col-rank">#</th>
                       <th className="col-model">模型 / 等级 / 厂商</th>
                       <th
@@ -1298,7 +1655,7 @@ export function BenchmarksWorkspace() {
                   <tbody>
                     {filteredModels.length === 0 ? (
                       <tr>
-                        <td colSpan={10} className="bm-table-empty">
+                        <td colSpan={11} className="bm-table-empty">
                           没有符合当前筛选条件的模型。
                         </td>
                       </tr>
@@ -1311,6 +1668,7 @@ export function BenchmarksWorkspace() {
                         const tps = effectiveTps(m);
                         const ttft = effectiveTtftS(m);
                         const isSelected = m.id === selectedId;
+                        const isCompared = comparedIdSet.has(m.id);
                         const pct =
                           score != null
                             ? Math.max(
@@ -1321,13 +1679,25 @@ export function BenchmarksWorkspace() {
                         return (
                           <tr
                             key={m.id}
-                            className={`${isSelected ? "selected" : ""} ${local ? "has-local" : ""}`}
+                            className={`${isSelected ? "selected" : ""} ${isCompared ? "compared" : ""} ${local ? "has-local" : ""}`}
                             onClick={() =>
                               setSelectedId((cur) =>
                                 cur === m.id ? null : m.id,
                               )
                             }
                           >
+                            <td
+                              className="col-check"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                className="bm-checkbox"
+                                aria-label={`选择对比 ${m.name}`}
+                                checked={isCompared}
+                                onChange={() => toggleCompare(m.id)}
+                              />
+                            </td>
                             <td className="col-rank">
                               {rank != null ? (
                                 <span
@@ -1455,6 +1825,9 @@ function ModelDetailPanel({
   activeDimKey,
   activeDimLabel,
   localMatch,
+  isCompared,
+  comparedIds,
+  onToggleCompare,
   onSelectSibling,
   onClose,
 }: {
@@ -1464,6 +1837,9 @@ function ModelDetailPanel({
   activeDimKey: BenchmarkDimensionKey;
   activeDimLabel: string;
   localMatch: LocalModelMatch | null;
+  isCompared: boolean;
+  comparedIds: ReadonlySet<string>;
+  onToggleCompare: (id: string) => void;
   onSelectSibling: (id: string) => void;
   onClose: () => void;
 }) {
@@ -1507,15 +1883,26 @@ function ModelDetailPanel({
             {model.releaseDate ? ` · 发布于 ${model.releaseDate}` : ""}
           </p>
         </div>
-        <button
-          type="button"
-          className="markets-drawer-close labeled"
-          onClick={onClose}
-          title="关闭详情"
-        >
-          <X size={13} />
-          <span>关闭</span>
-        </button>
+        <div className="bm-detail-head-actions">
+          <button
+            type="button"
+            className={`bm-chip-toggle ${isCompared ? "active" : ""}`}
+            aria-pressed={isCompared}
+            onClick={() => onToggleCompare(model.id)}
+          >
+            {isCompared ? <Check size={12} /> : <GitCompareArrows size={12} />}
+            {isCompared ? "已加入对比" : "加入对比"}
+          </button>
+          <button
+            type="button"
+            className="markets-drawer-close labeled"
+            onClick={onClose}
+            title="关闭详情"
+          >
+            <X size={13} />
+            <span>关闭</span>
+          </button>
+        </div>
       </div>
 
       {/* Sibling Effort Tiers Comparison Table */}
@@ -1523,13 +1910,15 @@ function ModelDetailPanel({
         <div className="bm-siblings-box">
           <div className="bm-siblings-head">
             <h4>
-              同模型全等级横向对比（共 {siblings.length} 个等级 · 点击行切换）
+              同模型全等级横向对比（共 {siblings.length} 个等级 ·
+              点击行切换，勾选可跨模型对比）
             </h4>
           </div>
           <div className="bm-table-scroll">
             <table className="bm-siblings-table">
               <thead>
                 <tr>
+                  <th className="col-check">对比</th>
                   <th>推理等级</th>
                   <th className="col-num">综合智力</th>
                   <th className="col-num">工程</th>
@@ -1547,12 +1936,25 @@ function ModelDetailPanel({
               <tbody>
                 {siblings.map((s) => {
                   const isCurrent = s.model.id === model.id;
+                  const siblingCompared = comparedIds.has(s.model.id);
                   return (
                     <tr
                       key={s.model.id}
-                      className={isCurrent ? "current" : ""}
+                      className={`${isCurrent ? "current" : ""} ${siblingCompared ? "compared" : ""}`}
                       onClick={() => onSelectSibling(s.model.id)}
                     >
+                      <td
+                        className="col-check"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          className="bm-checkbox"
+                          aria-label={`选择对比 ${s.model.name}`}
+                          checked={siblingCompared}
+                          onChange={() => onToggleCompare(s.model.id)}
+                        />
+                      </td>
                       <td>
                         <span
                           className={`bm-tier-badge tier-${s.parsed.tierKey}`}

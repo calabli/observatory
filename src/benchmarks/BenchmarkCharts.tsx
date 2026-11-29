@@ -28,6 +28,9 @@ interface BenchmarkChartProps {
   onChangeChartMode: (mode: BenchmarkChartMode) => void;
   selectedId: string | null;
   onSelectModel: (id: string) => void;
+  comparedIds?: ReadonlySet<string>;
+  onToggleCompare?: (id: string) => void;
+  onlyCompared?: boolean;
   localMatches: Map<string, LocalModelMatch>;
 }
 
@@ -60,10 +63,14 @@ export function BenchmarkChartsPanel({
   onChangeChartMode,
   selectedId,
   onSelectModel,
+  comparedIds,
+  onToggleCompare,
+  onlyCompared = false,
   localMatches,
 }: BenchmarkChartProps) {
   const [chartLimit, setChartLimit] = useState<BarLimitOption>(20);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const comparedCount = comparedIds?.size ?? 0;
 
   return (
     <section className="panel bm-chart-panel">
@@ -73,11 +80,16 @@ export function BenchmarkChartsPanel({
             {chartMode === "bar"
               ? `${dimensionLabel}排行柱形图`
               : `${dimensionLabel} × ${chartMode === "price" ? "综合单价（对数轴）" : "输出速度（tok/s）"}`}
+            {onlyCompared && comparedCount > 0 && (
+              <span className="bm-chart-scope-badge">
+                仅看已选 {comparedCount} 项
+              </span>
+            )}
           </h3>
           <p className="bm-chart-sub">
             {chartMode === "bar"
-              ? "官网同款柱形排行：悬停柱子同步高亮同模型全部等级，绿点代表本机已用"
-              : `虚线为帕累托前沿（${chartMode === "price" ? "越靠左上性价比越高" : "越靠右上又快又强"}），悬停自动连线展示同模型各等级`}
+              ? "悬停柱子高亮同模型全部等级，绿点代表本机已用；按住 Cmd/Ctrl 点击可快捷加入多选对比"
+              : `虚线为帕累托前沿（${chartMode === "price" ? "越靠左上性价比越高" : "越靠右上又快又强"}），按住 Cmd/Ctrl 点击散点可多选对比`}
           </p>
         </div>
         <div className="bm-chart-controls">
@@ -130,11 +142,13 @@ export function BenchmarkChartsPanel({
           models={models}
           dimension={dimension}
           dimensionLabel={dimensionLabel}
-          limit={chartLimit}
+          limit={onlyCompared ? 0 : chartLimit}
           hoveredId={hoveredId}
           onHover={setHoveredId}
           selectedId={selectedId}
           onSelectModel={onSelectModel}
+          comparedIds={comparedIds}
+          onToggleCompare={onToggleCompare}
           localMatches={localMatches}
         />
       ) : (
@@ -143,11 +157,13 @@ export function BenchmarkChartsPanel({
           dimension={dimension}
           dimensionLabel={dimensionLabel}
           axisMode={chartMode}
-          limit={chartLimit}
+          limit={onlyCompared ? 0 : chartLimit}
           hoveredId={hoveredId}
           onHover={setHoveredId}
           selectedId={selectedId}
           onSelectModel={onSelectModel}
+          comparedIds={comparedIds}
+          onToggleCompare={onToggleCompare}
           localMatches={localMatches}
         />
       )}
@@ -164,6 +180,8 @@ function OfficialBarChart({
   onHover,
   selectedId,
   onSelectModel,
+  comparedIds,
+  onToggleCompare,
   localMatches,
 }: {
   models: BenchmarkModel[];
@@ -174,6 +192,8 @@ function OfficialBarChart({
   onHover: (id: string | null) => void;
   selectedId: string | null;
   onSelectModel: (id: string) => void;
+  comparedIds?: ReadonlySet<string>;
+  onToggleCompare?: (id: string) => void;
   localMatches: Map<string, LocalModelMatch>;
 }) {
   const { bars, maxY, yTicks, creatorLegend, totalScored } = useMemo(() => {
@@ -325,20 +345,37 @@ function OfficialBarChart({
             const top = yPos(b.score);
             const h = Math.max(2, padT + chartH - top);
             const isSelected = b.model.id === selectedId;
+            const isCompared = comparedIds?.has(b.model.id) ?? false;
             const isHovered = b.model.id === hoveredId;
             const isSameFamily =
               focusFamilyKey != null && b.familyKey === focusFamilyKey;
+            const hasCompareHighlight = (comparedIds?.size ?? 0) > 0;
             const dimmed =
-              focusFamilyKey != null && !isSameFamily && !isSelected;
+              focusFamilyKey != null
+                ? !isSameFamily && !isSelected && !isCompared
+                : hasCompareHighlight &&
+                  !isCompared &&
+                  !isSelected &&
+                  !isHovered;
 
             return (
               <g
                 key={b.model.id}
                 className="bm-bar-col"
-                style={{ opacity: dimmed ? 0.34 : 1 }}
+                style={{ opacity: dimmed ? 0.36 : 1 }}
                 onMouseEnter={() => onHover(b.model.id)}
                 onMouseLeave={() => onHover(null)}
-                onClick={() => onSelectModel(b.model.id)}
+                onClick={(e) => {
+                  if (
+                    (e.metaKey || e.ctrlKey || e.shiftKey) &&
+                    onToggleCompare
+                  ) {
+                    e.preventDefault();
+                    onToggleCompare(b.model.id);
+                    return;
+                  }
+                  onSelectModel(b.model.id);
+                }}
               >
                 {/* Invisible wider hit target for smooth hover */}
                 <rect
@@ -359,16 +396,22 @@ function OfficialBarChart({
                   ry={4}
                   fill={b.color}
                   fillOpacity={
-                    isSelected || isHovered || isSameFamily ? 1 : 0.88
+                    isSelected || isCompared || isHovered || isSameFamily
+                      ? 1
+                      : 0.88
                   }
                   stroke={
-                    isSelected || isHovered
-                      ? "var(--text)"
-                      : isSameFamily
-                        ? b.color
-                        : "none"
+                    isCompared
+                      ? "var(--accent)"
+                      : isSelected || isHovered
+                        ? "var(--text)"
+                        : isSameFamily
+                          ? b.color
+                          : "none"
                   }
-                  strokeWidth={isSelected || isHovered ? 1.8 : 0}
+                  strokeWidth={
+                    isCompared ? 2.2 : isSelected || isHovered ? 1.8 : 0
+                  }
                 />
 
                 {/* Score value right above bar */}
@@ -376,16 +419,26 @@ function OfficialBarChart({
                   x={cx}
                   y={top - 6}
                   textAnchor="middle"
-                  className={`bm-bar-val ${isSelected || isHovered || isSameFamily ? "active" : ""}`}
+                  className={`bm-bar-val ${isSelected || isCompared || isHovered || isSameFamily ? "active" : ""}`}
                 >
                   {formatScore(b.score)}
                 </text>
 
+                {/* Compared selection diamond marker above score */}
+                {isCompared && (
+                  <polygon
+                    points={`${cx},${top - 24} ${cx + 4},${top - 20} ${cx},${top - 16} ${cx - 4},${top - 20}`}
+                    fill="var(--accent)"
+                    stroke="var(--surface)"
+                    strokeWidth={1}
+                  />
+                )}
+
                 {/* Local-used emerald indicator dot above score */}
                 {b.isLocal && (
                   <circle
-                    cx={cx}
-                    cy={top - 18}
+                    cx={isCompared ? cx + 8 : cx}
+                    cy={top - 19}
                     r={3.2}
                     fill="#10b981"
                     stroke="var(--surface)"
@@ -401,7 +454,7 @@ function OfficialBarChart({
                     x={0}
                     y={0}
                     textAnchor="end"
-                    className={`bm-bar-xlabel ${isSelected || isHovered || isSameFamily ? "active" : ""}`}
+                    className={`bm-bar-xlabel ${isSelected || isCompared || isHovered || isSameFamily ? "active" : ""}`}
                   >
                     {b.label}
                   </text>
@@ -425,6 +478,12 @@ function OfficialBarChart({
             <i style={{ background: "#10b981" }} />
             本机已用
           </span>
+          {(comparedIds?.size ?? 0) > 0 && (
+            <span className="bm-legend-item bm-legend-compared">
+              <i style={{ background: "var(--accent)" }} />
+              已选对比 ({comparedIds?.size})
+            </span>
+          )}
           <span className="bm-legend-count">
             展示 {bars.length} / {totalScored} 个有评分变体
           </span>
@@ -473,6 +532,8 @@ function ScatterPlot({
   onHover,
   selectedId,
   onSelectModel,
+  comparedIds,
+  onToggleCompare,
   localMatches,
 }: {
   models: BenchmarkModel[];
@@ -484,6 +545,8 @@ function ScatterPlot({
   onHover: (id: string | null) => void;
   selectedId: string | null;
   onSelectModel: (id: string) => void;
+  comparedIds?: ReadonlySet<string>;
+  onToggleCompare?: (id: string) => void;
   localMatches: Map<string, LocalModelMatch>;
 }) {
   const {
@@ -643,7 +706,16 @@ function ScatterPlot({
   }, [activePoint, points]);
 
   const paretoLabels = useMemo(() => {
-    const candidates = points.filter((p) => p.isPareto);
+    const comparedPoints = comparedIds?.size
+      ? points.filter((p) => comparedIds.has(p.id))
+      : [];
+    const candidates =
+      comparedPoints.length > 0
+        ? [
+            ...comparedPoints,
+            ...points.filter((p) => p.isPareto && !comparedIds?.has(p.id)),
+          ]
+        : points.filter((p) => p.isPareto);
     const kept: PlotItem[] = [];
     for (const p of candidates) {
       const collides = kept.some(
@@ -652,7 +724,7 @@ function ScatterPlot({
       if (!collides) kept.push(p);
     }
     return kept;
-  }, [points]);
+  }, [points, comparedIds]);
 
   if (points.length === 0) {
     return (
@@ -737,25 +809,54 @@ function ScatterPlot({
 
         {points.map((p) => {
           const isSelected = p.id === selectedId;
+          const isCompared = comparedIds?.has(p.id) ?? false;
           const isHovered = p.id === hoveredId;
           const isSibling = siblingCurve.siblings.some((s) => s.id === p.id);
+          const hasCompareHighlight = (comparedIds?.size ?? 0) > 0;
           const r =
             isSelected || isHovered
               ? 7
-              : isSibling
-                ? 5.8
-                : p.isPareto || p.isLocal
-                  ? 5.2
-                  : 3.8;
+              : isCompared
+                ? 6.6
+                : isSibling
+                  ? 5.8
+                  : p.isPareto || p.isLocal
+                    ? 5.2
+                    : 3.8;
+          const dimmed =
+            hasCompareHighlight &&
+            !isCompared &&
+            !isSelected &&
+            !isHovered &&
+            !isSibling;
           return (
             <g
               key={p.id}
               className="bm-dot-group"
+              style={{ opacity: dimmed ? 0.28 : 1 }}
               onMouseEnter={() => onHover(p.id)}
               onMouseLeave={() => onHover(null)}
-              onClick={() => onSelectModel(p.id)}
+              onClick={(e) => {
+                if ((e.metaKey || e.ctrlKey || e.shiftKey) && onToggleCompare) {
+                  e.preventDefault();
+                  onToggleCompare(p.id);
+                  return;
+                }
+                onSelectModel(p.id);
+              }}
             >
-              {p.isLocal && (
+              {isCompared && (
+                <circle
+                  cx={p.cx}
+                  cy={p.cy}
+                  r={r + 4.5}
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeWidth={2}
+                  strokeOpacity={0.9}
+                />
+              )}
+              {p.isLocal && !isCompared && (
                 <circle
                   cx={p.cx}
                   cy={p.cy}
@@ -772,19 +873,25 @@ function ScatterPlot({
                 r={r}
                 fill={p.color}
                 fillOpacity={
-                  isSelected || isHovered || isSibling
+                  isSelected || isCompared || isHovered || isSibling
                     ? 1
                     : p.isPareto
                       ? 0.92
                       : 0.68
                 }
                 stroke={
-                  isSelected || isHovered || isSibling
-                    ? "var(--text)"
-                    : "var(--surface)"
+                  isCompared
+                    ? "var(--accent)"
+                    : isSelected || isHovered || isSibling
+                      ? "var(--text)"
+                      : "var(--surface)"
                 }
                 strokeWidth={
-                  isSelected || isHovered ? 2 : isSibling ? 1.6 : 1.1
+                  isCompared || isSelected || isHovered
+                    ? 2
+                    : isSibling
+                      ? 1.6
+                      : 1.1
                 }
               />
             </g>
@@ -839,6 +946,12 @@ function ScatterPlot({
             <i />
             本机已用
           </span>
+          {(comparedIds?.size ?? 0) > 0 && (
+            <span className="bm-legend-item bm-legend-compared">
+              <i style={{ background: "var(--accent)" }} />
+              已选对比 ({comparedIds?.size})
+            </span>
+          )}
           <span className="bm-legend-count">
             展示 {points.length} / {totalPlottable} 个变体
           </span>

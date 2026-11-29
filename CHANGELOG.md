@@ -6,6 +6,11 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.24] - 2026-11-29
+
+- Benchmarks multi-select filtering: upgraded both creator (`厂商`) and reasoning/effort tier (`等级`) filters to additive multi-select with quick clear badges, allowing side-by-side filtering across multiple providers (e.g., OpenAI + Anthropic + DeepSeek) and multiple effort tiers (e.g., Max + Xhigh + High) simultaneously.
+- Benchmarks multi-model comparison & chart sync: added row checkboxes across grouped family view, flat variant view, mobile cards, and the detail panel's sibling-tier table (plus `Cmd/Ctrl` click on tier chips, bars, and scatter dots), a selected-models bar with a **仅看已选** focus toggle that narrows charts and rankings to picked models, synchronized multi-selection highlights across the bar chart and price/speed Pareto scatter plots, and a side-by-side **多模型横向对比** panel highlighting row winners across all 9 benchmark dimensions, pricing, speed, latency, and local usage.
+
 ## [0.1.23] - 2026-11-29
 
 - Provider extraction & one-click historical repair: extracted real cloud/platform `provider_id` across session scanners — OpenCode V1/V2 (`providerID`), Kimi Code (`/model/provider`), MiniMax Code (`provider/model` prefixes), and Codex (`model_provider` and model prefixes) — and added a one-click **修复历史数据** (`history_repair`) tool with live dry-run preview that backfills historical `provider_id` across all four scanners and recalculates historical costs (both `proxy_request_logs` and `usage_daily_rollups`) on any machine, automatically propagating fixes to paired LAN devices on next sync.

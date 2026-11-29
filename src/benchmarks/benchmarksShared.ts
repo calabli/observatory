@@ -671,3 +671,86 @@ export function formatSeconds(v: number | null | undefined): string {
   if (v < 10) return `${v.toFixed(2)}s`;
   return `${v.toFixed(1)}s`;
 }
+
+/** Toggle an item in or out of a multi-selection array, preserving insertion order. */
+export function toggleMultiSelection<T>(list: readonly T[], item: T): T[] {
+  return list.includes(item) ? list.filter((x) => x !== item) : [...list, item];
+}
+
+export function matchesMultiCreators(
+  creatorName: string,
+  selectedCreators: readonly string[],
+): boolean {
+  return (
+    selectedCreators.length === 0 || selectedCreators.includes(creatorName)
+  );
+}
+
+export function matchesMultiTiers(
+  tierKey: ModelTierKey,
+  selectedTiers: readonly ModelTierKey[],
+): boolean {
+  return selectedTiers.length === 0 || selectedTiers.includes(tierKey);
+}
+
+/**
+ * Pick the best representative variant in a family when multi-tier filters are active.
+ * Prefers the highest-scoring matching variant on the active dimension, falling back to
+ * intelligence score and tier order.
+ */
+export function pickRepresentativeVariant(
+  family: ModelFamilyGroup,
+  selectedTiers: readonly ModelTierKey[],
+  onlyScored = false,
+): ModelFamilyVariant {
+  if (selectedTiers.length === 0) return family.primary;
+  const matched = family.variants.filter(
+    (v) =>
+      selectedTiers.includes(v.parsed.tierKey) &&
+      (!onlyScored || v.score != null),
+  );
+  const pool =
+    matched.length > 0
+      ? matched
+      : family.variants.filter((v) => selectedTiers.includes(v.parsed.tierKey));
+  if (pool.length === 0) return family.primary;
+  return [...pool].sort((a, b) => {
+    if (a.score != null && b.score != null && a.score !== b.score) {
+      return b.score - a.score;
+    }
+    if (a.score != null) return -1;
+    if (b.score != null) return 1;
+    const ai = a.model.intelligenceIndex ?? -1;
+    const bi = b.model.intelligenceIndex ?? -1;
+    if (ai !== bi) return bi - ai;
+    return a.parsed.tierOrder - b.parsed.tierOrder;
+  })[0];
+}
+
+/**
+ * Identify winning model IDs for a numeric comparison row.
+ * Returns an empty set when fewer than 2 models have a finite value.
+ */
+export function findBestCompareModelIds(
+  models: readonly BenchmarkModel[],
+  extract: (model: BenchmarkModel) => number | null | undefined,
+  direction: "max" | "min",
+): Set<string> {
+  const valid: Array<{ id: string; value: number }> = [];
+  for (const m of models) {
+    const v = extract(m);
+    if (typeof v === "number" && Number.isFinite(v)) {
+      valid.push({ id: m.id, value: v });
+    }
+  }
+  if (valid.length < 2) return new Set();
+  const best = valid.reduce(
+    (acc, cur) =>
+      direction === "max" ? Math.max(acc, cur.value) : Math.min(acc, cur.value),
+    valid[0].value,
+  );
+  const eps = 1e-9;
+  return new Set(
+    valid.filter((x) => Math.abs(x.value - best) <= eps).map((x) => x.id),
+  );
+}
