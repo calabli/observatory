@@ -270,8 +270,8 @@ function UsageWorkspaceImpl({
   // Disconnected or disabled devices must not stay in the multi-select:
   // otherwise every dashboard request fails with "device does not exist or
   // is not enabled" and the page stays stuck in an error state. Keep the
-  // value as-is until the device list arrives; fall back to "all devices"
-  // when the filtered list ends up empty.
+  // value as-is until the device list arrives. An empty selection remains
+  // distinct from the user's explicit selection of all devices.
   const activeDevices = useMemo(() => {
     if (selectedDevices === null || !lan.data) return selectedDevices;
     const available = new Set([
@@ -280,9 +280,9 @@ function UsageWorkspaceImpl({
         .filter((d) => d.enabled && d.paired)
         .map((d) => d.deviceId),
     ]);
-    const kept = selectedDevices.filter((id) => available.has(id));
-    return kept.length ? kept : null;
+    return selectedDevices.filter((id) => available.has(id));
   }, [selectedDevices, lan.data]);
+  const noSelectedDevices = scope === "multi" && activeDevices?.length === 0;
   const filters: UsageFilters = {
     ...period,
     appType: app || undefined,
@@ -306,7 +306,7 @@ function UsageWorkspaceImpl({
         ...liveBounds,
       });
     },
-    enabled: !!status.data && !!validPeriod,
+    enabled: !!status.data && validPeriod && !noSelectedDevices,
     staleTime: 5000,
     refetchOnWindowFocus: false,
     retry: false,
@@ -349,7 +349,7 @@ function UsageWorkspaceImpl({
         multiDevice: scope === "multi",
         deviceIds: scope === "multi" ? (activeDevices ?? undefined) : undefined,
       }),
-    enabled: !!status.data && range === "cycle",
+    enabled: !!status.data && range === "cycle" && !noSelectedDevices,
     staleTime: 5000,
     refetchOnWindowFocus: false,
     retry: false,
@@ -881,7 +881,9 @@ function UsageWorkspaceImpl({
               <summary aria-label="选择统计设备">
                 {activeDevices === null
                   ? "全部设备"
-                  : `已选 ${activeDevices.length} 台设备`}
+                  : noSelectedDevices
+                    ? "所选设备已不可用"
+                    : `已选 ${activeDevices.length} 台设备`}
               </summary>
               <div className="usage-device-options">
                 <button
@@ -1081,6 +1083,11 @@ function UsageWorkspaceImpl({
               : "尚未完成本机扫描"}
         </span>
       </div>
+      {noSelectedDevices && (
+        <div className="usage-note" role="status">
+          所选设备已不可用，请重新选择要统计的设备。
+        </div>
+      )}
       {(status.error || dashboard.error || importHistory.error) && (
         <div className="usage-error" role="alert">
           <TriangleAlert size={15} />
@@ -1091,7 +1098,7 @@ function UsageWorkspaceImpl({
             className="text-button"
             onClick={() => {
               void status.refetch();
-              void dashboard.refetch();
+              if (validPeriod && !noSelectedDevices) void dashboard.refetch();
             }}
           >
             重试
@@ -1622,7 +1629,7 @@ function UsageWorkspaceImpl({
           }
         />
       )}
-      {detail && (
+      {detail && !noSelectedDevices && (
         <RequestDetail
           id={detail}
           multi={scope === "multi"}

@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.25] - 2026-11-29
+
+- Insights: wait for the selected range before enabling export, keep report data and filters together while previewing, and return keyboard focus to the export button when the report closes.
+- Markets: save consecutive stock-pool edits in order and show saving progress and errors.
+- Usage and subscriptions: pause queries when the last selected device becomes unavailable, clear previous usage when switching subscription context, and report partial sync failures on the overview.
+
 ## [0.1.24] - 2026-11-29
 
 - Benchmarks multi-select filtering: upgraded both creator (`厂商`) and reasoning/effort tier (`等级`) filters to additive multi-select with quick clear badges, allowing side-by-side filtering across multiple providers (e.g., OpenAI + Anthropic + DeepSeek) and multiple effort tiers (e.g., Max + Xhigh + High) simultaneously.

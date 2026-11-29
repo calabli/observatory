@@ -74,6 +74,7 @@ import { usageCall } from "./native/usageClient";
 import "./activity/activity.css";
 import { waveColor } from "./theme/wave";
 import { formatTokens } from "./usage/ui";
+import { countSyncFailures, type SyncResult } from "./usage/usageShared";
 // Loaded last so it overrides every page stylesheet imported above.
 import "./theme/widget.css";
 import "./theme/mobile.css";
@@ -522,9 +523,14 @@ function App() {
   const refreshOverview = () => {
     syncDayKey();
     setBusy(true);
-    void usageCall("sync")
-      .then(() => qc.invalidateQueries({ queryKey: ["usage"] }))
-      .then(() => toast("AI 用量已更新"))
+    void usageCall<SyncResult>("sync")
+      .then(async (result) => {
+        await qc.invalidateQueries({ queryKey: ["usage"] });
+        const failures = countSyncFailures(result);
+        toast(
+          failures ? `同步未全部完成（${failures} 项失败）。` : "AI 用量已更新",
+        );
+      })
       .catch((e) => toast(e instanceof Error ? e.message : String(e)))
       .finally(() => setBusy(false));
   };

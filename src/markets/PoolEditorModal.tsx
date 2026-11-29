@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Check,
@@ -25,6 +25,7 @@ interface PoolEditorModalProps {
   pool: ResolvedPool | null;
   watchlistItems: WatchItem[];
   initialSector?: string;
+  saveFeedback: ReactNode;
   onClose: () => void;
   onAddCompany: (item: WatchItem) => void;
   onRemoveCompany: (symbol: string) => void;
@@ -43,6 +44,7 @@ export function PoolEditorModal({
   pool,
   watchlistItems,
   initialSector,
+  saveFeedback,
   onClose,
   onAddCompany,
   onRemoveCompany,
@@ -206,6 +208,7 @@ export function PoolEditorModal({
       }}
     >
       <div className="markets-modal">
+        {saveFeedback}
         {mode === "create" ? (
           <>
             <div className="markets-modal-head">

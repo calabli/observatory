@@ -149,6 +149,8 @@ test("The pool editor removes a company and restores the default", async ({
   await expect(dialog.getByText("已自定义")).toBeVisible();
   await dialog.getByRole("button", { name: /恢复默认/ }).click();
   await expect(dialog.getByText("共 53 家")).toBeVisible();
+  await expect(dialog.getByText("正在保存行情配置…")).toBeHidden();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
   await dialog.getByRole("button", { name: "关闭" }).first().click();
   await expect(dialog).toBeHidden();
 });

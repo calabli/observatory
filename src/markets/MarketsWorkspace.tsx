@@ -285,23 +285,33 @@ export function MarketsWorkspace() {
   });
 
   const saveCfg = useMutation({
+    mutationKey: ["markets", "save-config"],
+    scope: { id: "markets-config" },
     mutationFn: (next: MarketsConfig) =>
       usageCall<MarketsConfig>("markets_config_save", next),
     // Apply the edit right away so a second quick edit builds on this one
     // instead of the config from before the first save returned.
-    onMutate: (next) => {
-      const previous = qc.getQueryData<MarketsConfig>(["markets", "config"]);
+    onMutate: async (next) => {
+      await qc.cancelQueries({ queryKey: ["markets", "config"] });
       qc.setQueryData(["markets", "config"], next);
-      return { previous };
     },
-    onError: (_error, _next, context) => {
-      if (context?.previous)
-        qc.setQueryData(["markets", "config"], context.previous);
-    },
-    onSuccess: (saved) => {
-      qc.setQueryData(["markets", "config"], saved);
+    onError: async () => {
+      // A queued save already includes the optimistic edit. Only recover
+      // from the persisted configuration when the last save fails.
+      if (qc.isMutating({ mutationKey: ["markets", "save-config"] }) === 1) {
+        await qc.invalidateQueries({ queryKey: ["markets", "config"] });
+      }
     },
   });
+  const saveFeedback = saveCfg.isError ? (
+    <div className="usage-error" role="alert">
+      行情配置保存失败：{String(saveCfg.error)}
+    </div>
+  ) : saveCfg.isPending ? (
+    <div className="muted" role="status">
+      正在保存行情配置…
+    </div>
+  ) : null;
 
   const config = cfgQuery.data;
   const colorScheme: "cn" | "us" = config?.colorScheme === "us" ? "us" : "cn";
@@ -1020,6 +1030,7 @@ export function MarketsWorkspace() {
         </div>
       </div>
 
+      {!editorMode && saveFeedback}
       {/* Global Indices Strip */}
       <section className="markets-indices-grid" aria-label="核心市场指数">
         {(config?.indices ?? []).map((idxItem) => {
@@ -2390,6 +2401,7 @@ export function MarketsWorkspace() {
           pool={activePool}
           watchlistItems={config?.watchlist ?? []}
           initialSector={sectorFilter}
+          saveFeedback={saveFeedback}
           onClose={() => setEditorMode(null)}
           onAddCompany={addCompanyToActivePool}
           onRemoveCompany={removeCompanyFromActivePool}

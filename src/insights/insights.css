@@ -896,13 +896,31 @@ html[data-theme="dark"]
 }
 
 .insights-modal.report-modal {
+  width: min(1100px, calc(100% - 32px));
   height: 86vh;
+  margin: auto;
+  color: var(--text);
+  overscroll-behavior: contain;
+}
+
+.insights-modal.report-modal:not([open]) {
+  display: none;
+}
+
+.report-modal::backdrop {
+  background: rgba(0, 0, 0, 0.48);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.report-modal .insights-modal-title {
+  margin: 0;
 }
 
 .insights-report-frame {
   width: 100%;
   flex: 1;
-  min-height: 460px;
+  min-height: 0;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: #f8fafc;

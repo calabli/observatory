@@ -15,6 +15,7 @@ import { isMobilePlatform } from "../mobile";
 import { usageCall } from "../native/usageClient";
 import type { LanStatus, LanSettings, Discovered, NativeStatus } from "./types";
 import { friendlyError, timeLabel } from "./ui";
+import { countSyncFailures, type SyncResult } from "./usageShared";
 
 type PairTarget = {
   deviceId: string;
@@ -205,13 +206,9 @@ function DeviceManagerImpl() {
   });
 
   const sync = useMutation({
-    mutationFn: () =>
-      usageCall<{ scan: { errors: string[] }; peers: { error?: string }[] }>(
-        "sync",
-      ),
+    mutationFn: () => usageCall<SyncResult>("sync"),
     onSuccess: async (r) => {
-      const failures =
-        r.scan.errors.length + r.peers.filter((peer) => peer.error).length;
+      const failures = countSyncFailures(r);
       setMessage(
         failures ? `同步未全部完成（${failures} 项失败）。` : "已完成同步。",
       );

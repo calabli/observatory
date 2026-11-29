@@ -1,10 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import {
-  keepPreviousData,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarClock,
   Plus,
@@ -443,8 +438,25 @@ function SubscriptionWorkspaceImpl() {
     validDays,
     dateOverride,
   ]);
+  // Ignore the moving "until now" bound when deciding whether a result is
+  // safe to retain during a refresh. Changes to the actual scope clear it.
+  const usageScopeKey = params
+    ? JSON.stringify([
+        item?.id,
+        item?.appType,
+        deviceScope,
+        mode,
+        mode === "days"
+          ? days
+          : [
+              queryPeriod?.start.getTime(),
+              queryPeriod?.end.getTime(),
+              dateOverride,
+            ],
+      ])
+    : null;
   const data = useQuery({
-    queryKey: ["subscriptions", "usage", params],
+    queryKey: ["subscriptions", "usage", usageScopeKey, params],
     queryFn: () => usageCall<Summary>("subscription_usage", params),
     enabled: !!params,
     retry: false,
@@ -452,7 +464,10 @@ function SubscriptionWorkspaceImpl() {
     // The current period's endTime includes now, so a 30 second clock tick
     // changes the key; keep the previous data during the refetch so the
     // metrics and trend chart do not flash back to "—".
-    placeholderData: keepPreviousData,
+    placeholderData: (previous, previousQuery) =>
+      usageScopeKey && previousQuery?.queryKey[2] === usageScopeKey
+        ? previous
+        : undefined,
   });
   const billingWeeks = useMemo(() => {
     if (mode !== "billing" || !item || !billingPeriod)
@@ -466,19 +481,28 @@ function SubscriptionWorkspaceImpl() {
       return { windows: [], error: friendlyError(error) };
     }
   }, [mode, item, billingPeriod, now]);
+  const billingWeeksScopeKey =
+    mode === "billing" &&
+    item &&
+    billingPeriod &&
+    billingWeeks.windows.length > 0
+      ? JSON.stringify([
+          item.id,
+          item.appType,
+          deviceScope,
+          item.rule,
+          billingPeriod.start.getTime(),
+          billingPeriod.end.getTime(),
+        ])
+      : null;
   const weeklyRows = useQuery({
     queryKey: [
       "subscriptions",
       "billing-weeks",
-      item?.appType,
-      deviceScope,
+      billingWeeksScopeKey,
       billingWeeks.windows.map((w) => [iso(w.start), iso(w.end)]),
     ],
-    enabled:
-      mode === "billing" &&
-      !!item &&
-      !billingWeeks.error &&
-      billingWeeks.windows.length > 0,
+    enabled: billingWeeksScopeKey !== null,
     queryFn: async () => {
       if (!item) return [];
       // All periods use the same attribution. Mixing exact and day-based
@@ -516,10 +540,11 @@ function SubscriptionWorkspaceImpl() {
       );
     },
     retry: false,
-    // Keep the old list while refetching or when the key changes, and pair
-    // it with the render condition below so the column does not collapse
-    // into loading text.
-    placeholderData: keepPreviousData,
+    placeholderData: (previous, previousQuery) =>
+      billingWeeksScopeKey &&
+      previousQuery?.queryKey[2] === billingWeeksScopeKey
+        ? previous
+        : undefined,
   });
   // The precision error carries the truncated dates, which the UI has to
   // display together with a way to recover.

@@ -40,6 +40,7 @@ import {
 import { formatSubscriptionPrice } from "../subscriptions/format";
 import { ReportExportModal } from "./ReportExportModal";
 import { SessionDetailModal } from "./SessionDetailModal";
+import type { ReportOptions } from "./reportBuilder";
 
 export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
   const qc = useQueryClient();
@@ -58,7 +59,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
   const [sessionQuery, setSessionQuery] = useState("");
   const [sessionSort, setSessionSort] = useState<SessionSort>("cost");
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
-  const [reportOpen, setReportOpen] = useState(false);
+  const [report, setReport] = useState<ReportOptions | null>(null);
   const [selectedSession, setSelectedSession] = useState<{
     sessionId: string;
     appType: string;
@@ -119,7 +120,6 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
         appType: app || undefined,
         multiDevice: effectiveMultiDevice,
       }),
-    placeholderData: (prev) => prev,
   });
 
   const data = query.data;
@@ -342,7 +342,21 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
           <button
             type="button"
             className="insights-export-btn"
-            onClick={() => setReportOpen(true)}
+            onClick={() => {
+              if (!data) return;
+              const appLabel = app ? (sourceName.get(app) ?? app) : "全部应用";
+              const deviceLabel = effectiveMultiDevice
+                ? `多设备 (${enabledPeers.length + 1})`
+                : "本机";
+              setReport({
+                data,
+                rangeLabel: RANGE_PRESETS[range].label,
+                scopeLabel: `${appLabel} · ${deviceLabel}`,
+                sourceName,
+                budget,
+                dailyBudget,
+              });
+            }}
             disabled={!data}
           >
             <FileText size={13} />
@@ -350,6 +364,12 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
           </button>
         </div>
       </div>
+
+      {query.isPending && (
+        <p className="insights-empty" role="status">
+          正在加载当前范围的洞察数据…
+        </p>
+      )}
 
       {budgetAlert && (
         <div className={`insights-alert ${budgetAlert.level}`} role="status">
@@ -1022,22 +1042,8 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
         )}
       </section>
 
-      {reportOpen && data && (
-        <ReportExportModal
-          data={data}
-          rangeLabel={RANGE_PRESETS[range].label}
-          scopeLabel={
-            app
-              ? (sourceName.get(app) ?? app)
-              : effectiveMultiDevice
-                ? `全部应用 · 多设备 (${enabledPeers.length + 1})`
-                : "全部应用 · 本机"
-          }
-          sourceName={sourceName}
-          budget={budget}
-          dailyBudget={dailyBudget}
-          onClose={() => setReportOpen(false)}
-        />
+      {report && (
+        <ReportExportModal {...report} onClose={() => setReport(null)} />
       )}
 
       {selectedSession && (

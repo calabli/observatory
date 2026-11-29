@@ -16,6 +16,15 @@ export type UsageScope = "local" | "multi";
 
 export type ScanFeedback = { notice: string; errors: string[] };
 
+export type SyncResult = {
+  scan: { errors: string[] };
+  peers: { error?: string }[];
+};
+
+export function countSyncFailures({ scan, peers }: SyncResult): number {
+  return scan.errors.length + peers.filter((peer) => peer.error).length;
+}
+
 export const multiScanEvent = "observatory-multi-scan-change";
 
 export const saveView = (value: unknown) => {
