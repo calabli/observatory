@@ -485,7 +485,7 @@ fn insert_grok_session_entry_on_conn(
         message_id: None,
     };
 
-    let pricing = pricing_cache.get(conn, model);
+    let pricing = pricing_cache.get_for_provider(conn, "_grok_session", model);
     let multiplier = Decimal::from(1);
     let reported = turn.reported_cost_usd();
     // Only send it after a successful insert (changed), so that a rescan does not spam the log again

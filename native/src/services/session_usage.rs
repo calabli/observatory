@@ -14,7 +14,7 @@ use crate::error::AppError;
 use crate::proxy::usage::calculator::{CostCalculator, ModelPricing};
 use crate::proxy::usage::parser::{claude_cache_creation_1h_tokens, TokenUsage};
 use crate::services::usage_stats::{
-    effective_usage_log_filter, find_model_pricing, has_matching_proxy_usage_log, DedupKey,
+    effective_usage_log_filter, has_matching_proxy_usage_log, DedupKey,
 };
 use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
@@ -1227,30 +1227,66 @@ fn find_stored_session_row(
 /// is a scan blown up for nothing.
 #[derive(Default)]
 pub(crate) struct SessionPricingCache {
-    entries: HashMap<String, Option<ModelPricing>>,
+    entries: HashMap<(Option<String>, String), Option<ModelPricing>>,
+    override_flags: HashMap<(String, String), bool>,
     #[cfg(test)]
     lookup_count: usize,
 }
 
 impl SessionPricingCache {
-    pub(crate) fn get(
+    pub(crate) fn get_for_provider(
         &mut self,
         conn: &rusqlite::Connection,
+        provider_id: &str,
+        model: &str,
+    ) -> Option<&ModelPricing> {
+        let normalized = provider_id.trim();
+        let scoped = (!normalized.is_empty()).then(|| normalized.to_ascii_lowercase());
+        self.get_scoped(conn, scoped, model)
+    }
+
+    pub(crate) fn has_provider_override(
+        &mut self,
+        conn: &rusqlite::Connection,
+        provider_id: &str,
+        model: &str,
+    ) -> bool {
+        let normalized = provider_id.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        *self
+            .override_flags
+            .entry((normalized.clone(), model.to_string()))
+            .or_insert_with(|| {
+                crate::services::usage_stats::has_provider_model_pricing(conn, &normalized, model)
+            })
+    }
+
+    fn get_scoped(
+        &mut self,
+        conn: &rusqlite::Connection,
+        provider_id: Option<String>,
         model: &str,
     ) -> Option<&ModelPricing> {
         let Self {
             entries,
             #[cfg(test)]
             lookup_count,
+            ..
         } = self;
         entries
-            .entry(model.to_string())
+            .entry((provider_id.clone(), model.to_string()))
             .or_insert_with(|| {
                 #[cfg(test)]
                 {
                     *lookup_count += 1;
                 }
-                find_model_pricing_for_session(conn, model)
+                crate::services::usage_stats::find_model_pricing_for_provider(
+                    conn,
+                    provider_id.as_deref(),
+                    model,
+                )
             })
             .as_ref()
     }
@@ -1271,7 +1307,7 @@ fn session_costs(
         model: Some(msg.model.clone()),
         message_id: None,
     };
-    match pricing_cache.get(conn, &msg.model) {
+    match pricing_cache.get_for_provider(conn, "_session", &msg.model) {
         Some(pricing) => {
             let cost = CostCalculator::calculate(&usage, pricing, Decimal::from(1));
             [
@@ -1473,14 +1509,6 @@ fn upsert_session_log_entry_on_conn(
     } else {
         SessionRowOutcome::Skipped
     })
-}
-
-/// Look the model pricing up in the model_pricing table (fuzzy matching is supported)
-fn find_model_pricing_for_session(
-    conn: &rusqlite::Connection,
-    model_id: &str,
-) -> Option<ModelPricing> {
-    find_model_pricing(conn, model_id)
 }
 
 /// Query the distribution statistics of the data sources

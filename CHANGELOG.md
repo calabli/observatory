@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.23] - 2026-11-29
+
+- Provider extraction & one-click historical repair: extracted real cloud/platform `provider_id` across session scanners — OpenCode V1/V2 (`providerID`), Kimi Code (`/model/provider`), MiniMax Code (`provider/model` prefixes), and Codex (`model_provider` and model prefixes) — and added a one-click **修复历史数据** (`history_repair`) tool with live dry-run preview that backfills historical `provider_id` across all four scanners and recalculates historical costs (both `proxy_request_logs` and `usage_daily_rollups`) on any machine, automatically propagating fixes to paired LAN devices on next sync.
+- Per-provider model pricing: added independent `(provider_id, model_id)` pricing (`provider_model_pricing`, persisted alongside global defaults in `model-pricing.json`) with two-tier cost resolution (provider-specific exact/prefix match first, falling back to global `model_pricing`), plus scoped historical cost recalculation (missing-only backfill for details & rollups, or full overwrite with preview).
+- Usage, Pricing & Built-in Config Guide UI: added a **模型 × 平台** breakdown tab in AI Usage to compare the same model across platforms, upgraded Model Pricing with a provider column & filter, known-provider autocomplete, dual **按平台导入 / 全局导入** actions for `models.dev`, and one-click per-row historical recalculation, and added an in-app **配置说明** guide covering per-provider pricing setup, `provider_id` mapping, historical repair, and multi-device sync.
+
 ## [0.1.22] - 2026-11-28
 
 - Android: added Tauri 2 Android (`arm64-v8a`) support and build script (`npm run android:build`), embedding the native Rust `observatory-usage-core` engine with platform-safe data storage, native Android `WindowInsets` edge-to-edge safe-area handling, and LAN cleartext support for companion sync.

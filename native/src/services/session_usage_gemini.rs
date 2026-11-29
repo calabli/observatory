@@ -370,7 +370,7 @@ fn insert_gemini_session_entry_on_conn(
         message_id: None,
     };
 
-    let pricing = pricing_cache.get(conn, model);
+    let pricing = pricing_cache.get_for_provider(conn, "_gemini_session", model);
     let multiplier = Decimal::from(1);
     let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) = match pricing
     {

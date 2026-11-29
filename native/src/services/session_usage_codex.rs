@@ -27,7 +27,8 @@ use crate::services::session_usage::{
 };
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_TOTAL;
 use crate::services::usage_stats::{
-    find_model_pricing, has_suspected_codex_session_duplicate, should_skip_session_insert, DedupKey,
+    find_model_pricing_for_provider, has_suspected_codex_session_duplicate,
+    should_skip_session_insert, DedupKey,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -480,6 +481,7 @@ struct ParsedCodexFile {
     /// name matches the UUID in the file name and a two segment file name of a revert/resume
     /// corresponds to the leading UUID.
     meta_thread_id: Option<String>,
+    meta_provider: Option<String>,
     root_meta_seen: bool,
     root_timestamp: Option<DateTime<Utc>>,
     parent: ParentResolution,
@@ -666,7 +668,7 @@ struct CodexSyncPass {
     /// The logical rollout file name (without `.zst`) -> the path a cursor was recorded for, so that the cursor inheritance can look it up by name
     rollout_cursor_paths: HashMap<String, Vec<String>>,
     byte_offsets: HashMap<String, Option<i64>>,
-    pricing: HashMap<String, Option<ModelPricing>>,
+    pricing: HashMap<(String, String), Option<ModelPricing>>,
 }
 
 impl CodexSyncPass {
@@ -937,12 +939,18 @@ struct CodexFileSyncResult {
 /// Sync the Codex usage data (from the JSONL session logs)
 pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     let codex_dir = get_codex_config_dir();
+    let mut backfilled = 0u32;
+    if db.get_setting("codex_provider_backfill_v1")?.is_none() {
+        let (count, _) = backfill_codex_providers_from_dir(db, Some(&codex_dir), false)?;
+        db.set_setting("codex_provider_backfill_v1", "1")?;
+        backfilled = count as u32;
+    }
     let files = collect_codex_session_files(&codex_dir);
     let rollout_index = build_rollout_index(&files);
     let mut pass = CodexSyncPass::load(db)?;
 
     let mut result = SessionSyncResult {
-        imported: 0,
+        imported: backfilled,
         skipped: 0,
         files_scanned: files.len() as u32,
         suspected_duplicates: 0,
@@ -995,6 +1003,186 @@ pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     drop(caches);
 
     Ok(result)
+}
+
+/// Restore real `provider_id` for existing Codex rows (`_codex_session`) from model prefixes
+/// and `session_meta.payload.model_provider` in local Codex rollout files.
+pub(crate) fn backfill_codex_providers(
+    db: &Database,
+    preview: bool,
+) -> Result<(usize, HashMap<String, String>), AppError> {
+    let codex_dir = get_codex_config_dir();
+    let dir_opt = codex_dir.is_dir().then_some(codex_dir.as_path());
+    let res = backfill_codex_providers_from_dir(db, dir_opt, preview)?;
+    if !preview {
+        db.set_setting("codex_provider_backfill_v1", "1")?;
+    }
+    Ok(res)
+}
+
+fn read_codex_file_provider_meta(path: &Path) -> Option<(Vec<String>, String)> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = codex_rollout_file::reader_from_file(path, file).ok()?;
+    let mut thread_ids = Vec::new();
+    if let Some(id) = thread_id_from_filename(path) {
+        thread_ids.push(id);
+    }
+    if let Some(id) = leading_thread_id_from_filename(path) {
+        if !thread_ids.contains(&id) {
+            thread_ids.push(id);
+        }
+    }
+
+    for _ in 0..32 {
+        let mut bytes = Vec::new();
+        let read = reader.read_until(b'\n', &mut bytes).ok()?;
+        if read == 0 {
+            break;
+        }
+        let Ok(line) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if !line.contains("\"session_meta\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
+            continue;
+        }
+        let payload = value.get("payload").unwrap_or(&serde_json::Value::Null);
+        if let Some(meta_id) = non_empty_string(
+            payload
+                .get("id")
+                .or_else(|| payload.get("thread_id"))
+                .or_else(|| payload.get("threadId")),
+        )
+        .map(|id| {
+            uuid::Uuid::parse_str(&id)
+                .map(|u| u.hyphenated().to_string())
+                .unwrap_or(id)
+        }) {
+            if !thread_ids.contains(&meta_id) {
+                thread_ids.push(meta_id);
+            }
+        }
+        let provider = non_empty_string(
+            payload
+                .get("model_provider")
+                .or_else(|| payload.get("modelProvider"))
+                .or_else(|| payload.get("provider")),
+        )
+        .filter(|v| !v.eq_ignore_ascii_case("unknown") && !v.starts_with('_'))
+        .map(|v| v.chars().take(128).collect::<String>())?;
+        return Some((thread_ids, provider));
+    }
+    None
+}
+
+fn backfill_codex_providers_from_dir(
+    db: &Database,
+    codex_dir: Option<&Path>,
+    preview: bool,
+) -> Result<(usize, HashMap<String, String>), AppError> {
+    let pending: Vec<(String, Option<String>, String, Option<String>)> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT request_id, session_id, model, request_model FROM proxy_request_logs
+             WHERE app_type = 'codex' AND provider_id = '_codex_session'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if pending.is_empty() {
+        return Ok((0, HashMap::new()));
+    }
+
+    let mut updates = Vec::new();
+    let mut planned = HashMap::new();
+    let mut unresolved = Vec::new();
+
+    for (request_id, session_id, model, request_model) in pending {
+        let from_model = resolve_codex_provider_id(None, &model);
+        let prefix_pid = if from_model != "_codex_session" {
+            Some(from_model)
+        } else {
+            request_model
+                .as_deref()
+                .map(|raw| resolve_codex_provider_id(None, raw))
+                .filter(|pid| pid != "_codex_session")
+        };
+        if let Some(pid) = prefix_pid {
+            planned.insert(request_id.clone(), pid.clone());
+            updates.push((pid, request_id));
+        } else {
+            unresolved.push((request_id, session_id));
+        }
+    }
+
+    if !unresolved.is_empty() {
+        if let Some(dir) = codex_dir.filter(|d| d.is_dir()) {
+            let files = collect_codex_session_files(dir);
+            let mut provider_by_thread = HashMap::<String, String>::new();
+            for file in &files {
+                if let Some((thread_ids, provider)) = read_codex_file_provider_meta(file) {
+                    for tid in thread_ids {
+                        provider_by_thread
+                            .entry(tid)
+                            .or_insert_with(|| provider.clone());
+                    }
+                }
+            }
+            for (request_id, session_id) in unresolved {
+                let mut matched = session_id
+                    .as_deref()
+                    .and_then(|sid| provider_by_thread.get(sid));
+                if matched.is_none() {
+                    if let Some(rest) =
+                        request_id.strip_prefix(&format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:"))
+                    {
+                        if let Some((tid, _)) = rest.split_once(':') {
+                            matched = provider_by_thread.get(tid);
+                        }
+                    }
+                }
+                if let Some(pid) = matched {
+                    planned.insert(request_id.clone(), pid.clone());
+                    updates.push((pid.clone(), request_id));
+                }
+            }
+        }
+    }
+
+    if updates.is_empty() {
+        return Ok((0, planned));
+    }
+    if preview {
+        return Ok((updates.len(), planned));
+    }
+
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE proxy_request_logs
+             SET provider_id = ?1
+             WHERE request_id = ?2 AND app_type = 'codex' AND provider_id = '_codex_session'",
+        )?;
+        for (provider_id, request_id) in &updates {
+            changed += stmt.execute(rusqlite::params![provider_id, request_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok((changed, planned))
 }
 
 /// Collect all the Codex session JSONL files
@@ -1172,6 +1360,7 @@ fn parse_codex_file_with_index(
     let mut root_meta_seen = false;
     let mut root_timestamp = None;
     let mut meta_thread_id = None;
+    let mut meta_provider = None;
     let mut parent = ParentResolution::None;
     let mut current_model = "unknown".to_string();
     // `total_token_usage` is session-cumulative, including across model and
@@ -1252,6 +1441,14 @@ fn parse_codex_file_with_index(
                 root_timestamp = parse_timestamp(value.get("timestamp"));
                 let payload = value.get("payload").unwrap_or(&serde_json::Value::Null);
                 parent = explicit_parent_from_meta(payload);
+                meta_provider = non_empty_string(
+                    payload
+                        .get("model_provider")
+                        .or_else(|| payload.get("modelProvider"))
+                        .or_else(|| payload.get("provider")),
+                )
+                .filter(|value| !value.eq_ignore_ascii_case("unknown"))
+                .map(|value| value.chars().take(128).collect());
 
                 meta_thread_id = non_empty_string(
                     payload
@@ -1565,6 +1762,7 @@ fn parse_codex_file_with_index(
     Ok(ParsedCodexFile {
         root_thread_id,
         meta_thread_id,
+        meta_provider,
         root_meta_seen,
         root_timestamp,
         parent,
@@ -2168,6 +2366,7 @@ fn sync_single_codex_file(
                 &tx,
                 &request_id,
                 &event.delta,
+                parsed.meta_provider.as_deref(),
                 &event.model,
                 Some(session_thread_id),
                 event.timestamp.as_deref(),
@@ -2222,6 +2421,7 @@ fn insert_codex_session_entry(
         &conn,
         request_id,
         delta,
+        None,
         model,
         session_id,
         timestamp,
@@ -2231,25 +2431,41 @@ fn insert_codex_session_entry(
     )
 }
 
+fn resolve_codex_provider_id(session_provider: Option<&str>, raw_model: &str) -> String {
+    if let Some((prefix, _)) = raw_model.rsplit_once('/') {
+        let trimmed = prefix.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown") {
+            return trimmed.chars().take(128).collect();
+        }
+    }
+    if let Some(provider) = session_provider
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
+    {
+        return provider.chars().take(128).collect();
+    }
+    "_codex_session".to_string()
+}
+
 /// Insert a single Codex session record into proxy_request_logs.
 ///
-/// The caller is responsible for the lock / transaction; `pricing_cache` is keyed by the raw
-/// model string
-/// (`find_codex_pricing` is a pure functional lookup, the same string always gives the same
-/// result), which turns the pricing SELECT per event into one per model during a full
-/// re-import. `timing` is the request duration and the time to the first token estimated from
-/// the event timestamps (see [`RequestTimer`]), None when it cannot be estimated.
+/// The caller is responsible for the lock / transaction; `pricing_cache` is keyed by
+/// `(provider_id, raw_model)`, which turns the pricing SELECT per event into one per
+/// provider/model pair during a full re-import. `timing` is the request duration and the
+/// time to the first token estimated from the event timestamps (see [`RequestTimer`]),
+/// None when it cannot be estimated.
 #[allow(clippy::too_many_arguments)]
 fn insert_codex_session_entry_on_conn(
     conn: &rusqlite::Connection,
     request_id: &str,
     delta: &DeltaTokens,
+    session_provider: Option<&str>,
     model: &str,
     session_id: Option<&str>,
     timestamp: Option<&str>,
     timing: Option<EstimatedTiming>,
     suspected_duplicates: &mut u32,
-    pricing_cache: &mut HashMap<String, Option<ModelPricing>>,
+    pricing_cache: &mut HashMap<(String, String), Option<ModelPricing>>,
 ) -> Result<bool, AppError> {
     let created_at = timestamp
         .and_then(|ts| {
@@ -2297,9 +2513,10 @@ fn insert_codex_session_entry_on_conn(
         message_id: None,
     };
 
+    let provider_id = resolve_codex_provider_id(session_provider, model);
     let pricing = pricing_cache
-        .entry(model.to_string())
-        .or_insert_with(|| find_codex_pricing(conn, model));
+        .entry((provider_id.to_ascii_lowercase(), model.to_string()))
+        .or_insert_with(|| find_codex_pricing(conn, &provider_id, model));
     let multiplier = Decimal::from(1);
     let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) = match pricing
     {
@@ -2335,7 +2552,7 @@ fn insert_codex_session_entry_on_conn(
         )
         .and_then(|mut stmt| stmt.execute(rusqlite::params![
                 request_id,
-                "_codex_session",    // provider_id
+                provider_id,         // provider_id (extracted model_provider/prefix or _codex_session)
                 "codex",             // app_type
                 model,
                 model,               // request_model = model
@@ -2365,9 +2582,13 @@ fn insert_codex_session_entry_on_conn(
     Ok(inserted_rows > 0)
 }
 
-/// Look the Codex model pricing up (with the normalization)
-fn find_codex_pricing(conn: &rusqlite::Connection, model_id: &str) -> Option<ModelPricing> {
-    find_model_pricing(conn, &normalize_codex_model(model_id))
+/// Look the Codex model pricing up (provider-scoped override first, then global model pricing)
+fn find_codex_pricing(
+    conn: &rusqlite::Connection,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<ModelPricing> {
+    find_model_pricing_for_provider(conn, Some(provider_id), &normalize_codex_model(model_id))
 }
 
 #[cfg(test)]
@@ -6250,5 +6471,71 @@ mod tests {
         ];
 
         assert_eq!(parsed_latencies(&lines), vec![Some(30_090), Some(10_100)]);
+    }
+
+    #[test]
+    fn test_codex_backfill_restores_provider_id_from_prefix_and_session_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions/2026/11/29");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let tid = "019a0000-0000-7000-8000-000000000001";
+        let rollout = sessions_dir.join(format!("rollout-2026-11-29T10-00-00-{tid}.jsonl"));
+        fs::write(
+            &rollout,
+            format!(
+                "{{\"timestamp\":\"2026-11-29T02:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"model_provider\":\"openai\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let db = Database::memory().unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                total_cost_usd, latency_ms, status_code, session_id, created_at, data_source
+             ) VALUES
+             ('codex_thread:{tid}:1', '_codex_session', 'codex', 'gpt-5.4', 'gpt-5.4',
+              100, 50, 0, 0, '0', '0', '0', '0', '0', 10, 200, '{tid}', 1700000000, 'codex_session'),
+             ('codex_thread:other:2', '_codex_session', 'codex', 'azure/gpt-5.4', 'azure/gpt-5.4',
+              100, 50, 0, 0, '0', '0', '0', '0', '0', 10, 200, 'other', 1700000001, 'codex_session');"
+        ))
+        .unwrap();
+
+        let (preview_count, planned) =
+            backfill_codex_providers_from_dir(&db, Some(dir.path()), true).unwrap();
+        assert_eq!(preview_count, 2);
+        assert_eq!(
+            planned
+                .get(&format!("codex_thread:{tid}:1"))
+                .map(String::as_str),
+            Some("openai")
+        );
+        assert_eq!(
+            planned.get("codex_thread:other:2").map(String::as_str),
+            Some("azure")
+        );
+
+        let (applied, _) = backfill_codex_providers_from_dir(&db, Some(dir.path()), false).unwrap();
+        assert_eq!(applied, 2);
+
+        let conn = db.conn.lock().unwrap();
+        let pid1: String = conn
+            .query_row(
+                "SELECT provider_id FROM proxy_request_logs WHERE request_id = ?1",
+                [format!("codex_thread:{tid}:1")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let pid2: String = conn
+            .query_row(
+                "SELECT provider_id FROM proxy_request_logs WHERE request_id = 'codex_thread:other:2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid1, "openai");
+        assert_eq!(pid2, "azure");
     }
 }

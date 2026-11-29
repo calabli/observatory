@@ -40,12 +40,20 @@ export interface PaginatedLogs {
 }
 
 export interface ModelPricing {
+  providerId?: string;
   modelId: string;
   displayName: string;
   inputCostPerMillion: string;
   outputCostPerMillion: string;
   cacheReadCostPerMillion: string;
   cacheCreationCostPerMillion: string;
+}
+
+export interface KnownProvider {
+  providerId: string;
+  providerName: string;
+  appType: string;
+  requestCount: number;
 }
 
 export interface ModelsDevSyncConfig {
@@ -130,6 +138,19 @@ export interface ModelStats {
   estSpeedOutputTokens?: number;
   estSpeedDurationMs?: number;
   /** Median first-token time, same metric as the two corresponding fields of ProviderStats */
+  firstTokenMedianMs?: number | null;
+  estFirstTokenMedianMs?: number | null;
+}
+
+export interface ModelProviderStats {
+  model: string;
+  providerId: string;
+  providerName: string;
+  requestCount: number;
+  totalTokens: number;
+  totalCost: string;
+  avgCostPerRequest: string;
+  successRate: number;
   firstTokenMedianMs?: number | null;
   estFirstTokenMedianMs?: number | null;
 }
@@ -239,4 +260,21 @@ export function isUnpricedUsage(log: UsageCostLog): boolean {
     (!Number.isFinite(multiplier) || multiplier !== 0) &&
     totalCost === 0
   );
+}
+
+export interface HistoryRepairResult {
+  preview: boolean;
+  providers: {
+    total: number;
+    opencode: number;
+    codex: number;
+    kimi: number;
+    mcode: number;
+  };
+  costs: {
+    detailRows: number;
+    rollupRows: number;
+    total: number;
+  };
+  warnings: string[];
 }

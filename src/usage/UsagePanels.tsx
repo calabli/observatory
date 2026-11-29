@@ -3,6 +3,7 @@ import {
   getFreshInputTokens,
   isNotBillableUsage,
   isUnpricedUsage,
+  type ModelProviderStats,
   type ModelStats,
   type ProviderStats,
   type RequestLog,
@@ -310,10 +311,10 @@ export function ActivityGrid({
 
 export function StatsTable({
   rows,
-  model,
+  mode,
 }: {
-  rows: (ModelStats | ProviderStats)[];
-  model: boolean;
+  rows: (ModelStats | ProviderStats | ModelProviderStats)[];
+  mode: "models" | "providers" | "modelProviders";
 }) {
   const [sort, setSort] = useState<{
     key: StatsSortKey;
@@ -331,12 +332,18 @@ export function StatsTable({
     ["firstToken", "首字时间"],
     ["successRate", "成功率"],
   ];
+  const firstColLabel =
+    mode === "modelProviders"
+      ? "模型 × 平台"
+      : mode === "models"
+        ? "模型"
+        : "供应商 / 应用";
   return (
     <div className="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>{model ? "模型" : "供应商 / 应用"}</th>
+            <th>{firstColLabel}</th>
             {columns.map(([key, label]) => (
               <th
                 key={key}
@@ -379,12 +386,28 @@ export function StatsTable({
           {ordered.map((r, i) => (
             <tr key={i}>
               <td>
-                {"model" in r ? modelDisplayName(r.model) : r.providerName}
-                {"model" in r && modelDisplayName(r.model) !== r.model && (
-                  <small className="cell-sub">{r.model}</small>
-                )}
-                {"appType" in r && (
-                  <small className="cell-sub">{r.appType}</small>
+                {"model" in r && "providerName" in r ? (
+                  <>
+                    <span className="usage-mp-cell">
+                      <span>{modelDisplayName(r.model)}</span>
+                      <span className="usage-provider-pill">
+                        {r.providerName}
+                      </span>
+                    </span>
+                    {modelDisplayName(r.model) !== r.model && (
+                      <small className="cell-sub">{r.model}</small>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {"model" in r ? modelDisplayName(r.model) : r.providerName}
+                    {"model" in r && modelDisplayName(r.model) !== r.model && (
+                      <small className="cell-sub">{r.model}</small>
+                    )}
+                    {"appType" in r && (
+                      <small className="cell-sub">{r.appType}</small>
+                    )}
+                  </>
                 )}
               </td>
               <td className="numeric">{r.requestCount.toLocaleString()}</td>

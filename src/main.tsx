@@ -13,6 +13,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  BookOpen,
   Boxes,
   Check,
   ChevronRight,
@@ -35,6 +36,7 @@ import {
   TrendingUp,
   Trophy,
   Wifi,
+  Wrench,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -109,6 +111,16 @@ const NetworkOverview = lazy(() =>
 );
 const ActivityLog = lazy(() =>
   import("./activity/ActivityLog").then((m) => ({ default: m.ActivityLog })),
+);
+const ConfigGuideDialog = lazy(() =>
+  import("./components/ConfigGuideDialog").then((m) => ({
+    default: m.ConfigGuideDialog,
+  })),
+);
+const HistoryRepairDialog = lazy(() =>
+  import("./usage/HistoryRepairDialog").then((m) => ({
+    default: m.HistoryRepairDialog,
+  })),
 );
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
@@ -360,6 +372,8 @@ function Dialog({
 function App() {
   const isMobile = useIsMobile();
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [repairOpen, setRepairOpen] = useState(false);
   const [updateTarget, setUpdateTarget] = useState<HTMLDivElement | null>(null);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [page, setPage] = useState<Page>(() =>
@@ -885,6 +899,38 @@ function App() {
         <button
           type="button"
           className="mobile-more-row"
+          onClick={() => setGuideOpen(true)}
+        >
+          <span className="mobile-more-row-left">
+            <span className="mobile-more-icon">
+              <BookOpen size={16} />
+            </span>
+            <span className="mobile-more-text">
+              <strong>配置说明</strong>
+              <small>模型价格、平台维度与多设备指南</small>
+            </span>
+          </span>
+          <ChevronRight size={16} />
+        </button>
+        <button
+          type="button"
+          className="mobile-more-row"
+          onClick={() => setRepairOpen(true)}
+        >
+          <span className="mobile-more-row-left">
+            <span className="mobile-more-icon">
+              <Wrench size={16} />
+            </span>
+            <span className="mobile-more-text">
+              <strong>一键修复历史数据</strong>
+              <small>回刷历史平台并重算明细与日汇总费用</small>
+            </span>
+          </span>
+          <ChevronRight size={16} />
+        </button>
+        <button
+          type="button"
+          className="mobile-more-row"
           onClick={() => setDark(!dark)}
         >
           <span className="mobile-more-row-left">
@@ -937,6 +983,14 @@ function App() {
           <button
             type="button"
             className="mobile-icon-btn"
+            aria-label="配置说明"
+            onClick={() => setGuideOpen(true)}
+          >
+            <BookOpen size={16} />
+          </button>
+          <button
+            type="button"
+            className="mobile-icon-btn"
             aria-label="切换明暗外观"
             onClick={() => setDark(!dark)}
           >
@@ -985,6 +1039,22 @@ function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
+          <button
+            className="sidebar-action"
+            aria-label="配置说明"
+            title="配置说明（价格、平台与多设备）"
+            onClick={() => setGuideOpen(true)}
+          >
+            <BookOpen size={16} />
+          </button>
+          <button
+            className="sidebar-action"
+            aria-label="一键修复历史数据"
+            title="一键修复历史数据"
+            onClick={() => setRepairOpen(true)}
+          >
+            <Wrench size={16} />
+          </button>
           <button
             className="sidebar-action"
             aria-label="关于观测台"
@@ -1051,6 +1121,28 @@ function App() {
             <div className="about-update" ref={setUpdateTarget} />
           </div>
         </Dialog>
+      )}
+      {guideOpen && (
+        <Suspense fallback={null}>
+          <ConfigGuideDialog
+            close={() => setGuideOpen(false)}
+            openRepair={() => {
+              setGuideOpen(false);
+              setRepairOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
+      {repairOpen && (
+        <Suspense fallback={null}>
+          <HistoryRepairDialog
+            close={() => setRepairOpen(false)}
+            openGuide={() => {
+              setRepairOpen(false);
+              setGuideOpen(true);
+            }}
+          />
+        </Suspense>
       )}
       <UpdateControl target={updateTarget} onAvailable={setUpdateAvailable} />
       <main>

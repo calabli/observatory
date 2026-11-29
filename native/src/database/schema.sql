@@ -60,6 +60,17 @@ CREATE TABLE IF NOT EXISTS model_pricing (
             cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0'
         );
 
+CREATE TABLE IF NOT EXISTS provider_model_pricing (
+            provider_id TEXT NOT NULL COLLATE NOCASE,
+            model_id TEXT NOT NULL COLLATE NOCASE,
+            display_name TEXT NOT NULL,
+            input_cost_per_million TEXT NOT NULL,
+            output_cost_per_million TEXT NOT NULL,
+            cache_read_cost_per_million TEXT NOT NULL DEFAULT '0',
+            cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0',
+            PRIMARY KEY (provider_id, model_id)
+        );
+
 CREATE TABLE IF NOT EXISTS session_log_sync (
                 file_path TEXT PRIMARY KEY,
                 last_modified INTEGER NOT NULL,

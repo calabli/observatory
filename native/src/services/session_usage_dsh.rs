@@ -252,7 +252,7 @@ fn import_reader(db: &Database, reader: impl Read) -> Result<(u32, u32, bool), A
             message_id: None,
         };
         let costs = pricing_cache
-            .get(&tx, model)
+            .get_for_provider(&tx, "_dsh_session", model)
             .map(|p| {
                 let c =
                     CostCalculator::calculate_for_app("dsh", &usage, p, rust_decimal::Decimal::ONE);

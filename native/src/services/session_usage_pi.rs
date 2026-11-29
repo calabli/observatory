@@ -938,19 +938,26 @@ fn insert_pi_record(
         model: Some(record.model.clone()),
         message_id: None,
     };
-    let costs = record.costs.reported().or_else(|| {
-        pricing_cache.get(conn, &record.model).map(|pricing| {
-            let calculated =
-                CostCalculator::calculate_for_app(APP_TYPE, &usage, pricing, Decimal::ONE);
-            (
-                calculated.input_cost,
-                calculated.output_cost,
-                calculated.cache_read_cost,
-                calculated.cache_creation_cost,
-                calculated.total_cost,
-            )
-        })
-    });
+    let has_override =
+        pricing_cache.has_provider_override(conn, &record.provider_id, &record.model);
+    let costs = (!has_override)
+        .then(|| record.costs.reported())
+        .flatten()
+        .or_else(|| {
+            pricing_cache
+                .get_for_provider(conn, &record.provider_id, &record.model)
+                .map(|pricing| {
+                    let calculated =
+                        CostCalculator::calculate_for_app(APP_TYPE, &usage, pricing, Decimal::ONE);
+                    (
+                        calculated.input_cost,
+                        calculated.output_cost,
+                        calculated.cache_read_cost,
+                        calculated.cache_creation_cost,
+                        calculated.total_cost,
+                    )
+                })
+        });
     let (input_cost, output_cost, cache_read_cost, cache_write_cost, total_cost) =
         costs.unwrap_or((
             Decimal::ZERO,

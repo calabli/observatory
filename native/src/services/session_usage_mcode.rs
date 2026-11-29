@@ -14,8 +14,138 @@ pub fn sync_mcode_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
         return Ok(SessionSyncResult::default());
     }
     let source = mcode::open_database()?;
+    let mut backfilled = 0u32;
+    if db.get_setting("mcode_provider_backfill_v1")?.is_none() {
+        let (count, _) = backfill_mcode_providers_from_conn(db, Some(&source), false)?;
+        db.set_setting("mcode_provider_backfill_v1", "1")?;
+        backfilled = count as u32;
+    }
     let key = format!("mcode:{}", mcode::database_path().display());
-    sync_from_database(db, &source, &key)
+    let mut res = sync_from_database(db, &source, &key)?;
+    res.imported = res.imported.saturating_add(backfilled);
+    Ok(res)
+}
+
+/// Restore real `provider_id` for existing MCode rows (`_mcode_session`) using any
+/// `provider/model` prefix in `proxy_request_logs` or `local_runtime_token_usage`.
+pub(crate) fn backfill_mcode_providers(
+    db: &Database,
+    preview: bool,
+) -> Result<(usize, HashMap<String, String>), AppError> {
+    let source = if mcode::database_path().exists() {
+        Some(mcode::open_database()?)
+    } else {
+        None
+    };
+    let res = backfill_mcode_providers_from_conn(db, source.as_ref(), preview)?;
+    if !preview {
+        db.set_setting("mcode_provider_backfill_v1", "1")?;
+    }
+    Ok(res)
+}
+
+fn extract_mcode_provider_prefix(raw: &str) -> Option<String> {
+    let (provider, _) = raw.split_once('/')?;
+    let trimmed = provider.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") || trimmed.starts_with('_') {
+        return None;
+    }
+    Some(trimmed.chars().take(128).collect())
+}
+
+fn backfill_mcode_providers_from_conn(
+    db: &Database,
+    source: Option<&rusqlite::Connection>,
+    preview: bool,
+) -> Result<(usize, HashMap<String, String>), AppError> {
+    let pending: Vec<(String, String, Option<String>)> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT request_id, model, request_model FROM proxy_request_logs
+             WHERE app_type = 'mcode' AND provider_id = '_mcode_session'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if pending.is_empty() {
+        return Ok((0, HashMap::new()));
+    }
+
+    let mut updates = Vec::new();
+    let mut planned = HashMap::new();
+    let mut unresolved = Vec::new();
+
+    for (request_id, model, request_model) in pending {
+        if let Some(pid) = extract_mcode_provider_prefix(&model).or_else(|| {
+            request_model
+                .as_deref()
+                .and_then(extract_mcode_provider_prefix)
+        }) {
+            planned.insert(request_id.clone(), pid.clone());
+            updates.push((pid, request_id));
+        } else {
+            unresolved.push(request_id);
+        }
+    }
+
+    if !unresolved.is_empty() {
+        if let Some(source_conn) = source {
+            if let Ok(mut stmt) = source_conn.prepare(
+                "SELECT id, session_id, model FROM local_runtime_token_usage WHERE model LIKE '%/%'",
+            ) {
+                let mut by_request_id = HashMap::<String, String>::new();
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        let (id, session_id, native_model) = row;
+                        if let Some(pid) = extract_mcode_provider_prefix(&native_model) {
+                            by_request_id.insert(format!("mcode:{session_id}:{id}"), pid);
+                        }
+                    }
+                }
+                for request_id in unresolved {
+                    if let Some(pid) = by_request_id.get(&request_id) {
+                        planned.insert(request_id.clone(), pid.clone());
+                        updates.push((pid.clone(), request_id));
+                    }
+                }
+            }
+        }
+    }
+
+    if updates.is_empty() {
+        return Ok((0, planned));
+    }
+    if preview {
+        return Ok((updates.len(), planned));
+    }
+
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE proxy_request_logs
+             SET provider_id = ?1
+             WHERE request_id = ?2 AND app_type = 'mcode' AND provider_id = '_mcode_session'",
+        )?;
+        for (provider_id, request_id) in &updates {
+            changed += stmt.execute(params![provider_id, request_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok((changed, planned))
 }
 
 fn sync_from_database(
@@ -46,14 +176,25 @@ fn sync_from_database(
         let session_id: String = row.get(1)?;
         let ts: i64 = row.get(3)?;
         let native_model: Option<String> = row.get(2)?;
-        let model = match native_model.as_deref() {
-            Some(native) => native
-                .split_once('/')
-                .map_or(native, |(_, model)| model)
-                .to_string(),
-            None => history
-                .lookup(&session_id, ts)
-                .unwrap_or_else(|| "unknown".into()),
+        let (provider_id, model) = match native_model.as_deref() {
+            Some(native) => match native.split_once('/') {
+                Some((provider, model)) => {
+                    let provider = provider.trim();
+                    let pid = if !provider.is_empty() && !provider.eq_ignore_ascii_case("unknown") {
+                        provider.chars().take(128).collect::<String>()
+                    } else {
+                        "_mcode_session".to_string()
+                    };
+                    (pid, model.to_string())
+                }
+                None => ("_mcode_session".to_string(), native.to_string()),
+            },
+            None => (
+                "_mcode_session".to_string(),
+                history
+                    .lookup(&session_id, ts)
+                    .unwrap_or_else(|| "unknown".into()),
+            ),
         };
         let model = model.as_str();
         let usage = TokenUsage {
@@ -66,14 +207,14 @@ fn sync_from_database(
             message_id: None,
         };
         let native_cost: Option<f64> = row.get(9)?;
+        let has_override = pricing_cache.has_provider_override(&tx, &provider_id, model);
         let cost = match native_cost {
             // The runtime records a native cost only when it has one. A zero
             // means "not recorded": the price list decides, like for every
-            // other session source. Accepting the zero here would leave every
-            // imported record free until the next backfill.
-            Some(cost) if cost.is_finite() && cost > 0.0 => cost.to_string(),
+            // other session source. An explicit provider override wins over native cost.
+            Some(cost) if !has_override && cost.is_finite() && cost > 0.0 => cost.to_string(),
             _ => pricing_cache
-                .get(&tx, model)
+                .get_for_provider(&tx, &provider_id, model)
                 .map(|pricing| {
                     CostCalculator::calculate_for_app("mcode", &usage, pricing, Decimal::ONE)
                         .total_cost
@@ -89,11 +230,11 @@ fn sync_from_database(
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
                 total_cost_usd, latency_ms, status_code, session_id, provider_type,
                 is_streaming, cost_multiplier, created_at, data_source, input_token_semantics
-             ) VALUES (?1, '_mcode_session', 'mcode', ?2, ?2, ?3, ?4, ?5, ?6,
+             ) VALUES (?1, ?11, 'mcode', ?2, ?2, ?3, ?4, ?5, ?6,
                        '0', '0', '0', '0', ?7, 0, 200, ?8, 'mcode_session', 1, '1', ?9, 'mcode_session', ?10)",
             params![request_id, model, usage.input_tokens, usage.output_tokens,
                 usage.cache_read_tokens, usage.cache_creation_tokens, cost, session_id,
-                ts / 1000, INPUT_TOKEN_SEMANTICS_FRESH],
+                ts / 1000, INPUT_TOKEN_SEMANTICS_FRESH, provider_id],
         )?;
         result.imported += changed as u32;
         result.skipped += u32::from(changed == 0);
@@ -478,6 +619,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cost, "0.25");
+    }
+
+    #[test]
+    fn mcode_backfill_restores_provider_id_from_source_db() {
+        let source = rusqlite::Connection::open_in_memory().unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE local_runtime_token_usage (
+                    id INTEGER, session_id TEXT, model TEXT, ts INTEGER,
+                    input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+                    cache_read_tokens INTEGER, cache_write_tokens INTEGER, cost_usd REAL
+                 );
+                 INSERT INTO local_runtime_token_usage VALUES (
+                    42,'s-legacy','minimax-cn/MiniMax-M3.1-Flash',1700000000000,100,50,0,0,0,0.0
+                 );",
+            )
+            .unwrap();
+        let db = Database::memory().unwrap();
+        db.execute_batch(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                total_cost_usd, latency_ms, status_code, created_at, data_source
+             ) VALUES
+             ('mcode:s-legacy:42', '_mcode_session', 'mcode', 'MiniMax-M3.1-Flash', 'MiniMax-M3.1-Flash',
+              100, 50, 0, 0, '0', '0', '0', '0', '0', 0, 200, 1700000000, 'mcode_session');",
+        )
+        .unwrap();
+
+        let (preview_count, planned) =
+            backfill_mcode_providers_from_conn(&db, Some(&source), true).unwrap();
+        assert_eq!(preview_count, 1);
+        assert_eq!(
+            planned.get("mcode:s-legacy:42").map(String::as_str),
+            Some("minimax-cn")
+        );
+
+        let (applied, _) = backfill_mcode_providers_from_conn(&db, Some(&source), false).unwrap();
+        assert_eq!(applied, 1);
+
+        let conn = db.conn.lock().unwrap();
+        let pid: String = conn
+            .query_row(
+                "SELECT provider_id FROM proxy_request_logs WHERE request_id = 'mcode:s-legacy:42'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid, "minimax-cn");
     }
 }
 

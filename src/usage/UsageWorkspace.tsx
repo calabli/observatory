@@ -46,6 +46,7 @@ import {
   Activity,
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   Boxes,
   Database,
   Download,
@@ -57,6 +58,7 @@ import {
   Settings2,
   Tags,
   TriangleAlert,
+  Wrench,
 } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { DateTimeFields } from "./DateTimeFields";
@@ -71,6 +73,8 @@ import {
 import { UsageChart } from "./UsageChart";
 import { AppGlyph } from "./AppGlyph";
 import { PricingManager } from "./PricingManager";
+import { HistoryRepairDialog } from "./HistoryRepairDialog";
+import { ConfigGuideDialog } from "../components/ConfigGuideDialog";
 import { DeviceManager } from "./DeviceManager";
 import { RequestDetail, SourcesDialog } from "./UsageDialogs";
 import { isMobilePlatform } from "../mobile";
@@ -152,9 +156,9 @@ function UsageWorkspaceImpl({
   const [tab, setTab] = useState("logs");
   const [metric, setMetric] = useState<RankingMetric>("tokens");
   const [chartType, setChartType] = useState<"bar" | "area" | "blocks">("bar");
-  const [modal, setModal] = useState<"pricing" | "sources" | "devices" | null>(
-    null,
-  );
+  const [modal, setModal] = useState<
+    "pricing" | "sources" | "devices" | "repair" | "guide" | null
+  >(null);
   const [detail, setDetail] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [scanBusy, setScanBusy] = useState(false);
@@ -966,6 +970,14 @@ function UsageWorkspaceImpl({
             <Tags size={13} />
             价格管理
           </button>
+          <button className="button" onClick={() => setModal("repair")}>
+            <Wrench size={13} />
+            修复历史
+          </button>
+          <button className="button" onClick={() => setModal("guide")}>
+            <BookOpen size={13} />
+            配置说明
+          </button>
           <button className="button" onClick={() => setModal("sources")}>
             <Layers3 size={13} />
             数据来源
@@ -1413,6 +1425,7 @@ function UsageWorkspaceImpl({
               ["logs", "请求明细"],
               ["providers", "供应商"],
               ["models", "模型"],
+              ["modelProviders", "模型 × 平台"],
             ].map(([key, label]) => (
               <button
                 key={key}
@@ -1425,7 +1438,9 @@ function UsageWorkspaceImpl({
                     ? (logs?.total ?? 0)
                     : key === "providers"
                       ? (dashboard.data?.providers.length ?? 0)
-                      : (dashboard.data?.models.length ?? 0)}
+                      : key === "modelProviders"
+                        ? (dashboard.data?.modelProviders?.length ?? 0)
+                        : (dashboard.data?.models.length ?? 0)}
                 </span>
               </button>
             ))}
@@ -1534,15 +1549,43 @@ function UsageWorkspaceImpl({
         ) : (
           <StatsTable
             rows={
-              tab === "models"
-                ? (dashboard.data?.models ?? [])
-                : (dashboard.data?.providers ?? [])
+              tab === "modelProviders"
+                ? (dashboard.data?.modelProviders ?? [])
+                : tab === "models"
+                  ? (dashboard.data?.models ?? [])
+                  : (dashboard.data?.providers ?? [])
             }
-            model={tab === "models"}
+            mode={
+              tab === "modelProviders"
+                ? "modelProviders"
+                : tab === "models"
+                  ? "models"
+                  : "providers"
+            }
           />
         )}
       </section>
-      {modal === "pricing" && <PricingManager close={() => setModal(null)} />}
+      {modal === "pricing" && (
+        <PricingManager
+          close={() => setModal(null)}
+          openGuide={() => setModal("guide")}
+          openRepair={() => setModal("repair")}
+        />
+      )}
+      {modal === "repair" && (
+        <HistoryRepairDialog
+          close={() => setModal(null)}
+          openPricing={() => setModal("pricing")}
+          openGuide={() => setModal("guide")}
+        />
+      )}
+      {modal === "guide" && (
+        <ConfigGuideDialog
+          close={() => setModal(null)}
+          openPricing={() => setModal("pricing")}
+          openRepair={() => setModal("repair")}
+        />
+      )}
       {cycleModal !== null && (
         <CycleConfigModal
           plans={cyclePlans}

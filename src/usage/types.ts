@@ -4,6 +4,7 @@ import type {
   DailyStats,
   ProviderStats,
   ModelStats,
+  ModelProviderStats,
   PaginatedLogs,
   LogFilters,
 } from "../types/usage";
@@ -41,6 +42,7 @@ export interface Dashboard {
   trends: DailyStats[];
   providers: ProviderStats[];
   models: ModelStats[];
+  modelProviders?: ModelProviderStats[];
   logs: PaginatedLogs;
   firstDate: string | null;
   options: { models: string[]; providers: string[] };

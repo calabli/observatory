@@ -130,9 +130,9 @@ fn import_source(db: &Database, source: &Connection) -> Result<SessionSyncResult
             model: Some(model.clone()),
             message_id: None,
         };
-        let price = prices
-            .entry(model.clone())
-            .or_insert_with(|| super::usage_stats::find_model_pricing(&tx, &model));
+        let price = prices.entry(model.clone()).or_insert_with(|| {
+            super::usage_stats::find_model_pricing_for_provider(&tx, Some("_zcode_session"), &model)
+        });
         let costs = price
             .as_ref()
             .map(|p| {

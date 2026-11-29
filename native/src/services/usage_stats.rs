@@ -290,6 +290,41 @@ pub struct ModelStats {
     pub est_first_token_median_ms: Option<u64>,
 }
 
+/// Model statistics broken down by `(model, provider_id)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProviderStats {
+    pub model: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub request_count: u64,
+    pub total_tokens: u64,
+    pub total_cost: String,
+    pub avg_cost_per_request: String,
+    pub success_rate: f32,
+    pub first_token_median_ms: Option<u64>,
+    pub est_first_token_median_ms: Option<u64>,
+}
+
+/// Known provider option exposed to the Pricing Manager and filter pickers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownProvider {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub app_type: String,
+    pub request_count: u64,
+}
+
+/// Breakdown of recalculated historical cost rows across detail logs and daily rollups.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecalculateCostBreakdown {
+    pub detail_rows: u64,
+    pub rollup_rows: u64,
+    pub total: u64,
+}
+
 /// The filter of the request logs
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2385,6 +2420,244 @@ impl Database {
         Ok(stats)
     }
 
+    /// Model statistics broken down by `(model, provider_id)` so multi-cloud usage of the same model is comparable side by side.
+    pub(crate) fn model_provider_stats_impl(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        with_medians: bool,
+    ) -> Result<Vec<ModelProviderStats>, AppError> {
+        let mut detail_conditions = vec![effective_usage_log_filter_for_range(
+            conn, "l", start_date, end_date,
+        )?];
+        let mut detail_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(start) = start_date {
+            detail_conditions.push("l.created_at >= ?".to_string());
+            detail_params.push(Box::new(start));
+        }
+        if let Some(end) = end_date {
+            detail_conditions.push("l.created_at <= ?".to_string());
+            detail_params.push(Box::new(end));
+        }
+        if let Some(at) = app_type {
+            detail_conditions.push(format!("{} = ?", folded_app_type_sql("l.app_type")));
+            detail_params.push(Box::new(at.to_string()));
+        }
+        push_provider_model_filters(
+            &mut detail_conditions,
+            &mut detail_params,
+            "l",
+            "p",
+            provider_name,
+            model,
+        );
+        let detail_where = if detail_conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", detail_conditions.join(" AND "))
+        };
+        let detail_join = providers_join("l", "p");
+        let detail_provider_name = provider_name_coalesce("l", "p");
+
+        let mut rollup_conditions = Vec::new();
+        let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let rollup_bounds = compute_rollup_date_bounds(start_date, end_date)?;
+        push_rollup_date_filters(
+            &mut rollup_conditions,
+            &mut rollup_params,
+            "r.date",
+            &rollup_bounds,
+        );
+        if let Some(at) = app_type {
+            rollup_conditions.push(format!("{} = ?", folded_app_type_sql("r.app_type")));
+            rollup_params.push(Box::new(at.to_string()));
+        }
+        push_provider_model_filters(
+            &mut rollup_conditions,
+            &mut rollup_params,
+            "r",
+            "p2",
+            provider_name,
+            model,
+        );
+        let rollup_where = if rollup_conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", rollup_conditions.join(" AND "))
+        };
+        let rollup_join = providers_join("r", "p2");
+        let rollup_provider_name = provider_name_coalesce("r", "p2");
+
+        let real_total_detail = real_total_tokens_sql("l");
+        let real_total_rollup = real_total_tokens_sql("r");
+        let detail_model = effective_model_sql("l");
+        let rollup_model = effective_model_sql("r");
+
+        let sql = format!(
+            "SELECT
+                model,
+                provider_id,
+                MAX(provider_name) as provider_name,
+                SUM(request_count) as request_count,
+                SUM(total_tokens) as total_tokens,
+                SUM(total_cost) as total_cost,
+                SUM(success_count) as success_count
+            FROM (
+                SELECT {detail_model} as model,
+                    l.provider_id as provider_id,
+                    {detail_provider_name} as provider_name,
+                    COUNT(*) as request_count,
+                    COALESCE(SUM({real_total_detail}), 0) as total_tokens,
+                    COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost,
+                    COALESCE(SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0) as success_count
+                FROM proxy_request_logs l
+                {detail_join}
+                {detail_where}
+                GROUP BY {detail_model}, l.provider_id
+                UNION ALL
+                SELECT {rollup_model} as model,
+                    r.provider_id as provider_id,
+                    {rollup_provider_name} as provider_name,
+                    COALESCE(SUM(r.request_count), 0) as request_count,
+                    COALESCE(SUM({real_total_rollup}), 0) as total_tokens,
+                    COALESCE(SUM(CAST(r.total_cost_usd AS REAL)), 0) as total_cost,
+                    COALESCE(SUM(r.success_count), 0) as success_count
+                FROM usage_daily_rollups r
+                {rollup_join}
+                {rollup_where}
+                GROUP BY {rollup_model}, r.provider_id
+            )
+            GROUP BY model, provider_id
+            ORDER BY total_cost DESC, total_tokens DESC"
+        );
+
+        let key_expr = format!("({detail_model}) || CHAR(31) || l.provider_id");
+        let (first_token_ms, est_first_token_ms) = if with_medians {
+            let detail_refs: Vec<&dyn rusqlite::ToSql> =
+                detail_params.iter().map(|p| p.as_ref()).collect();
+            let from_sql = format!("FROM proxy_request_logs l {detail_join}");
+            let medians = |eligible_sql: String| {
+                first_token_medians(
+                    conn,
+                    &key_expr,
+                    &from_sql,
+                    &detail_where,
+                    &eligible_sql,
+                    &detail_refs,
+                )
+            };
+            (
+                medians(first_token_eligible_sql("l"))?,
+                medians(est_first_token_eligible_sql("l"))?,
+            )
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = detail_params;
+        params.extend(rollup_params);
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+            let model: String = row.get(0)?;
+            let provider_id: String = row.get(1)?;
+            let provider_name: String = row.get(2)?;
+            let request_count: i64 = row.get(3)?;
+            let total_tokens: i64 = row.get(4)?;
+            let total_cost: f64 = row.get(5)?;
+            let success_count: i64 = row.get(6)?;
+            let composite = format!("{model}\x1f{provider_id}");
+            let avg_cost = if request_count > 0 {
+                total_cost / request_count as f64
+            } else {
+                0.0
+            };
+            let success_rate = if request_count > 0 {
+                (success_count as f32 / request_count as f32) * 100.0
+            } else {
+                0.0
+            };
+            Ok(ModelProviderStats {
+                model,
+                provider_id,
+                provider_name,
+                request_count: request_count.max(0) as u64,
+                total_tokens: total_tokens.max(0) as u64,
+                total_cost: format!("{total_cost:.6}"),
+                avg_cost_per_request: format!("{avg_cost:.6}"),
+                success_rate,
+                first_token_median_ms: first_token_ms.get(&composite).copied(),
+                est_first_token_median_ms: est_first_token_ms.get(&composite).copied(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Distinct providers seen in logs, daily rollups, or provider pricing overrides.
+    pub(crate) fn known_providers_impl(conn: &Connection) -> Result<Vec<KnownProvider>, AppError> {
+        let detail_join = providers_join("l", "p");
+        let detail_name = provider_name_coalesce("l", "p");
+        let rollup_join = providers_join("r", "p2");
+        let rollup_name = provider_name_coalesce("r", "p2");
+        let sql = format!(
+            "SELECT
+                provider_id,
+                MAX(provider_name) as provider_name,
+                MAX(app_type) as app_type,
+                SUM(request_count) as request_count
+            FROM (
+                SELECT l.provider_id as provider_id,
+                    {detail_name} as provider_name,
+                    l.app_type as app_type,
+                    COUNT(*) as request_count
+                FROM proxy_request_logs l
+                {detail_join}
+                WHERE TRIM(l.provider_id) <> ''
+                GROUP BY l.provider_id
+                UNION ALL
+                SELECT r.provider_id as provider_id,
+                    {rollup_name} as provider_name,
+                    r.app_type as app_type,
+                    COALESCE(SUM(r.request_count), 0) as request_count
+                FROM usage_daily_rollups r
+                {rollup_join}
+                WHERE TRIM(r.provider_id) <> ''
+                GROUP BY r.provider_id
+                UNION ALL
+                SELECT pm.provider_id as provider_id,
+                    pm.provider_id as provider_name,
+                    '' as app_type,
+                    0 as request_count
+                FROM provider_model_pricing pm
+                WHERE TRIM(pm.provider_id) <> ''
+                GROUP BY pm.provider_id
+            )
+            GROUP BY LOWER(provider_id)
+            ORDER BY request_count DESC, provider_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok(KnownProvider {
+                provider_id: row.get(0)?,
+                provider_name: row.get(1)?,
+                app_type: row.get(2)?,
+                request_count: row.get::<_, i64>(3)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Get the list of the request logs (paginated)
     pub fn get_request_logs(
         &self,
@@ -2817,7 +3090,7 @@ impl Database {
     /// Recalculate stored zero-cost usage rows once pricing becomes available.
     pub(crate) fn backfill_missing_usage_costs(&self) -> Result<u64, AppError> {
         let conn = lock_conn!(self.conn);
-        Self::backfill_missing_usage_costs_on_conn(&conn, None)
+        Ok(Self::recalculate_usage_costs_on_conn(&conn, None, None, false, false, None)?.total)
     }
 
     /// Only backfill the zero-cost rows that belong to the given model_id; it is used for the precise backfill after a single pricing update.
@@ -2826,7 +3099,65 @@ impl Database {
         model_id: &str,
     ) -> Result<u64, AppError> {
         let conn = lock_conn!(self.conn);
-        Self::backfill_missing_usage_costs_on_conn(&conn, Some(model_id))
+        Ok(
+            Self::recalculate_usage_costs_on_conn(&conn, None, Some(model_id), false, false, None)?
+                .total,
+        )
+    }
+
+    /// Only backfill zero-cost rows that belong to a specific `(provider_id, model_id)`.
+    pub(crate) fn backfill_missing_usage_costs_for_provider_model(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<u64, AppError> {
+        let conn = lock_conn!(self.conn);
+        Ok(Self::recalculate_usage_costs_on_conn(
+            &conn,
+            Some(provider_id),
+            Some(model_id),
+            false,
+            false,
+            None,
+        )?
+        .total)
+    }
+
+    /// Recalculate (or preview) historical usage costs for optional `(provider_id, model_id)`.
+    /// When `include_priced` is true, rows with existing non-zero costs (and daily rollups)
+    /// are also re-evaluated against the current provider/global pricing table.
+    pub fn recalculate_usage_costs(
+        &self,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        include_priced: bool,
+        preview: bool,
+    ) -> Result<u64, AppError> {
+        Ok(self
+            .recalculate_usage_costs_detailed(provider_id, model_id, include_priced, preview, None)?
+            .total)
+    }
+
+    /// Detailed breakdown variant returning separate detail-row and rollup-row counts,
+    /// optionally overlaying in-memory `simulated_providers` (`request_id -> provider_id`)
+    /// during dry-run previews without mutating the database.
+    pub fn recalculate_usage_costs_detailed(
+        &self,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        include_priced: bool,
+        preview: bool,
+        simulated_providers: Option<&HashMap<String, String>>,
+    ) -> Result<RecalculateCostBreakdown, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::recalculate_usage_costs_on_conn(
+            &conn,
+            provider_id,
+            model_id,
+            include_priced,
+            preview,
+            simulated_providers,
+        )
     }
 
     /// How many rows a backfill would still recalculate.
@@ -2859,11 +3190,15 @@ impl Database {
         Ok(count.max(0) as u64)
     }
 
-    pub(crate) fn backfill_missing_usage_costs_on_conn(
+    pub(crate) fn recalculate_usage_costs_on_conn(
         conn: &Connection,
+        only_provider_id: Option<&str>,
         only_model_id: Option<&str>,
-    ) -> Result<u64, AppError> {
-        const BASE_SQL: &str =
+        include_priced: bool,
+        preview: bool,
+        simulated_providers: Option<&HashMap<String, String>>,
+    ) -> Result<RecalculateCostBreakdown, AppError> {
+        let mut sql = String::from(
             "SELECT request_id, provider_id, NULL AS provider_name, app_type, model, request_model,
                         cost_multiplier,
                         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
@@ -2872,15 +3207,45 @@ impl Database {
                         first_token_ms, duration_ms, status_code, error_message, created_at,
                         data_source, pricing_model, input_token_semantics
              FROM proxy_request_logs
-             WHERE CAST(total_cost_usd AS REAL) <= 0
-               AND (input_tokens > 0 OR output_tokens > 0
-                    OR cache_read_tokens > 0 OR cache_creation_tokens > 0)";
+             WHERE (input_tokens > 0 OR output_tokens > 0
+                    OR cache_read_tokens > 0 OR cache_creation_tokens > 0)",
+        );
+        if !include_priced {
+            sql.push_str(" AND CAST(total_cost_usd AS REAL) <= 0");
+        }
+        let provider_filter = only_provider_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase());
+        let filter_provider_in_sql = provider_filter.is_some() && simulated_providers.is_none();
+        if filter_provider_in_sql {
+            sql.push_str(" AND LOWER(provider_id) = ?1");
+        }
 
         let mut logs = {
-            let mut stmt = conn.prepare(BASE_SQL)?;
-            let rows = stmt.query_map([], row_to_request_log_detail)?;
-            rows.collect::<Result<Vec<_>, _>>()?
+            let mut stmt = conn.prepare(&sql)?;
+            if filter_provider_in_sql {
+                let pid = provider_filter.as_deref().unwrap_or_default();
+                let rows = stmt.query_map([pid], row_to_request_log_detail)?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            } else {
+                let rows = stmt.query_map([], row_to_request_log_detail)?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
         };
+
+        if let Some(sim_map) = simulated_providers {
+            if !sim_map.is_empty() {
+                for log in &mut logs {
+                    if let Some(sim_pid) = sim_map.get(&log.request_id) {
+                        log.provider_id = sim_pid.clone();
+                    }
+                }
+            }
+            if let Some(ref pid) = provider_filter {
+                logs.retain(|log| log.provider_id.to_ascii_lowercase() == *pid);
+            }
+        }
 
         // The row filter of the precise backfill has to share the candidates normalization of the
         // price lookup layer: an exact SQL match misses the
@@ -2889,41 +3254,247 @@ impl Database {
         // at the filter layer, so that after a pricing import
         // the historical costs only get updated at the next full backfill. A false positive is
         // harmless -- the rows without a price are skipped.
-        if let Some(model_id) = only_model_id {
-            let target = model_pricing_candidates(model_id);
-            logs.retain(|log| log_pricing_scope_matches(log, &target));
+        let target_candidates = only_model_id.map(model_pricing_candidates);
+        if let Some(ref target) = target_candidates {
+            logs.retain(|log| log_pricing_scope_matches(log, target));
         }
 
-        if logs.is_empty() {
-            return Ok(0);
+        let mut detail_rows = 0u64;
+        let mut pricing_cache: HashMap<(String, String), PricingInfo> = HashMap::new();
+
+        if preview {
+            for log in &mut logs {
+                if Self::recompute_log_costs_in_place(
+                    conn,
+                    log,
+                    &mut pricing_cache,
+                    include_priced,
+                    false,
+                )? {
+                    detail_rows += 1;
+                }
+            }
+            let rollup_rows = Self::recalculate_rollup_costs_on_conn(
+                conn,
+                provider_filter.as_deref(),
+                target_candidates.as_deref(),
+                include_priced,
+                &mut pricing_cache,
+                true,
+            )?;
+            return Ok(RecalculateCostBreakdown {
+                detail_rows,
+                rollup_rows,
+                total: detail_rows + rollup_rows,
+            });
         }
 
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| AppError::Database(format!("启动用量成本回填事务失败: {e}")))?;
 
-        let mut updated = 0u64;
-        let mut pricing_cache = HashMap::new();
         for log in &mut logs {
-            if Self::maybe_backfill_log_costs(&tx, log, &mut pricing_cache)? {
-                updated += 1;
+            if Self::recompute_log_costs_in_place(
+                &tx,
+                log,
+                &mut pricing_cache,
+                include_priced,
+                true,
+            )? {
+                detail_rows += 1;
             }
         }
+        let rollup_rows = Self::recalculate_rollup_costs_on_conn(
+            &tx,
+            provider_filter.as_deref(),
+            target_candidates.as_deref(),
+            include_priced,
+            &mut pricing_cache,
+            false,
+        )?;
         tx.commit()
             .map_err(|e| AppError::Database(format!("提交用量成本回填事务失败: {e}")))?;
 
-        if updated > 0 {
-            log::info!("已回填 {updated} 条缺失的用量成本");
+        let total = detail_rows + rollup_rows;
+        if total > 0 {
+            log::info!(
+                "已重算 {total} 条历史用量成本（明细 {detail_rows} 条，日汇总 {rollup_rows} 条）"
+            );
         }
 
+        Ok(RecalculateCostBreakdown {
+            detail_rows,
+            rollup_rows,
+            total,
+        })
+    }
+
+    fn recalculate_rollup_costs_on_conn(
+        conn: &Connection,
+        only_provider_id: Option<&str>,
+        target_candidates: Option<&[String]>,
+        include_priced: bool,
+        pricing_cache: &mut HashMap<(String, String), PricingInfo>,
+        preview: bool,
+    ) -> Result<u64, AppError> {
+        let mut sql = String::from(
+            "SELECT date, app_type, provider_id, model, request_model, pricing_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_token_semantics, total_cost_usd
+             FROM usage_daily_rollups
+             WHERE (input_tokens > 0 OR output_tokens > 0
+                    OR cache_read_tokens > 0 OR cache_creation_tokens > 0)",
+        );
+        if !include_priced {
+            sql.push_str(" AND CAST(total_cost_usd AS REAL) <= 0");
+        }
+        if only_provider_id.is_some() {
+            sql.push_str(" AND LOWER(provider_id) = ?1");
+        }
+
+        struct RollupRow {
+            date: String,
+            app_type: String,
+            provider_id: String,
+            model: String,
+            request_model: String,
+            pricing_model: String,
+            input_tokens: i64,
+            output_tokens: i64,
+            cache_read_tokens: i64,
+            cache_creation_tokens: i64,
+            input_token_semantics: i64,
+            total_cost_usd: String,
+        }
+
+        let rows = {
+            let mut stmt = conn.prepare(&sql)?;
+            let map_row = |row: &rusqlite::Row| {
+                Ok(RollupRow {
+                    date: row.get(0)?,
+                    app_type: row.get(1)?,
+                    provider_id: row.get(2)?,
+                    model: row.get(3)?,
+                    request_model: row.get(4)?,
+                    pricing_model: row.get(5)?,
+                    input_tokens: row.get(6)?,
+                    output_tokens: row.get(7)?,
+                    cache_read_tokens: row.get(8)?,
+                    cache_creation_tokens: row.get(9)?,
+                    input_token_semantics: row.get(10)?,
+                    total_cost_usd: row.get(11)?,
+                })
+            };
+            if let Some(pid) = only_provider_id {
+                stmt.query_map([pid], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map([], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+
+        let million = rust_decimal::Decimal::from(1_000_000u64);
+        let mut updated = 0u64;
+        for row in rows {
+            if crate::services::model_pricing::is_non_billable_model(&row.model) {
+                continue;
+            }
+            if let Some(target) = target_candidates {
+                let matches = [
+                    Some(row.model.as_str()),
+                    (!row.request_model.is_empty()).then_some(row.request_model.as_str()),
+                    (!row.pricing_model.is_empty()).then_some(row.pricing_model.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|field| {
+                    model_pricing_candidates(field).iter().any(|candidate| {
+                        target.iter().any(|t| {
+                            t == candidate
+                                || (should_try_pricing_prefix_match(candidate)
+                                    && t.strip_prefix(candidate.as_str())
+                                        .is_some_and(|rest| rest.starts_with('-')))
+                        })
+                    })
+                });
+                if !matches {
+                    continue;
+                }
+            }
+
+            let effective = if !is_placeholder_pricing_model(&row.pricing_model) {
+                row.pricing_model.as_str()
+            } else if !is_placeholder_pricing_model(&row.model) {
+                row.model.as_str()
+            } else if !is_placeholder_pricing_model(&row.request_model) {
+                row.request_model.as_str()
+            } else {
+                continue;
+            };
+
+            let Some(pricing) =
+                Self::get_model_pricing_cached(conn, pricing_cache, &row.provider_id, effective)?
+            else {
+                continue;
+            };
+
+            let cache_inclusive_app =
+                crate::services::sql_helpers::is_cache_inclusive_app(row.app_type.as_str());
+            let billable_input_tokens = if !cache_inclusive_app
+                || row.input_token_semantics == INPUT_TOKEN_SEMANTICS_FRESH
+            {
+                row.input_tokens.max(0) as u64
+            } else if row.input_token_semantics == INPUT_TOKEN_SEMANTICS_TOTAL {
+                (row.input_tokens.max(0) as u64)
+                    .saturating_sub(row.cache_read_tokens.max(0) as u64)
+                    .saturating_sub(row.cache_creation_tokens.max(0) as u64)
+            } else {
+                (row.input_tokens.max(0) as u64).saturating_sub(row.cache_read_tokens.max(0) as u64)
+            };
+            let total = (rust_decimal::Decimal::from(billable_input_tokens) * pricing.input
+                + rust_decimal::Decimal::from(row.output_tokens.max(0) as u64) * pricing.output
+                + rust_decimal::Decimal::from(row.cache_read_tokens.max(0) as u64)
+                    * pricing.cache_read
+                + rust_decimal::Decimal::from(row.cache_creation_tokens.max(0) as u64)
+                    * pricing.cache_creation)
+                / million;
+            let new_total = format!("{total:.6}");
+            let old_decimal = rust_decimal::Decimal::from_str(&row.total_cost_usd)
+                .unwrap_or(rust_decimal::Decimal::ZERO);
+            if format!("{old_decimal:.6}") == new_total {
+                continue;
+            }
+            if !preview {
+                conn.execute(
+                    "UPDATE usage_daily_rollups
+                     SET total_cost_usd = ?1
+                     WHERE date = ?2 AND app_type = ?3 AND provider_id = ?4
+                       AND model = ?5 AND request_model = ?6 AND pricing_model = ?7",
+                    params![
+                        new_total,
+                        row.date,
+                        row.app_type,
+                        row.provider_id,
+                        row.model,
+                        row.request_model,
+                        row.pricing_model
+                    ],
+                )?;
+            }
+            updated += 1;
+        }
         Ok(updated)
     }
 
-    /// Try to backfill the cost fields of a single log. Returns whether something was actually written (true = it was UPDATED, false = it was skipped).
-    fn maybe_backfill_log_costs(
+    /// Try to backfill or recompute the cost fields of a single log.
+    /// Returns whether the cost changed (and writes to SQLite when `write` is true).
+    fn recompute_log_costs_in_place(
         conn: &Connection,
         log: &mut RequestLogDetail,
-        pricing_cache: &mut HashMap<String, PricingInfo>,
+        pricing_cache: &mut HashMap<(String, String), PricingInfo>,
+        include_priced: bool,
+        write: bool,
     ) -> Result<bool, AppError> {
         let existing_cost = rust_decimal::Decimal::from_str(&log.total_cost_usd)
             .unwrap_or(rust_decimal::Decimal::ZERO);
@@ -2933,7 +3504,7 @@ impl Database {
             || log.cache_read_tokens > 0
             || log.cache_creation_tokens > 0;
 
-        if has_cost || !has_usage {
+        if (!include_priced && has_cost) || !has_usage {
             return Ok(false);
         }
 
@@ -2993,44 +3564,58 @@ impl Database {
         let base_total = input_cost + output_cost + cache_read_cost + cache_creation_cost;
         let total_cost = base_total * multiplier;
 
-        log.input_cost_usd = format!("{input_cost:.6}");
-        log.output_cost_usd = format!("{output_cost:.6}");
-        log.cache_read_cost_usd = format!("{cache_read_cost:.6}");
-        log.cache_creation_cost_usd = format!("{cache_creation_cost:.6}");
-        log.total_cost_usd = format!("{total_cost:.6}");
+        let new_input = format!("{input_cost:.6}");
+        let new_output = format!("{output_cost:.6}");
+        let new_cache_read = format!("{cache_read_cost:.6}");
+        let new_cache_creation = format!("{cache_creation_cost:.6}");
+        let new_total = format!("{total_cost:.6}");
 
-        conn.execute(
-            "UPDATE proxy_request_logs
-             SET input_cost_usd = ?1,
-                 output_cost_usd = ?2,
-                 cache_read_cost_usd = ?3,
-                 cache_creation_cost_usd = ?4,
-                 total_cost_usd = ?5
-             WHERE request_id = ?6",
-            params![
-                log.input_cost_usd,
-                log.output_cost_usd,
-                log.cache_read_cost_usd,
-                log.cache_creation_cost_usd,
-                log.total_cost_usd,
-                log.request_id
-            ],
-        )
-        .map_err(|e| AppError::Database(format!("更新请求成本失败: {e}")))?;
+        if include_priced && format!("{existing_cost:.6}") == new_total {
+            return Ok(false);
+        }
+
+        if write {
+            log.input_cost_usd = new_input;
+            log.output_cost_usd = new_output;
+            log.cache_read_cost_usd = new_cache_read;
+            log.cache_creation_cost_usd = new_cache_creation;
+            log.total_cost_usd = new_total;
+
+            conn.execute(
+                "UPDATE proxy_request_logs
+                 SET input_cost_usd = ?1,
+                     output_cost_usd = ?2,
+                     cache_read_cost_usd = ?3,
+                     cache_creation_cost_usd = ?4,
+                     total_cost_usd = ?5
+                 WHERE request_id = ?6",
+                params![
+                    log.input_cost_usd,
+                    log.output_cost_usd,
+                    log.cache_read_cost_usd,
+                    log.cache_creation_cost_usd,
+                    log.total_cost_usd,
+                    log.request_id
+                ],
+            )
+            .map_err(|e| AppError::Database(format!("更新请求成本失败: {e}")))?;
+        }
 
         Ok(true)
     }
 
     fn get_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<(String, String), PricingInfo>,
+        provider_id: &str,
         model: &str,
     ) -> Result<Option<PricingInfo>, AppError> {
-        if let Some(info) = cache.get(model) {
+        let key = (provider_id.trim().to_ascii_lowercase(), model.to_string());
+        if let Some(info) = cache.get(&key) {
             return Ok(Some(info.clone()));
         }
 
-        let row = find_model_pricing_row(conn, model)?;
+        let row = find_model_pricing_row_for_provider(conn, Some(provider_id), model)?;
         let Some((input, output, cache_read, cache_creation)) = row else {
             return Ok(None);
         };
@@ -3046,13 +3631,13 @@ impl Database {
                 .map_err(|e| AppError::Database(format!("解析缓存写入价格失败: {e}")))?,
         };
 
-        cache.insert(model.to_string(), pricing.clone());
+        cache.insert(key, pricing.clone());
         Ok(Some(pricing))
     }
 
     fn get_log_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<(String, String), PricingInfo>,
         log: &RequestLogDetail,
     ) -> Result<Option<PricingInfo>, AppError> {
         // The pricing base at write time is already stored (v11+): the backfill only recomputes with
@@ -3070,10 +3655,12 @@ impl Database {
             .as_deref()
             .filter(|pm| !is_placeholder_pricing_model(pm))
         {
-            return Self::get_model_pricing_cached(conn, cache, pricing_model);
+            return Self::get_model_pricing_cached(conn, cache, &log.provider_id, pricing_model);
         }
 
-        if let Some(pricing) = Self::get_model_pricing_cached(conn, cache, &log.model)? {
+        if let Some(pricing) =
+            Self::get_model_pricing_cached(conn, cache, &log.provider_id, &log.model)?
+        {
             return Ok(Some(pricing));
         }
 
@@ -3096,7 +3683,7 @@ impl Database {
             return Ok(None);
         }
 
-        Self::get_model_pricing_cached(conn, cache, request_model)
+        Self::get_model_pricing_cached(conn, cache, &log.provider_id, request_model)
     }
 }
 
@@ -3384,7 +3971,15 @@ pub(crate) fn rollup_dates(
 }
 
 pub(crate) fn find_model_pricing(conn: &Connection, model_id: &str) -> Option<ModelPricing> {
-    find_model_pricing_row(conn, model_id)
+    find_model_pricing_for_provider(conn, None, model_id)
+}
+
+pub(crate) fn find_model_pricing_for_provider(
+    conn: &Connection,
+    provider_id: Option<&str>,
+    model_id: &str,
+) -> Option<ModelPricing> {
+    find_model_pricing_row_for_provider(conn, provider_id, model_id)
         .ok()
         .flatten()
         .and_then(|(input, output, cache_read, cache_creation)| {
@@ -3392,13 +3987,63 @@ pub(crate) fn find_model_pricing(conn: &Connection, model_id: &str) -> Option<Mo
         })
 }
 
-pub(crate) fn find_model_pricing_row(
+pub(crate) fn has_provider_model_pricing(
     conn: &Connection,
+    provider_id: &str,
+    model_id: &str,
+) -> bool {
+    let provider_id = provider_id.trim();
+    if provider_id.is_empty() {
+        return false;
+    }
+    let candidates = model_pricing_candidates(model_id);
+    if candidates.is_empty() {
+        return false;
+    }
+    for candidate in &candidates {
+        if matches!(
+            query_provider_model_pricing_exact(conn, provider_id, candidate),
+            Ok(Some(_))
+        ) {
+            return true;
+        }
+    }
+    for candidate in &candidates {
+        if should_try_pricing_prefix_match(candidate)
+            && matches!(
+                query_provider_model_pricing_prefix(conn, provider_id, candidate),
+                Ok(Some(_))
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn find_model_pricing_row_for_provider(
+    conn: &Connection,
+    provider_id: Option<&str>,
     model_id: &str,
 ) -> Result<Option<(String, String, String, String)>, AppError> {
     let candidates = model_pricing_candidates(model_id);
     if candidates.is_empty() {
         return Ok(None);
+    }
+
+    if let Some(pid) = provider_id.map(str::trim).filter(|v| !v.is_empty()) {
+        for candidate in &candidates {
+            if let Some(row) = query_provider_model_pricing_exact(conn, pid, candidate)? {
+                return Ok(Some(row));
+            }
+        }
+        for candidate in &candidates {
+            if should_try_pricing_prefix_match(candidate) {
+                if let Some(row) = query_provider_model_pricing_prefix(conn, pid, candidate)? {
+                    return Ok(Some(row));
+                }
+            }
+        }
     }
 
     for candidate in &candidates {
@@ -3416,6 +4061,14 @@ pub(crate) fn find_model_pricing_row(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+pub(crate) fn find_model_pricing_row(
+    conn: &Connection,
+    model_id: &str,
+) -> Result<Option<(String, String, String, String)>, AppError> {
+    find_model_pricing_row_for_provider(conn, None, model_id)
 }
 
 /// The row filter of the precise backfill: it counts as related when any model field of the
@@ -3447,6 +4100,57 @@ fn log_pricing_scope_matches(log: &RequestLogDetail, target_candidates: &[String
 pub(crate) fn is_placeholder_pricing_model(model_id: &str) -> bool {
     let normalized = model_id.trim().to_ascii_lowercase();
     normalized.is_empty() || matches!(normalized.as_str(), "unknown" | "null" | "none")
+}
+
+fn query_provider_model_pricing_exact(
+    conn: &Connection,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Option<(String, String, String, String)>, AppError> {
+    conn.query_row(
+        "SELECT input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+         FROM provider_model_pricing
+         WHERE provider_id = ?1 COLLATE NOCASE AND model_id = ?2 COLLATE NOCASE",
+        params![provider_id, model_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(|e| AppError::Database(format!("查询平台模型定价失败: {e}")))
+}
+
+fn query_provider_model_pricing_prefix(
+    conn: &Connection,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Option<(String, String, String, String)>, AppError> {
+    let pattern = format!("{model_id}-%");
+    conn.query_row(
+        "SELECT input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+         FROM provider_model_pricing
+         WHERE provider_id = ?1 COLLATE NOCASE AND model_id LIKE ?2
+         ORDER BY LENGTH(model_id) ASC
+         LIMIT 1",
+        params![provider_id, pattern],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(|e| AppError::Database(format!("查询平台模型前缀定价失败: {e}")))
 }
 
 fn query_model_pricing_exact(
@@ -6838,6 +7542,87 @@ mod tests {
         // Test a model that does not exist
         let result = find_model_pricing_row(&conn, "unknown-model-123")?;
         assert!(result.is_none(), "不应该匹配不存在的模型");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_recalculate_detailed_covers_zero_cost_rollups_and_simulated_providers(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('sim-model', 'Sim Model', '1', '2', '0', '0')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_model_pricing (
+                    provider_id, model_id, display_name, input_cost_per_million,
+                    output_cost_per_million, cache_read_cost_per_million,
+                    cache_creation_cost_per_million
+                 ) VALUES ('deepseek', 'sim-model', 'DeepSeek Sim', '10', '20', '0', '0')",
+                [],
+            )?;
+            // Existing priced detail row currently under _opencode_session with global $3.00 cost
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                 ) VALUES (
+                    'req-sim-1', '_opencode_session', 'opencode', 'sim-model', 'sim-model',
+                    1000000, 1000000, 0, 0, '1.000000', '2.000000', '0', '0', '3.000000',
+                    100, 200, 1700000000, 'opencode_session'
+                 )",
+                [],
+            )?;
+            // Zero-cost historical daily rollup
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, request_model, pricing_model,
+                    request_count, success_count, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                    total_cost_usd, avg_latency_ms
+                 ) VALUES (
+                    '2026-09-01', 'opencode', 'deepseek', 'sim-model', 'sim-model', '',
+                    1, 1, 1000000, 0, 0, 0, 1, '0', 100
+                 )",
+                [],
+            )?;
+        }
+
+        // Preview with simulated provider backfill (overwrite=true): both the detail row
+        // (changing from $3 global to $30 deepseek) and the zero-cost rollup ($10 deepseek) match.
+        let mut simulated = HashMap::new();
+        simulated.insert("req-sim-1".to_string(), "deepseek".to_string());
+        let epoch_before = db.data_epoch();
+        let preview =
+            db.recalculate_usage_costs_detailed(None, None, true, true, Some(&simulated))?;
+        assert_eq!(preview.detail_rows, 1);
+        assert_eq!(preview.rollup_rows, 1);
+        assert_eq!(preview.total, 2);
+        assert_eq!(
+            db.data_epoch(),
+            epoch_before,
+            "preview must not mutate DB or advance write_epoch"
+        );
+
+        // Missing-only backfill (include_priced=false) must now also backfill zero-cost rollups.
+        let missing = db.recalculate_usage_costs_detailed(None, None, false, false, None)?;
+        assert_eq!(missing.detail_rows, 0);
+        assert_eq!(missing.rollup_rows, 1);
+        let conn = lock_conn!(db.conn);
+        let rollup_cost: String = conn.query_row(
+            "SELECT total_cost_usd FROM usage_daily_rollups WHERE date = '2026-09-01'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(rollup_cost, "10.000000");
 
         Ok(())
     }

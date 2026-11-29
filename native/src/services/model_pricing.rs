@@ -43,6 +43,8 @@ fn default_file_version() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPricingInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     pub model_id: String,
     pub display_name: String,
     pub input_cost_per_million: String,
@@ -90,6 +92,8 @@ struct ModelPricingFile {
     models_dev_sync: ModelsDevSyncConfig,
     #[serde(default)]
     models: Vec<ModelPricingInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    provider_models: Vec<ModelPricingInfo>,
     #[serde(default)]
     deleted_model_ids: Vec<String>,
 }
@@ -100,6 +104,7 @@ impl Default for ModelPricingFile {
             version: MODEL_PRICING_FILE_VERSION,
             models_dev_sync: ModelsDevSyncConfig::default(),
             models: Vec::new(),
+            provider_models: Vec::new(),
             deleted_model_ids: Vec::new(),
         }
     }
@@ -135,11 +140,18 @@ fn normalize_decimal(label: &str, value: &str) -> Result<String, AppError> {
     Ok(value.to_string())
 }
 
+fn normalize_provider_id(provider_id: Option<&str>) -> Option<String> {
+    provider_id
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+}
+
 fn normalize_pricing(entry: ModelPricingInfo) -> Result<ModelPricingInfo, AppError> {
     // The model id is a key, not a display value: the built-in prices, the
     // models.dev ids and the ids the user types by hand spell the same model
     // in different cases. They all address one row, so the id is kept in the
     // canonical lower-case form.
+    let provider_id = normalize_provider_id(entry.provider_id.as_deref());
     let model_id = entry.model_id.trim().to_ascii_lowercase();
     let display_name = entry.display_name.trim().to_string();
     if model_id.is_empty() {
@@ -158,6 +170,7 @@ fn normalize_pricing(entry: ModelPricingInfo) -> Result<ModelPricingInfo, AppErr
     }
 
     Ok(ModelPricingInfo {
+        provider_id,
         model_id,
         display_name,
         input_cost_per_million: normalize_decimal("input_cost", &entry.input_cost_per_million)?,
@@ -221,16 +234,26 @@ fn normalize_file(mut file: ModelPricingFile) -> Result<ModelPricingFile, AppErr
         .into_iter()
         .collect::<BTreeSet<_>>();
     let mut models = BTreeMap::new();
+    let mut provider_models = BTreeMap::new();
     for entry in file.models {
         let entry = normalize_pricing(entry)?;
-        if !deleted.contains(&entry.model_id) {
+        if let Some(provider_id) = entry.provider_id.clone() {
+            provider_models.insert((provider_id, entry.model_id.clone()), entry);
+        } else if !deleted.contains(&entry.model_id) {
             models.insert(entry.model_id.clone(), entry);
+        }
+    }
+    for entry in file.provider_models {
+        let entry = normalize_pricing(entry)?;
+        if let Some(provider_id) = entry.provider_id.clone() {
+            provider_models.insert((provider_id, entry.model_id.clone()), entry);
         }
     }
 
     file.version = MODEL_PRICING_FILE_VERSION;
     file.models_dev_sync = normalize_sync_config(file.models_dev_sync);
     file.models = models.into_values().collect();
+    file.provider_models = provider_models.into_values().collect();
     file.deleted_model_ids = deleted.into_iter().collect();
     Ok(file)
 }
@@ -303,6 +326,43 @@ fn upsert_pricing(
         .map_err(|error| AppError::Database(format!("更新模型定价失败: {error}")))
 }
 
+fn upsert_provider_pricing(
+    transaction: &Transaction<'_>,
+    provider_id: &str,
+    entry: &ModelPricingInfo,
+) -> Result<usize, AppError> {
+    let provider_id = provider_id.trim().to_ascii_lowercase();
+    let model_id = entry.model_id.trim().to_ascii_lowercase();
+    transaction
+        .execute(
+            "INSERT INTO provider_model_pricing (
+                provider_id, model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(provider_id, model_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                input_cost_per_million = excluded.input_cost_per_million,
+                output_cost_per_million = excluded.output_cost_per_million,
+                cache_read_cost_per_million = excluded.cache_read_cost_per_million,
+                cache_creation_cost_per_million = excluded.cache_creation_cost_per_million
+            WHERE display_name <> excluded.display_name
+               OR input_cost_per_million <> excluded.input_cost_per_million
+               OR output_cost_per_million <> excluded.output_cost_per_million
+               OR cache_read_cost_per_million <> excluded.cache_read_cost_per_million
+               OR cache_creation_cost_per_million <> excluded.cache_creation_cost_per_million",
+            params![
+                provider_id,
+                model_id,
+                entry.display_name,
+                entry.input_cost_per_million,
+                entry.output_cost_per_million,
+                entry.cache_read_cost_per_million,
+                entry.cache_creation_cost_per_million
+            ],
+        )
+        .map_err(|error| AppError::Database(format!("更新平台模型定价失败: {error}")))
+}
+
 fn apply_file_to_database(
     db: &Database,
     file: &ModelPricingFile,
@@ -312,6 +372,11 @@ fn apply_file_to_database(
     let mut upserted = 0;
     for entry in &file.models {
         upserted += upsert_pricing(&transaction, entry)?;
+    }
+    for entry in &file.provider_models {
+        if let Some(provider_id) = entry.provider_id.as_deref() {
+            upserted += upsert_provider_pricing(&transaction, provider_id, entry)?;
+        }
     }
     let mut deleted = 0;
     for model_id in &file.deleted_model_ids {
@@ -430,15 +495,30 @@ fn update_model_pricing_batch_inner(
     if entries.is_empty() {
         return Ok(0);
     }
-    let mut normalized = BTreeMap::new();
+    let mut global_normalized = BTreeMap::new();
+    let mut provider_normalized = BTreeMap::new();
     for entry in entries {
         let entry = normalize_pricing(entry)?;
-        normalized.insert(entry.model_id.clone(), entry);
+        if let Some(provider_id) = entry.provider_id.clone() {
+            provider_normalized.insert((provider_id, entry.model_id.clone()), entry);
+        } else {
+            global_normalized.insert(entry.model_id.clone(), entry);
+        }
     }
-    let entries = normalized.into_values().collect::<Vec<_>>();
-    let model_ids = entries
+    let global_entries = global_normalized.into_values().collect::<Vec<_>>();
+    let provider_entries = provider_normalized.into_values().collect::<Vec<_>>();
+    let global_model_ids = global_entries
         .iter()
         .map(|entry| entry.model_id.clone())
+        .collect::<Vec<_>>();
+    let provider_model_keys = provider_entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .provider_id
+                .as_ref()
+                .map(|pid| (pid.clone(), entry.model_id.clone()))
+        })
         .collect::<Vec<_>>();
 
     sync_local_model_pricing(db)?;
@@ -452,22 +532,43 @@ fn update_model_pricing_batch_inner(
             .into_iter()
             .map(|entry| (entry.model_id.clone(), entry))
             .collect::<BTreeMap<_, _>>();
-        let updated_ids = entries
+        let mut file_provider_models = file
+            .provider_models
+            .into_iter()
+            .filter_map(|entry| {
+                entry
+                    .provider_id
+                    .clone()
+                    .map(|pid| ((pid, entry.model_id.clone()), entry))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let updated_global_ids = global_entries
             .iter()
             .map(|entry| entry.model_id.clone())
             .collect::<BTreeSet<_>>();
-        for entry in &entries {
+        for entry in &global_entries {
             file_models.insert(entry.model_id.clone(), entry.clone());
         }
+        for entry in &provider_entries {
+            if let Some(pid) = entry.provider_id.clone() {
+                file_provider_models.insert((pid, entry.model_id.clone()), entry.clone());
+            }
+        }
         file.models = file_models.into_values().collect();
+        file.provider_models = file_provider_models.into_values().collect();
         file.deleted_model_ids
-            .retain(|model_id| !updated_ids.contains(model_id));
+            .retain(|model_id| !updated_global_ids.contains(model_id));
 
         let mut conn = lock_conn!(db.conn);
         let transaction = conn.transaction()?;
         let mut changed = 0;
-        for entry in &entries {
+        for entry in &global_entries {
             changed += upsert_pricing(&transaction, entry)?;
+        }
+        for entry in &provider_entries {
+            if let Some(pid) = entry.provider_id.as_deref() {
+                changed += upsert_provider_pricing(&transaction, pid, entry)?;
+            }
         }
         write_file_unlocked(&file)?;
         transaction.commit()?;
@@ -480,9 +581,16 @@ fn update_model_pricing_batch_inner(
                 log::warn!("批量更新模型定价后回填历史用量成本失败: {error}");
             }
         } else {
-            for model_id in model_ids {
+            for model_id in global_model_ids {
                 if let Err(error) = db.backfill_missing_usage_costs_for_model(&model_id) {
                     log::warn!("模型定价更新后回填历史用量成本失败 (model_id={model_id}): {error}");
+                }
+            }
+            for (provider_id, model_id) in provider_model_keys {
+                if let Err(error) =
+                    db.backfill_missing_usage_costs_for_provider_model(&provider_id, &model_id)
+                {
+                    log::warn!("平台模型定价更新后回填历史用量成本失败 (provider_id={provider_id}, model_id={model_id}): {error}");
                 }
             }
         }
@@ -499,6 +607,43 @@ pub fn update_model_pricing_batch(
     entries: Vec<ModelPricingInfo>,
 ) -> Result<usize, AppError> {
     update_model_pricing_batch_inner(db, entries, true)
+}
+
+pub fn delete_model_pricing_scoped(
+    db: &Database,
+    provider_id: Option<&str>,
+    model_id: &str,
+) -> Result<(), AppError> {
+    let Some(provider_id) = normalize_provider_id(provider_id) else {
+        return delete_model_pricing(db, model_id);
+    };
+    let model_id = model_id.trim().to_ascii_lowercase();
+    if model_id.is_empty() {
+        return Err(AppError::localized(
+            "usage.modelIdRequired",
+            "模型 ID 不能为空",
+            "Model ID is required",
+        ));
+    }
+
+    sync_local_model_pricing(db)?;
+    let _file_guard = file_lock()
+        .lock()
+        .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
+    let mut file = load_or_create_file_unlocked()?;
+    file.provider_models.retain(|entry| {
+        !(entry.provider_id.as_deref() == Some(provider_id.as_str()) && entry.model_id == model_id)
+    });
+
+    let mut conn = lock_conn!(db.conn);
+    let transaction = conn.transaction()?;
+    transaction.execute(
+        "DELETE FROM provider_model_pricing WHERE provider_id = ?1 AND model_id = ?2",
+        params![provider_id, model_id],
+    )?;
+    write_file_unlocked(&file)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 pub fn delete_model_pricing(db: &Database, model_id: &str) -> Result<(), AppError> {
@@ -557,6 +702,7 @@ mod tests {
 
     fn sample_pricing() -> ModelPricingInfo {
         ModelPricingInfo {
+            provider_id: None,
             model_id: "custom-model".to_string(),
             display_name: "Custom Model".to_string(),
             input_cost_per_million: "1.25".to_string(),
@@ -926,6 +1072,116 @@ mod tests {
                 )
                 .expect("count pricing rows");
             assert_eq!(count, 0);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn provider_pricing_overrides_global_persists_and_recalculates_history() {
+        with_test_home(|db, path| {
+            let mut global = sample_pricing();
+            global.model_id = "multi-cloud-model".to_string();
+            global.input_cost_per_million = "2".to_string();
+            global.output_cost_per_million = "4".to_string();
+            update_model_pricing(db, global).expect("save global pricing");
+
+            {
+                let conn = db.conn.lock().expect("lock db");
+                conn.execute_batch(
+                    "INSERT INTO proxy_request_logs
+                     (request_id, provider_id, app_type, model, request_model, input_tokens, output_tokens,
+                      cache_read_tokens, cache_creation_tokens, input_cost_usd, output_cost_usd,
+                      cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd, latency_ms,
+                      status_code, provider_type, is_streaming, cost_multiplier, created_at, data_source)
+                     VALUES
+                     ('r-or', 'openrouter', 'opencode', 'multi-cloud-model', 'multi-cloud-model', 1000000, 0, 0, 0, '2', '0', '0', '0', '2.000000', 10, 200, 'opencode_session', 1, '1', 1700000000, 'opencode_session'),
+                     ('r-ds', 'deepseek', 'opencode', 'multi-cloud-model', 'multi-cloud-model', 1000000, 0, 0, 0, '2', '0', '0', '0', '2.000000', 10, 200, 'opencode_session', 1, '1', 1700000001, 'opencode_session');
+                     INSERT INTO usage_daily_rollups
+                     (date, app_type, provider_id, model, request_model, pricing_model, request_count, success_count,
+                      input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                      total_cost_usd, avg_latency_ms)
+                     VALUES
+                     ('2025-01-01', 'opencode', 'openrouter', 'multi-cloud-model', '', '', 1, 1, 1000000, 0, 0, 0, 2, '2.000000', 10);",
+                )
+                .expect("seed logs");
+            }
+
+            let mut or_override = sample_pricing();
+            or_override.provider_id = Some("OpenRouter".to_string());
+            or_override.model_id = "Multi-Cloud-Model".to_string();
+            or_override.input_cost_per_million = "8".to_string();
+            or_override.output_cost_per_million = "16".to_string();
+            update_model_pricing(db, or_override).expect("save provider override");
+
+            // Check JSON persistence
+            let content = fs::read_to_string(path).expect("read pricing file");
+            let file: ModelPricingFile = serde_json::from_str(&content).expect("parse file");
+            assert_eq!(file.provider_models.len(), 1);
+            assert_eq!(
+                file.provider_models[0].provider_id.as_deref(),
+                Some("openrouter")
+            );
+            assert_eq!(file.provider_models[0].model_id, "multi-cloud-model");
+
+            // Preview and recalculate priced history for openrouter only
+            let preview = db
+                .recalculate_usage_costs(Some("openrouter"), Some("multi-cloud-model"), true, true)
+                .expect("preview recalculate");
+            assert_eq!(preview, 2); // 1 detail log + 1 daily rollup
+
+            let updated = db
+                .recalculate_usage_costs(Some("openrouter"), Some("multi-cloud-model"), true, false)
+                .expect("apply recalculate");
+            assert_eq!(updated, 2);
+
+            {
+                let conn = db.conn.lock().expect("lock db");
+                let or_cost: String = conn
+                    .query_row(
+                        "SELECT total_cost_usd FROM proxy_request_logs WHERE request_id = 'r-or'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let ds_cost: String = conn
+                    .query_row(
+                        "SELECT total_cost_usd FROM proxy_request_logs WHERE request_id = 'r-ds'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let rollup_cost: String = conn
+                    .query_row(
+                        "SELECT total_cost_usd FROM usage_daily_rollups WHERE provider_id = 'openrouter'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(or_cost, "8.000000");
+                assert_eq!(ds_cost, "2.000000");
+                assert_eq!(rollup_cost, "8.000000");
+            }
+
+            // Delete only the provider override; global pricing must remain untouched
+            delete_model_pricing_scoped(db, Some("openrouter"), "multi-cloud-model")
+                .expect("delete provider override");
+            let conn = db.conn.lock().expect("lock db");
+            let or_remaining: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM provider_model_pricing WHERE provider_id = 'openrouter'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let global_remaining: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM model_pricing WHERE model_id = 'multi-cloud-model'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(or_remaining, 0);
+            assert_eq!(global_remaining, 1);
         });
     }
 }

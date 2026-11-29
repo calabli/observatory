@@ -477,6 +477,8 @@ impl UsageBackend {
             )?;
             let providers = Database::provider_stats_impl(conn, s, e, a, p, m, true)?;
             let models = Database::model_stats_impl(conn, s, e, a, p, m, true)?;
+            let model_providers =
+                Database::model_provider_stats_impl(conn, s, e, a, p, m, true)?;
             let mut count_cache = db
                 .log_count_cache
                 .lock()
@@ -515,7 +517,7 @@ impl UsageBackend {
                     )
                 };
             Ok::<_, AppError>(
-                json!({"summary":summary,"trends":trends,"providers":providers,"models":models,"logs":logs,"byApp":by_app,"firstDate":first_date,"options":{"models":option_models,"providers":option_providers}}),
+                json!({"summary":summary,"trends":trends,"providers":providers,"models":models,"modelProviders":model_providers,"logs":logs,"byApp":by_app,"firstDate":first_date,"options":{"models":option_models,"providers":option_providers}}),
             )
         })?;
         store_result(key, &value);
@@ -1099,18 +1101,60 @@ impl UsageBackend {
                     db.ensure_model_pricing_seeded()?;
                     model_pricing::sync_local_model_pricing(db)?;
                     let conn = lock_conn!(db.conn);
-                    let mut stmt=conn.prepare("SELECT model_id,display_name,input_cost_per_million,output_cost_per_million,cache_read_cost_per_million,cache_creation_cost_per_million FROM model_pricing ORDER BY model_id")?;
-                    let rows = stmt.query_map([], |r| {
-                        Ok(model_pricing::ModelPricingInfo {
-                            model_id: r.get(0)?,
-                            display_name: r.get(1)?,
-                            input_cost_per_million: r.get(2)?,
-                            output_cost_per_million: r.get(3)?,
-                            cache_read_cost_per_million: r.get(4)?,
-                            cache_creation_cost_per_million: r.get(5)?,
-                        })
-                    })?;
-                    to_json(rows.collect::<Result<Vec<_>, _>>()?)
+                    let mut out = Vec::new();
+                    {
+                        let mut stmt = conn.prepare(
+                            "SELECT provider_id, model_id, display_name,
+                                    input_cost_per_million, output_cost_per_million,
+                                    cache_read_cost_per_million, cache_creation_cost_per_million
+                             FROM provider_model_pricing
+                             ORDER BY provider_id, model_id",
+                        )?;
+                        let rows = stmt.query_map([], |r| {
+                            Ok(model_pricing::ModelPricingInfo {
+                                provider_id: Some(r.get(0)?),
+                                model_id: r.get(1)?,
+                                display_name: r.get(2)?,
+                                input_cost_per_million: r.get(3)?,
+                                output_cost_per_million: r.get(4)?,
+                                cache_read_cost_per_million: r.get(5)?,
+                                cache_creation_cost_per_million: r.get(6)?,
+                            })
+                        })?;
+                        for row in rows {
+                            out.push(row?);
+                        }
+                    }
+                    {
+                        let mut stmt = conn.prepare(
+                            "SELECT model_id, display_name,
+                                    input_cost_per_million, output_cost_per_million,
+                                    cache_read_cost_per_million, cache_creation_cost_per_million
+                             FROM model_pricing
+                             ORDER BY model_id",
+                        )?;
+                        let rows = stmt.query_map([], |r| {
+                            Ok(model_pricing::ModelPricingInfo {
+                                provider_id: None,
+                                model_id: r.get(0)?,
+                                display_name: r.get(1)?,
+                                input_cost_per_million: r.get(2)?,
+                                output_cost_per_million: r.get(3)?,
+                                cache_read_cost_per_million: r.get(4)?,
+                                cache_creation_cost_per_million: r.get(5)?,
+                            })
+                        })?;
+                        for row in rows {
+                            out.push(row?);
+                        }
+                    }
+                    to_json(out)
+                })
+                .await
+            }
+            "known_providers" => {
+                self.call_blocking(move |db| {
+                    db.with_read_connection(|conn| to_json(Database::known_providers_impl(conn)?))
                 })
                 .await
             }
@@ -1136,27 +1180,161 @@ impl UsageBackend {
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::InvalidInput("Model ID is required".into()))?
                     .to_string();
+                let provider_id = args
+                    .get("providerId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
                 self.call_blocking(move |db| {
-                    model_pricing::delete_model_pricing(db, &id)?;
+                    model_pricing::delete_model_pricing_scoped(db, provider_id.as_deref(), &id)?;
                     Ok(json!(true))
                 })
                 .await
             }
             "pricing_backfill" => {
-                // Recompute the historical costs that have no price yet. It is a
-                // full-table scan plus a batch update, so it has to leave the
-                // async thread. The preview reports the scope first, so the
-                // user can see what the recalculation would touch.
+                // Recompute historical costs (either missing-only or full scoped recalculation).
                 let preview = args
                     .get("preview")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let include_priced = args
+                    .get("includePriced")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let provider_id = args
+                    .get("providerId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                let model_id = args
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
                 self.call_blocking(move |db| {
-                    if preview {
-                        to_json(db.pending_backfill_count()?)
-                    } else {
-                        to_json(db.backfill_missing_usage_costs()?)
+                    to_json(db.recalculate_usage_costs(
+                        provider_id.as_deref(),
+                        model_id.as_deref(),
+                        include_priced,
+                        preview,
+                    )?)
+                })
+                .await
+            }
+            "history_repair" => {
+                let preview = args
+                    .get("preview")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let repair_providers = args
+                    .get("repairProviders")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let recalculate_costs = args
+                    .get("recalculateCosts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let overwrite_existing_costs = args
+                    .get("overwriteExistingCosts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.call_blocking(move |db| {
+                    let mut warnings: Vec<String> = Vec::new();
+                    let mut simulated_providers = std::collections::HashMap::<String, String>::new();
+                    let mut opencode_count = 0usize;
+                    let mut codex_count = 0usize;
+                    let mut kimi_count = 0usize;
+                    let mut mcode_count = 0usize;
+
+                    if repair_providers {
+                        match crate::services::session_usage_opencode::backfill_opencode_providers(
+                            db, preview,
+                        ) {
+                            Ok((count, map)) => {
+                                opencode_count = count;
+                                if preview {
+                                    simulated_providers.extend(map);
+                                }
+                            }
+                            Err(e) => warnings.push(format!("OpenCode: {e}")),
+                        }
+                        match crate::services::session_usage_codex::backfill_codex_providers(
+                            db, preview,
+                        ) {
+                            Ok((count, map)) => {
+                                codex_count = count;
+                                if preview {
+                                    simulated_providers.extend(map);
+                                }
+                            }
+                            Err(e) => warnings.push(format!("Codex: {e}")),
+                        }
+                        match crate::services::session_usage_kimi::backfill_kimi_providers(
+                            db, preview,
+                        ) {
+                            Ok((count, map)) => {
+                                kimi_count = count;
+                                if preview {
+                                    simulated_providers.extend(map);
+                                }
+                            }
+                            Err(e) => warnings.push(format!("Kimi Code: {e}")),
+                        }
+                        match crate::services::session_usage_mcode::backfill_mcode_providers(
+                            db, preview,
+                        ) {
+                            Ok((count, map)) => {
+                                mcode_count = count;
+                                if preview {
+                                    simulated_providers.extend(map);
+                                }
+                            }
+                            Err(e) => warnings.push(format!("MiniMax Code: {e}")),
+                        }
                     }
+
+                    let costs = if recalculate_costs {
+                        db.recalculate_usage_costs_detailed(
+                            None,
+                            None,
+                            overwrite_existing_costs,
+                            preview,
+                            preview.then_some(&simulated_providers),
+                        )?
+                    } else {
+                        usage_stats::RecalculateCostBreakdown::default()
+                    };
+
+                    let provider_total = opencode_count + codex_count + kimi_count + mcode_count;
+                    if !preview && (provider_total > 0 || costs.total > 0) {
+                        log::info!(
+                            "[HISTORY-REPAIR] 已修复历史数据: 回刷平台 {} 条 (opencode={}, codex={}, kimi={}, mcode={}), 重算费用 {} 条 (明细={}, 日汇总={})",
+                            provider_total,
+                            opencode_count,
+                            codex_count,
+                            kimi_count,
+                            mcode_count,
+                            costs.total,
+                            costs.detail_rows,
+                            costs.rollup_rows
+                        );
+                    }
+
+                    Ok(json!({
+                        "preview": preview,
+                        "providers": {
+                            "total": provider_total,
+                            "opencode": opencode_count,
+                            "codex": codex_count,
+                            "kimi": kimi_count,
+                            "mcode": mcode_count,
+                        },
+                        "costs": costs,
+                        "warnings": warnings,
+                    }))
                 })
                 .await
             }

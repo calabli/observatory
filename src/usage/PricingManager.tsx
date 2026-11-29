@@ -1,6 +1,7 @@
 import { useDeferredValue, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  BookOpen,
   Download,
   Plus,
   RefreshCw,
@@ -8,17 +9,39 @@ import {
   Check,
   Pencil,
   Trash2,
+  Wrench,
 } from "lucide-react";
 import { usageCall } from "../native/usageClient";
-import type { ModelPricing } from "../types/usage";
+import type { KnownProvider, ModelPricing } from "../types/usage";
 import { isNonNegativeDecimalString } from "../types/usage";
 import { usageApi } from "../lib/api/usage";
 import { syncModelsDevPricing } from "../lib/modelsDevAutoSync";
 import { fetchModelsDev } from "../lib/modelsDev";
-import { flattenModels, toModelPricing } from "../lib/modelsDevPricing";
+import {
+  flattenModels,
+  toModelPricing,
+  toProviderModelPricing,
+} from "../lib/modelsDevPricing";
 import { UsageDialog, friendlyError } from "./ui";
 
+const COMMON_CLOUD_PROVIDERS = [
+  "anthropic",
+  "openai",
+  "google",
+  "deepseek",
+  "minimax-cn",
+  "openrouter",
+  "amazon-bedrock",
+  "google-vertex",
+  "alibaba",
+  "volcengine",
+  "moonshotai",
+  "zai",
+  "xai",
+];
+
 const blank: ModelPricing = {
+  providerId: "",
   modelId: "",
   displayName: "",
   inputCostPerMillion: "0",
@@ -26,19 +49,44 @@ const blank: ModelPricing = {
   cacheReadCostPerMillion: "0",
   cacheCreationCostPerMillion: "0",
 };
-export function PricingManager({ close }: { close: () => void }) {
+
+type BackfillScope = {
+  count: number;
+  providerId?: string;
+  modelId?: string;
+  includePriced: boolean;
+  label: string;
+};
+
+export function PricingManager({
+  close,
+  openGuide,
+  openRepair,
+}: {
+  close: () => void;
+  openGuide?: () => void;
+  openRepair?: () => void;
+}) {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
+  const [scopeFilter, setScopeFilter] = useState<string>("__all__");
   const [catalogSearch, setCatalogSearch] = useState("");
   // The models.dev catalog holds thousands of entries and is filtered key by
   // key: keep the input responsive and filter with a low-priority value.
   const deferredCatalogSearch = useDeferredValue(catalogSearch);
   const [editing, setEditing] = useState<ModelPricing | null>(null);
   const [catalog, setCatalog] = useState(false);
+  const [includePricedBackfill, setIncludePricedBackfill] = useState(false);
   const [message, setMessage] = useState("");
+
   const prices = useQuery({
     queryKey: ["usage", "prices"],
     queryFn: () => usageCall<ModelPricing[]>("pricing_list"),
+  });
+  const knownProviders = useQuery({
+    queryKey: ["usage", "known-providers"],
+    queryFn: () => usageCall<KnownProvider[]>("known_providers"),
+    staleTime: 30000,
   });
   const config = useQuery({
     queryKey: ["usage", "price-config"],
@@ -50,34 +98,99 @@ export function PricingManager({ close }: { close: () => void }) {
     enabled: catalog,
     staleTime: 3600000,
   });
+
+  const providerLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of knownProviders.data ?? []) {
+      map.set(p.providerId.toLowerCase(), p.providerName || p.providerId);
+    }
+    return map;
+  }, [knownProviders.data]);
+
+  const providerSuggestions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: { id: string; label: string }[] = [];
+    for (const p of knownProviders.data ?? []) {
+      const id = p.providerId.trim();
+      const key = id.toLowerCase();
+      if (!id || seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        id,
+        label:
+          p.providerName && p.providerName !== id
+            ? `${id} (${p.providerName})`
+            : id,
+      });
+    }
+    for (const id of COMMON_CLOUD_PROVIDERS) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      list.push({ id, label: id });
+    }
+    return list;
+  }, [knownProviders.data]);
+
+  const scopeFilterOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of prices.data ?? []) {
+      if (p.providerId) set.add(p.providerId.toLowerCase());
+    }
+    for (const kp of knownProviders.data ?? []) {
+      if (kp.providerId) set.add(kp.providerId.toLowerCase());
+    }
+    return Array.from(set).sort();
+  }, [prices.data, knownProviders.data]);
+
   const entries = useMemo(
     () =>
       remote.data
         ? flattenModels(remote.data).filter((x) =>
-            (x.modelName + " " + x.modelId + " " + x.providerName)
+            (
+              x.modelName +
+              " " +
+              x.modelId +
+              " " +
+              x.providerName +
+              " " +
+              x.providerId
+            )
               .toLowerCase()
               .includes(deferredCatalogSearch.toLowerCase()),
           )
         : [],
     [remote.data, deferredCatalogSearch],
   );
+
   const changed = async () => {
     await qc.invalidateQueries({ queryKey: ["usage"] });
   };
+
   const save = useMutation({
-    mutationFn: (value: ModelPricing) => usageCall("pricing_update", value),
-    onSuccess: async () => {
+    mutationFn: (value: ModelPricing) =>
+      usageCall("pricing_update", {
+        ...value,
+        providerId: value.providerId?.trim() || undefined,
+      }),
+    onSuccess: async (_r, value) => {
+      const scoped = value.providerId?.trim();
       setEditing(null);
-      setMessage("模型价格已保存；缺失费用的历史记录已尝试补算。");
+      setMessage(
+        scoped
+          ? `已保存平台「${scoped}」下 ${value.modelId} 的专属单价；如需更新已有历史费用，请点该行的重算按钮。`
+          : "模型价格已保存；缺失费用的历史记录已尝试补算。",
+      );
       await changed();
     },
   });
+
   const updateConfig = useMutation({
     mutationFn: usageApi.saveModelsDevSyncConfig,
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["usage", "price-config"] });
     },
   });
+
   const sync = useMutation({
     mutationFn: () => syncModelsDevPricing(config.data, true),
     onSuccess: async (r) => {
@@ -85,56 +198,95 @@ export function PricingManager({ close }: { close: () => void }) {
       await changed();
     },
   });
+
   const importPrice = useMutation({
-    mutationFn: async (key: string) => {
+    mutationFn: async ({
+      key,
+      byProvider,
+    }: {
+      key: string;
+      byProvider: boolean;
+    }) => {
       const entry =
         remote.data && flattenModels(remote.data).find((x) => x.key === key);
       if (!entry) throw new Error("未找到所选模型");
-      await usageApi.updateModelPricingBatch(toModelPricing([entry]));
-      if (config.data)
+      const batch = byProvider
+        ? toProviderModelPricing([entry])
+        : toModelPricing([entry]);
+      await usageApi.updateModelPricingBatch(batch);
+      if (!byProvider && config.data) {
         await usageApi.saveModelsDevSyncConfig({
           ...config.data.config,
           selectedModelKeys: [
             ...new Set([...config.data.config.selectedModelKeys, key]),
           ],
         });
+      }
+      return { entry, byProvider };
     },
-    onSuccess: async () => {
-      setMessage("已导入定价并加入后续同步范围。");
+    onSuccess: async ({ entry, byProvider }) => {
+      setMessage(
+        byProvider
+          ? `已导入平台「${entry.providerId}」专属定价：${entry.normalizedId}。`
+          : "已导入全局定价并加入后续同步范围。",
+      );
       setCatalog(false);
       await changed();
     },
   });
+
   const remove = useMutation({
-    mutationFn: (modelId: string) => usageCall("pricing_delete", { modelId }),
+    mutationFn: (target: { modelId: string; providerId?: string }) =>
+      usageCall("pricing_delete", {
+        modelId: target.modelId,
+        providerId: target.providerId || undefined,
+      }),
     onSuccess: changed,
   });
-  // Recompute the history that has no cost yet: the rows that were imported
-  // before their model had a price, and the rows of a model whose price was
-  // missing when it was written. The first call only reports the scope, so
-  // the user sees what the recalculation would touch before it runs.
-  const [backfillScope, setBackfillScope] = useState<number | null>(null);
+
+  const [backfillScope, setBackfillScope] = useState<BackfillScope | null>(
+    null,
+  );
   const backfill = useMutation({
-    mutationFn: (preview: boolean) =>
-      usageCall<number>("pricing_backfill", { preview }),
-    onSuccess: async (result, preview) => {
-      if (preview) {
+    mutationFn: (req: {
+      preview: boolean;
+      providerId?: string;
+      modelId?: string;
+      includePriced: boolean;
+      label: string;
+    }) =>
+      usageCall<number>("pricing_backfill", {
+        preview: req.preview,
+        providerId: req.providerId || undefined,
+        modelId: req.modelId || undefined,
+        includePriced: req.includePriced,
+      }),
+    onSuccess: async (result, req) => {
+      if (req.preview) {
         if (result > 0) {
-          setBackfillScope(result);
+          setBackfillScope({
+            count: result,
+            providerId: req.providerId,
+            modelId: req.modelId,
+            includePriced: req.includePriced,
+            label: req.label,
+          });
         } else {
-          setMessage("没有需要重新计算的历史记录。");
+          setBackfillScope(null);
+          setMessage(`${req.label}：没有需要变更的历史记录。`);
         }
         return;
       }
       setBackfillScope(null);
       setMessage(
         result > 0
-          ? `已重新计算 ${result} 条历史记录的费用。`
-          : "没有需要重新计算的历史记录。",
+          ? `${req.label}：已重新计算 ${result} 条历史记录的费用。`
+          : `${req.label}：没有需要变更的历史记录。`,
       );
       await changed();
     },
   });
+
   const error =
     prices.error ||
     config.error ||
@@ -145,36 +297,79 @@ export function PricingManager({ close }: { close: () => void }) {
     importPrice.error ||
     backfill.error ||
     remove.error;
-  const rows =
-    prices.data?.filter((p) =>
-      (p.modelId + " " + p.displayName)
+
+  const rows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return (prices.data ?? []).filter((p) => {
+      if (scopeFilter === "__global__" && p.providerId) return false;
+      if (
+        scopeFilter !== "__all__" &&
+        scopeFilter !== "__global__" &&
+        (p.providerId ?? "").toLowerCase() !== scopeFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      const providerLabel = p.providerId
+        ? `${p.providerId} ${providerLabelMap.get(p.providerId.toLowerCase()) ?? ""}`
+        : "全局 默认";
+      return `${p.modelId} ${p.displayName} ${providerLabel}`
         .toLowerCase()
-        .includes(search.toLowerCase()),
-    ) ?? [];
+        .includes(q);
+    });
+  }, [prices.data, scopeFilter, search, providerLabelMap]);
+
+  const overrideCount = useMemo(
+    () => (prices.data ?? []).filter((p) => Boolean(p.providerId)).length,
+    [prices.data],
+  );
+
   return (
     <UsageDialog title="模型价格管理" close={close} wide>
       <div className="price-sync-header">
         <div>
           <strong>models.dev 自动同步</strong>
-          <p>启动时检查，距离上次成功同步满 6 小时才再次拉取。</p>
+          <p>
+            启动时检查，满 6 小时拉取全局默认价；平台专属单价优先于全局默认价。
+          </p>
         </div>
         <div className="price-sync-actions">
           <button
             className="button"
-            onClick={() => backfill.mutate(backfillScope === null)}
+            onClick={() => {
+              if (
+                backfillScope &&
+                !backfillScope.providerId &&
+                !backfillScope.modelId &&
+                backfillScope.includePriced === includePricedBackfill
+              ) {
+                backfill.mutate({
+                  preview: false,
+                  includePriced: includePricedBackfill,
+                  label: includePricedBackfill
+                    ? "全量覆盖重算"
+                    : "补算未计价记录",
+                });
+              } else {
+                backfill.mutate({
+                  preview: true,
+                  includePriced: includePricedBackfill,
+                  label: includePricedBackfill
+                    ? "全量覆盖重算"
+                    : "补算未计价记录",
+                });
+              }
+            }}
             disabled={backfill.isPending}
-            title={
-              backfillScope === null
-                ? "查看还有多少条历史记录没有费用"
-                : "按当前价格重新计算这些历史记录"
-            }
           >
             <RefreshCw size={13} />
             {backfill.isPending
               ? "计算中…"
-              : backfillScope === null
-                ? "重新计算历史费用"
-                : `确认重算 ${backfillScope} 条`}
+              : backfillScope &&
+                  !backfillScope.providerId &&
+                  !backfillScope.modelId
+                ? `确认重算 ${backfillScope.count} 条`
+                : "重新计算历史费用"}
           </button>
           <button
             className="button"
@@ -184,13 +379,44 @@ export function PricingManager({ close }: { close: () => void }) {
             <RefreshCw size={13} />
             {sync.isPending ? "同步中…" : "立即同步"}
           </button>
+          {openRepair && (
+            <button type="button" className="button" onClick={openRepair}>
+              <Wrench size={13} />
+              修复历史
+            </button>
+          )}
+          {openGuide && (
+            <button type="button" className="button" onClick={openGuide}>
+              <BookOpen size={13} />
+              配置说明
+            </button>
+          )}
         </div>
       </div>
+
       {backfillScope !== null && (
         <div className="usage-note">
-          将按当前价格重新计算这 {backfillScope}{" "}
-          条没有费用的历史记录；已有费用的记录不会被改动，仍然找不到价格的会保持为
-          0。
+          <strong>{backfillScope.label}</strong>：将按当前（含平台专属）定价重算{" "}
+          {backfillScope.count} 条历史记录
+          {backfillScope.includePriced
+            ? "（含已有费用的明细与日汇总）。"
+            : "（仅补算费用为 0 的记录）。"}
+          <button
+            className="button primary"
+            style={{ marginLeft: 8 }}
+            disabled={backfill.isPending}
+            onClick={() =>
+              backfill.mutate({
+                preview: false,
+                providerId: backfillScope.providerId,
+                modelId: backfillScope.modelId,
+                includePriced: backfillScope.includePriced,
+                label: backfillScope.label,
+              })
+            }
+          >
+            确认执行
+          </button>
           <button
             className="text-button"
             onClick={() => setBackfillScope(null)}
@@ -199,6 +425,7 @@ export function PricingManager({ close }: { close: () => void }) {
           </button>
         </div>
       )}
+
       {config.data && (
         <div className="usage-switches">
           <label>
@@ -229,6 +456,17 @@ export function PricingManager({ close }: { close: () => void }) {
             />
             包括常用模型
           </label>
+          <label title="开启后「重新计算历史费用」会按最新（含平台专属）单价覆盖已有费用，并同步更新日汇总">
+            <input
+              type="checkbox"
+              checked={includePricedBackfill}
+              onChange={(e) => {
+                setIncludePricedBackfill(e.target.checked);
+                setBackfillScope(null);
+              }}
+            />
+            重算时覆盖已有费用
+          </label>
           <span className="muted">
             {config.data.config.lastSyncAt
               ? "最近同步 " +
@@ -237,14 +475,16 @@ export function PricingManager({ close }: { close: () => void }) {
           </span>
         </div>
       )}
+
       {config.data?.config.lastSyncError && (
         <p className="usage-error">
           上次同步失败：{config.data.config.lastSyncError}
         </p>
       )}
       <div className="usage-note">
-        单位：USD / 百万
-        Token。手动价格若仍参与自动同步，后续同步可能覆盖它。已有非零历史费用不会整体重算；需要时可点「重新计算历史费用」，只补齐还没有费用的记录。
+        单位：USD / 百万 Token。查价优先级：
+        <strong>(平台 provider_id, 模型)</strong> 专属价 →{" "}
+        <strong>全局默认价</strong>。当前已配置 {overrideCount} 条平台专属定价。
       </div>
       {message && (
         <div className="usage-success" role="status">
@@ -257,35 +497,61 @@ export function PricingManager({ close }: { close: () => void }) {
           {friendlyError(error)}
         </p>
       )}
+
       <div className="filter-row">
         <label className="search">
           <Search size={13} />
           <input
-            placeholder="搜索模型定价"
+            placeholder="搜索模型或平台"
             aria-label="搜索模型定价"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
         </label>
         <div className="filters">
+          <select
+            aria-label="按平台筛选定价"
+            value={scopeFilter}
+            onChange={(e) => setScopeFilter(e.target.value)}
+          >
+            <option value="__all__">全部范围</option>
+            <option value="__global__">仅全局默认</option>
+            {scopeFilterOptions.map((pid) => {
+              const label = providerLabelMap.get(pid);
+              return (
+                <option key={pid} value={pid}>
+                  {label && label !== pid ? `${pid} · ${label}` : pid}
+                </option>
+              );
+            })}
+          </select>
           <button className="button" onClick={() => setCatalog(!catalog)}>
             <Download size={13} />从 models.dev 导入
           </button>
           <button
             className="button primary"
-            onClick={() => setEditing({ ...blank })}
+            onClick={() =>
+              setEditing({
+                ...blank,
+                providerId:
+                  scopeFilter !== "__all__" && scopeFilter !== "__global__"
+                    ? scopeFilter
+                    : "",
+              })
+            }
           >
             <Plus size={13} />
             新增价格
           </button>
         </div>
       </div>
+
       {catalog && (
         <section className="usage-editor">
-          <h3>选择模型与价格来源</h3>
+          <h3>选择模型与云平台价格来源</h3>
           <input
             className="usage-input"
-            placeholder="搜索模型、厂商"
+            placeholder="搜索模型、云厂商（如 openrouter、deepseek、minimax-cn、bedrock）"
             aria-label="搜索 models.dev 模型"
             value={catalogSearch}
             onChange={(e) => setCatalogSearch(e.target.value)}
@@ -299,29 +565,68 @@ export function PricingManager({ close }: { close: () => void }) {
                   <span>
                     <strong>{e.modelName}</strong>
                     <small>
-                      {e.providerName} · {e.modelId}
+                      {e.providerId} ({e.providerName}) · {e.modelId}
                     </small>
                   </span>
                   <code>
                     {e.input} / {e.output}
                   </code>
-                  <button
-                    className="button"
-                    disabled={importPrice.isPending}
-                    onClick={() => importPrice.mutate(e.key)}
-                  >
-                    导入
-                  </button>
+                  <span className="usage-catalog-actions">
+                    <button
+                      className="button primary"
+                      disabled={importPrice.isPending}
+                      title={`仅作用于平台 ${e.providerId}`}
+                      onClick={() =>
+                        importPrice.mutate({ key: e.key, byProvider: true })
+                      }
+                    >
+                      按平台导入
+                    </button>
+                    <button
+                      className="button"
+                      disabled={importPrice.isPending}
+                      title="设为所有平台共用的全局默认价"
+                      onClick={() =>
+                        importPrice.mutate({ key: e.key, byProvider: false })
+                      }
+                    >
+                      全局导入
+                    </button>
+                  </span>
                 </div>
               ))}
             </div>
           )}
         </section>
       )}
+
       {editing && (
         <section className="usage-editor">
-          <h3>编辑模型价格</h3>
+          <h3>
+            {editing.providerId?.trim()
+              ? `编辑平台专属价格（${editing.providerId.trim()}）`
+              : "编辑全局默认价格"}
+          </h3>
           <div className="usage-price-fields">
+            <label>
+              平台 / 供应商（可选，留空 = 全局默认）
+              <input
+                list="observatory-provider-options"
+                aria-label="平台价格字段"
+                placeholder="例如 deepseek / openrouter / minimax-cn"
+                value={editing.providerId ?? ""}
+                onChange={(e) =>
+                  setEditing({ ...editing, providerId: e.target.value })
+                }
+              />
+              <datalist id="observatory-provider-options">
+                {providerSuggestions.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </datalist>
+            </label>
             {(
               [
                 ["modelId", "模型 ID"],
@@ -336,7 +641,7 @@ export function PricingManager({ close }: { close: () => void }) {
                 {label}
                 <input
                   aria-label={label + "价格字段"}
-                  value={editing[key]}
+                  value={editing[key] ?? ""}
                   onChange={(e) =>
                     setEditing({ ...editing, [key]: e.target.value })
                   }
@@ -375,10 +680,12 @@ export function PricingManager({ close }: { close: () => void }) {
           </div>
         </section>
       )}
+
       <div className="table-wrap usage-price-table">
         <table>
           <thead>
             <tr>
+              <th>平台</th>
               <th>模型</th>
               <th className="numeric">输入</th>
               <th className="numeric">输出</th>
@@ -388,49 +695,95 @@ export function PricingManager({ close }: { close: () => void }) {
             </tr>
           </thead>
           <tbody>
-            {rows.slice(0, 100).map((p) => (
-              <tr key={p.modelId}>
-                <td>
-                  {p.displayName}
-                  <small className="cell-sub">{p.modelId}</small>
-                </td>
-                <td className="numeric">{p.inputCostPerMillion}</td>
-                <td className="numeric">{p.outputCostPerMillion}</td>
-                <td className="numeric">{p.cacheReadCostPerMillion}</td>
-                <td className="numeric">{p.cacheCreationCostPerMillion}</td>
-                <td>
-                  <span className="inline">
-                    <button
-                      className="icon-button"
-                      aria-label={"编辑 " + p.modelId}
-                      onClick={() => setEditing({ ...p })}
+            {rows.slice(0, 100).map((p) => {
+              const rowKey = `${p.providerId ?? "__global__"}::${p.modelId}`;
+              const scopeName = p.providerId
+                ? providerLabelMap.get(p.providerId.toLowerCase()) ||
+                  p.providerId
+                : "全局默认";
+              return (
+                <tr key={rowKey}>
+                  <td>
+                    <span
+                      className={`usage-price-scope-badge ${p.providerId ? "is-provider" : ""}`}
+                      title={p.providerId ?? "全局默认"}
                     >
-                      <Pencil size={12} />
-                    </button>
-                    <button
-                      className="icon-button"
-                      aria-label={"删除 " + p.modelId}
-                      onClick={() => {
-                        if (
-                          window.confirm(
-                            `删除 ${p.modelId} 的定价？已有请求与费用会保留。`,
-                          )
-                        )
-                          remove.mutate(p.modelId);
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </span>
-                </td>
-              </tr>
-            ))}
+                      {scopeName}
+                    </span>
+                    {p.providerId && scopeName !== p.providerId && (
+                      <small className="cell-sub">{p.providerId}</small>
+                    )}
+                  </td>
+                  <td>
+                    {p.displayName}
+                    <small className="cell-sub">{p.modelId}</small>
+                  </td>
+                  <td className="numeric">{p.inputCostPerMillion}</td>
+                  <td className="numeric">{p.outputCostPerMillion}</td>
+                  <td className="numeric">{p.cacheReadCostPerMillion}</td>
+                  <td className="numeric">{p.cacheCreationCostPerMillion}</td>
+                  <td>
+                    <span className="inline">
+                      <button
+                        className="icon-button"
+                        title="按当前单价覆盖重算该模型历史费用"
+                        aria-label={`重算 ${p.providerId ? p.providerId + " " : ""}${p.modelId}`}
+                        disabled={backfill.isPending}
+                        onClick={() =>
+                          backfill.mutate({
+                            preview: true,
+                            providerId: p.providerId,
+                            modelId: p.modelId,
+                            includePriced: true,
+                            label: p.providerId
+                              ? `重算 ${p.providerId} / ${p.modelId}`
+                              : `重算 ${p.modelId}`,
+                          })
+                        }
+                      >
+                        <RefreshCw size={12} />
+                      </button>
+                      <button
+                        className="icon-button"
+                        aria-label={"编辑 " + p.modelId}
+                        onClick={() =>
+                          setEditing({ ...p, providerId: p.providerId ?? "" })
+                        }
+                      >
+                        <Pencil size={12} />
+                      </button>
+                      <button
+                        className="icon-button"
+                        aria-label={"删除 " + p.modelId}
+                        onClick={() => {
+                          const targetDesc = p.providerId
+                            ? `平台 ${p.providerId} 下 ${p.modelId}`
+                            : p.modelId;
+                          if (
+                            window.confirm(
+                              `删除 ${targetDesc} 的定价？已有请求与费用会保留。`,
+                            )
+                          ) {
+                            remove.mutate({
+                              modelId: p.modelId,
+                              providerId: p.providerId,
+                            });
+                          }
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
       <p className="hint">
-        共 {rows.length} 个模型
-        {rows.length > 100 ? "，显示前 100 个，请搜索缩小范围" : ""}
+        共 {rows.length} 条定价
+        {rows.length > 100 ? "，显示前 100 条，请搜索缩小范围" : ""}
         。价格配置独立保存于 {config.data?.configPath ?? "观测台数据目录"}。
       </p>
     </UsageDialog>

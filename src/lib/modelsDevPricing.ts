@@ -219,3 +219,24 @@ export function toModelPricing(entries: ModelsDevEntry[]): ModelPricing[] {
   }
   return Array.from(byModelId.values());
 }
+
+export function toProviderModelPricing(
+  entries: ModelsDevEntry[],
+): ModelPricing[] {
+  const byKey = new Map<string, ModelPricing>();
+  for (const entry of entries) {
+    const providerId = entry.providerId.trim().toLowerCase();
+    const key = `${providerId}/${entry.normalizedId}`;
+    if (byKey.has(key)) continue;
+    byKey.set(key, {
+      providerId: providerId || undefined,
+      modelId: entry.normalizedId,
+      displayName: entry.modelName,
+      inputCostPerMillion: formatPrice(entry.input),
+      outputCostPerMillion: formatPrice(entry.output),
+      cacheReadCostPerMillion: formatPrice(entry.cacheRead),
+      cacheCreationCostPerMillion: formatPrice(entry.cacheWrite),
+    });
+  }
+  return Array.from(byKey.values());
+}

@@ -36,6 +36,7 @@ struct OpenCodeMessageData {
     cache_read_tokens: u32,
     cache_write_tokens: u32,
     cost: f64,
+    provider_id: Option<String>,
     model_id: String,
     timestamp_ms: i64,
     /// The end of the duration is taken from time.streamed first (the end of the stream, without
@@ -115,8 +116,10 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
     let cursors = crate::services::session_usage::load_sync_cursors(db)?;
     let last_modified = cursors.get(&db_path_str).map_or(0, |c| c.last_modified);
 
-    // Skip the file when it did not change
-    if file_modified <= last_modified {
+    let needs_provider_backfill = db.get_setting("opencode_provider_backfill_v1")?.is_none();
+
+    // Skip the file when it did not change and no one-time provider backfill is pending
+    if file_modified <= last_modified && !needs_provider_backfill {
         return Ok(SessionSyncResult {
             imported: 0,
             skipped: 0,
@@ -131,6 +134,26 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
     let opencode_conn =
         rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
+
+    if needs_provider_backfill {
+        let backfilled = backfill_existing_opencode_providers(db, &opencode_conn)?;
+        db.set_setting("opencode_provider_backfill_v1", "1")?;
+        if backfilled > 0 {
+            log::info!(
+                "[OPENCODE-SYNC] 已为 {backfilled} 条历史 OpenCode 记录回填真实 provider_id"
+            );
+        }
+        if file_modified <= last_modified {
+            return Ok(SessionSyncResult {
+                imported: backfilled as u32,
+                skipped: 0,
+                files_scanned: 1,
+                suspected_duplicates: 0,
+                deferred_files: 0,
+                errors: vec![],
+            });
+        }
+    }
 
     let mut result = SessionSyncResult {
         imported: 0,
@@ -221,6 +244,133 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
     }
 
     Ok(result)
+}
+
+/// Backfill real `providerID` for existing OpenCode rows (`_opencode_session`).
+/// When `preview` is true, returns the count and planned `request_id -> provider_id`
+/// mapping without writing to the database.
+pub(crate) fn backfill_opencode_providers(
+    db: &Database,
+    preview: bool,
+) -> Result<(usize, std::collections::HashMap<String, String>), AppError> {
+    let db_path = get_opencode_db_path();
+    if !db_path.exists() {
+        return Ok((0, std::collections::HashMap::new()));
+    }
+    let opencode_conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
+    let res = backfill_existing_opencode_providers_with_preview(db, &opencode_conn, preview)?;
+    if !preview {
+        db.set_setting("opencode_provider_backfill_v1", "1")?;
+    }
+    Ok(res)
+}
+
+/// One-time backfill: restore real `providerID` for existing OpenCode rows that were
+/// previously imported with the `_opencode_session` placeholder.
+fn backfill_existing_opencode_providers(
+    db: &Database,
+    opencode_conn: &rusqlite::Connection,
+) -> Result<usize, AppError> {
+    Ok(backfill_existing_opencode_providers_with_preview(db, opencode_conn, false)?.0)
+}
+
+fn backfill_existing_opencode_providers_with_preview(
+    db: &Database,
+    opencode_conn: &rusqlite::Connection,
+    preview: bool,
+) -> Result<(usize, std::collections::HashMap<String, String>), AppError> {
+    let pending_ids: Vec<String> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT request_id FROM proxy_request_logs
+             WHERE app_type = 'opencode' AND provider_id = '_opencode_session'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if pending_ids.is_empty() {
+        return Ok((0, std::collections::HashMap::new()));
+    }
+
+    let mut providers_by_msg = std::collections::HashMap::<String, String>::new();
+    let queries = [
+        (
+            "session_message",
+            "SELECT id, data FROM session_message WHERE type IN ('assistant', 'compaction')",
+        ),
+        ("message", "SELECT id, data FROM message"),
+    ];
+    for (table, sql) in queries {
+        if !sqlite_table_exists(opencode_conn, table)? {
+            continue;
+        }
+        let mut stmt = opencode_conn
+            .prepare(sql)
+            .map_err(|e| AppError::Database(format!("查询 OpenCode {table} 失败: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| AppError::Database(format!("读取 OpenCode {table} 失败: {e}")))?;
+        for row in rows.flatten() {
+            let (msg_id, data_json) = row;
+            if providers_by_msg.contains_key(&msg_id) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&data_json) else {
+                continue;
+            };
+            if let Some(pid) = value
+                .get("providerID")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    value
+                        .get("model")
+                        .and_then(|m| m.get("providerID"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
+            {
+                providers_by_msg.insert(msg_id, pid.chars().take(128).collect());
+            }
+        }
+    }
+
+    let mut updates = Vec::new();
+    let mut planned = std::collections::HashMap::new();
+    for request_id in pending_ids {
+        if let Some((_, msg_id)) = request_id.rsplit_once(':') {
+            if let Some(provider_id) = providers_by_msg.get(msg_id) {
+                planned.insert(request_id.clone(), provider_id.clone());
+                updates.push((provider_id.clone(), request_id));
+            }
+        }
+    }
+    if updates.is_empty() {
+        return Ok((0, planned));
+    }
+    if preview {
+        return Ok((updates.len(), planned));
+    }
+
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE proxy_request_logs
+             SET provider_id = ?1
+             WHERE request_id = ?2 AND provider_id = '_opencode_session'",
+        )?;
+        for (provider_id, request_id) in &updates {
+            changed += stmt.execute(rusqlite::params![provider_id, request_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok((changed, planned))
 }
 
 /// Query the (id, sync_watermark) of all the sessions
@@ -381,8 +531,21 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
 
     let cost = value.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-    // V1 puts the model ID into the `modelID` string; the `model` of V2 is an
-    // `{ id, providerID, variant }` object (the plain string form is supported as well).
+    // V1 puts the model ID into the `modelID` string and provider into `providerID`;
+    // V2 puts `{ id, providerID, variant }` inside `model` (plain string also supported).
+    let provider_id = value
+        .get("providerID")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            value
+                .get("model")
+                .and_then(|m| m.get("providerID"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
+        .map(|v| v.chars().take(128).collect());
+
     let model_id = value
         .get("modelID")
         .and_then(|v| v.as_str())
@@ -431,6 +594,7 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         cache_read_tokens,
         cache_write_tokens,
         cost,
+        provider_id,
         model_id,
         timestamp_ms,
         latency_ms,
@@ -516,9 +680,14 @@ fn insert_opencode_message_on_conn(
         return Ok(false);
     }
 
-    // If opencode already provided the cost, use it; otherwise compute it from the model pricing
+    let provider_id = msg.provider_id.as_deref().unwrap_or("_opencode_session");
+
+    // If the user configured a provider-specific override price, prefer it; otherwise use
+    // OpenCode's reported cost when positive, and fall back to provider/global pricing.
+    let has_provider_override =
+        pricing_cache.has_provider_override(conn, provider_id, &msg.model_id);
     let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) =
-        if msg.cost > 0.0 {
+        if msg.cost > 0.0 && !has_provider_override {
             // opencode already computed the cost, use it
             // Simplified handling: everything goes into total_cost (the cost of opencode is an aggregated
             // value and cannot be split up precisely)
@@ -530,7 +699,7 @@ fn insert_opencode_message_on_conn(
                 msg.cost.to_string(),
             )
         } else {
-            // The opencode cost is 0 (a free model for example), try to compute it with the model pricing that ships with cc-switch
+            // Compute from provider-specific pricing (falling back to global model pricing)
             let usage = TokenUsage {
                 input_tokens: msg.input_tokens,
                 output_tokens: output_with_reasoning,
@@ -541,7 +710,7 @@ fn insert_opencode_message_on_conn(
                 message_id: None,
             };
 
-            match pricing_cache.get(conn, &msg.model_id) {
+            match pricing_cache.get_for_provider(conn, provider_id, &msg.model_id) {
                 Some(pricing) => {
                     let cost = CostCalculator::calculate_for_app(
                         "opencode",
@@ -577,7 +746,7 @@ fn insert_opencode_message_on_conn(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         rusqlite::params![
             request_id,
-            "_opencode_session",   // provider_id
+            provider_id,           // provider_id (extracted providerID or _opencode_session)
             "opencode",            // app_type
             msg.model_id,
             msg.model_id,          // request_model = model
@@ -1004,5 +1173,121 @@ mod tests {
         assert_eq!(result.messages[0].1.model_id, "deepseek-v4.1-flash");
         assert_eq!(result.messages[1].1.input_tokens, 300);
         assert!(result.has_incomplete_usage);
+    }
+
+    #[test]
+    fn test_opencode_extracts_provider_id_and_applies_provider_pricing_override() {
+        let db = Database::memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pricing
+                 (model_id, display_name, input_cost_per_million, output_cost_per_million, cache_read_cost_per_million, cache_creation_cost_per_million)
+                 VALUES ('shared-model', 'Shared', '1', '2', '0', '0')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO provider_model_pricing
+                 (provider_id, model_id, display_name, input_cost_per_million, output_cost_per_million, cache_read_cost_per_million, cache_creation_cost_per_million)
+                 VALUES ('openrouter', 'shared-model', 'Shared OR', '10', '20', '0', '0')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let v2_or = serde_json::json!({
+            "tokens": { "input": 1_000_000, "output": 0 },
+            "cost": 0.5,
+            "model": { "id": "shared-model", "providerID": "openrouter" },
+            "time": { "created": 1700000000000_i64, "completed": 1700000001000_i64 }
+        });
+        let v1_ds = serde_json::json!({
+            "role": "assistant",
+            "tokens": { "input": 1_000_000, "output": 0 },
+            "cost": 0.0,
+            "providerID": "deepseek",
+            "modelID": "shared-model",
+            "time": { "created": 1700000002000_i64, "completed": 1700000003000_i64 }
+        });
+
+        let msg_or = parse_message_data(&v2_or).unwrap();
+        let msg_ds = parse_message_data(&v1_ds).unwrap();
+        assert_eq!(msg_or.provider_id.as_deref(), Some("openrouter"));
+        assert_eq!(msg_ds.provider_id.as_deref(), Some("deepseek"));
+
+        sync_session_messages(
+            &db,
+            "sess-1",
+            &[("m1".to_string(), msg_or), ("m2".to_string(), msg_ds)],
+        )
+        .unwrap();
+
+        let conn = db.conn.lock().unwrap();
+        let (p1, c1): (String, String) = conn
+            .query_row(
+                "SELECT provider_id, total_cost_usd FROM proxy_request_logs WHERE request_id = 'opencode_session:sess-1:m1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let (p2, c2): (String, String) = conn
+            .query_row(
+                "SELECT provider_id, total_cost_usd FROM proxy_request_logs WHERE request_id = 'opencode_session:sess-1:m2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(p1, "openrouter");
+        assert_eq!(c1.parse::<f64>().unwrap(), 10.0);
+        assert_eq!(p2, "deepseek");
+        assert_eq!(c2.parse::<f64>().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn test_opencode_backfill_restores_provider_id_for_legacy_rows() {
+        let db = Database::memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, request_model, input_tokens, output_tokens,
+                  cache_read_tokens, cache_creation_tokens, input_cost_usd, output_cost_usd,
+                  cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd, latency_ms,
+                  status_code, session_id, provider_type, is_streaming, cost_multiplier, created_at, data_source)
+                 VALUES ('opencode_session:s1:old1', '_opencode_session', 'opencode', 'MiniMax-M3.1-Flash', 'MiniMax-M3.1-Flash',
+                         100, 50, 0, 0, '0', '0', '0', '0', '0', 100, 200, 's1', 'opencode_session', 1, '1', 1700000000, 'opencode_session')",
+                [],
+            )
+            .unwrap();
+        }
+        let opencode = rusqlite::Connection::open_in_memory().unwrap();
+        opencode
+            .execute_batch(
+                "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);",
+            )
+            .unwrap();
+        let payload = serde_json::json!({
+            "model": { "id": "MiniMax-M3.1-Flash", "providerID": "minimax-cn" }
+        })
+        .to_string();
+        opencode
+            .execute(
+                "INSERT INTO session_message VALUES ('old1', 's1', 'assistant', 1, ?1)",
+                [payload],
+            )
+            .unwrap();
+
+        let updated = backfill_existing_opencode_providers(&db, &opencode).unwrap();
+        assert_eq!(updated, 1);
+        let conn = db.conn.lock().unwrap();
+        let provider: String = conn
+            .query_row(
+                "SELECT provider_id FROM proxy_request_logs WHERE request_id = 'opencode_session:s1:old1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(provider, "minimax-cn");
     }
 }

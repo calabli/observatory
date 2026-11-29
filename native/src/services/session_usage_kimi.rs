@@ -21,7 +21,76 @@ use std::{
 };
 
 pub fn sync_kimi_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
-    sync_sessions(db, &crate::kimi_config::data_dir().join("sessions"))
+    let mut backfilled = 0u32;
+    if db.get_setting("kimi_provider_backfill_v1")?.is_none() {
+        let (count, _) = backfill_kimi_providers(db, false)?;
+        db.set_setting("kimi_provider_backfill_v1", "1")?;
+        backfilled = count as u32;
+    }
+    let mut res = sync_sessions(db, &crate::kimi_config::data_dir().join("sessions"))?;
+    res.imported = res.imported.saturating_add(backfilled);
+    Ok(res)
+}
+
+/// Restore real `provider_id` for existing Kimi Code rows (`_kimi_session`) by parsing
+/// the `kimi:{provider}:{identity}` request ID prefix.
+pub(crate) fn backfill_kimi_providers(
+    db: &Database,
+    preview: bool,
+) -> Result<(usize, std::collections::HashMap<String, String>), AppError> {
+    let pending_ids: Vec<String> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT request_id FROM proxy_request_logs
+             WHERE app_type = 'kimi' AND provider_id = '_kimi_session'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if pending_ids.is_empty() {
+        return Ok((0, std::collections::HashMap::new()));
+    }
+
+    let mut updates = Vec::new();
+    let mut planned = std::collections::HashMap::new();
+    for request_id in pending_ids {
+        let Some(rest) = request_id.strip_prefix("kimi:") else {
+            continue;
+        };
+        let Some((raw_provider, _)) = rest.split_once(':') else {
+            continue;
+        };
+        let trimmed = raw_provider.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") || trimmed.starts_with('_')
+        {
+            continue;
+        }
+        let provider_id: String = trimmed.chars().take(128).collect();
+        planned.insert(request_id.clone(), provider_id.clone());
+        updates.push((provider_id, request_id));
+    }
+    if updates.is_empty() {
+        return Ok((0, planned));
+    }
+    if preview {
+        return Ok((updates.len(), planned));
+    }
+
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE proxy_request_logs
+             SET provider_id = ?1
+             WHERE request_id = ?2 AND app_type = 'kimi' AND provider_id = '_kimi_session'",
+        )?;
+        for (provider_id, request_id) in &updates {
+            changed += stmt.execute(rusqlite::params![provider_id, request_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok((changed, planned))
 }
 
 fn sync_sessions(db: &Database, root: &Path) -> Result<SessionSyncResult, AppError> {
@@ -152,6 +221,14 @@ fn sync_file(
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         let request = format!("kimi:{provider}:{identity}");
+        let provider_id = {
+            let trimmed = provider.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown") {
+                trimmed.chars().take(128).collect::<String>()
+            } else {
+                "_kimi_session".to_string()
+            }
+        };
         // Retain only metadata and usage. step.end may appear after the human projection
         // (and after tools); resolve its messageId before taking the database lock.
         // Keep only the two small fields the index needs, do not clone the whole meta.
@@ -164,12 +241,19 @@ fn sync_file(
             .pointer("/model/model")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        pending.push((request, message_id, model_fallback, usage, created));
+        pending.push((
+            request,
+            provider_id,
+            message_id,
+            model_fallback,
+            usage,
+            created,
+        ));
     }
     let mut conn = lock_conn!(db.conn);
     let tx = conn.transaction()?;
     let mut pricing_cache = SessionPricingCache::default();
-    for (request, message_id, model_fallback, mut usage, created) in pending {
+    for (request, provider_id, message_id, model_fallback, mut usage, created) in pending {
         let model = requests
             .model_by(message_id.as_deref(), model_fallback.as_deref())
             .unwrap_or("unknown");
@@ -183,21 +267,28 @@ fn sync_file(
         if tx.execute("INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id) VALUES ('kimi_session', ?1, ?1, 1)", [&request])? == 0 {
             // As with Claude imports, enrichment counts as changed data so the normal
             // usage-log-recorded notification refreshes open tables and detail panels.
-            if refresh_existing(&tx, &request, model, &usage, latency, first_token, &mut pricing_cache)? {
+            if refresh_existing(&tx, &request, &provider_id, model, &usage, latency, first_token, &mut pricing_cache)? {
                 result.imported += 1;
             } else {
                 result.skipped += 1;
             }
             continue;
         }
-        let amounts = costs(&tx, model, &usage, Decimal::ONE, &mut pricing_cache);
+        let amounts = costs(
+            &tx,
+            &provider_id,
+            model,
+            &usage,
+            Decimal::ONE,
+            &mut pricing_cache,
+        );
         tx.execute("INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, session_id, provider_type, is_streaming, cost_multiplier, created_at, data_source, input_token_semantics
-        ) VALUES (?1, '_kimi_session', 'kimi', ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?15, ?16, 200, ?12, 'kimi_session', 1, '1', ?13, 'kimi_session', ?14)",
+        ) VALUES (?1, ?17, 'kimi', ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?15, ?16, 200, ?12, 'kimi_session', 1, '1', ?13, 'kimi_session', ?14)",
             rusqlite::params![request, model, usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_creation_tokens,
-                amounts[0], amounts[1], amounts[2], amounts[3], amounts[4], session, created/1000, INPUT_TOKEN_SEMANTICS_FRESH, latency, first_token])?;
+                amounts[0], amounts[1], amounts[2], amounts[3], amounts[4], session, created/1000, INPUT_TOKEN_SEMANTICS_FRESH, latency, first_token, provider_id])?;
         result.imported += 1;
     }
     update_sync_state_on_conn(&tx, key, modified, bytes)?;
@@ -207,13 +298,14 @@ fn sync_file(
 
 fn costs(
     conn: &rusqlite::Connection,
+    provider_id: &str,
     model: &str,
     usage: &TokenUsage,
     multiplier: Decimal,
     pricing_cache: &mut SessionPricingCache,
 ) -> [String; 5] {
     pricing_cache
-        .get(conn, model)
+        .get_for_provider(conn, provider_id, model)
         .map(|pricing| {
             let cost = CostCalculator::calculate_for_app("kimi", usage, pricing, multiplier);
             [
@@ -230,27 +322,30 @@ fn costs(
 
 /// Enrich retained details only. A receipt without a detail row belongs to pruned history;
 /// recreating it would count the request again on top of its daily rollup.
+#[allow(clippy::too_many_arguments)]
 fn refresh_existing(
     conn: &rusqlite::Connection,
     request: &str,
+    provider_id: &str,
     model: &str,
     usage: &TokenUsage,
     latency: i64,
     first_token: Option<i64>,
     pricing_cache: &mut SessionPricingCache,
 ) -> Result<bool, AppError> {
-    let stored: Option<(String, String, i64, Option<i64>)> = conn
+    let stored: Option<(String, String, i64, Option<i64>, String)> = conn
         .query_row(
-            "SELECT model, cost_multiplier, latency_ms, first_token_ms FROM proxy_request_logs
+            "SELECT model, cost_multiplier, latency_ms, first_token_ms, provider_id FROM proxy_request_logs
          WHERE request_id = ?1 AND app_type = 'kimi' AND data_source = 'kimi_session'",
             [request],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    let Some((old_model, multiplier, old_latency, old_first)) = stored else {
+    let Some((old_model, multiplier, old_latency, old_first, old_provider)) = stored else {
         return Ok(false);
     };
     let model_changed = model != old_model && model != "unknown";
+    let provider_changed = old_provider == "_kimi_session" && provider_id != "_kimi_session";
     // Preserve native timing when a copied history contains only timestamp estimates.
     let latency = if latency > 0 && (old_first.is_none() || first_token.is_some()) {
         latency
@@ -258,12 +353,20 @@ fn refresh_existing(
         old_latency
     };
     let first_token = first_token.or(old_first).filter(|first| *first <= latency);
-    if !model_changed && latency == old_latency && first_token == old_first {
+    if !model_changed && !provider_changed && latency == old_latency && first_token == old_first {
         return Ok(false);
+    }
+    if provider_changed {
+        conn.execute(
+            "UPDATE proxy_request_logs SET provider_id = ?2
+             WHERE request_id = ?1 AND app_type = 'kimi' AND data_source = 'kimi_session'",
+            rusqlite::params![request, provider_id],
+        )?;
     }
     if model_changed {
         let amounts = costs(
             conn,
+            provider_id,
             model,
             usage,
             multiplier.parse().unwrap_or(Decimal::ONE),
@@ -511,5 +614,49 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn kimi_backfill_restores_provider_id_from_request_id() {
+        let db = Database::memory().unwrap();
+        db.execute_batch(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                total_cost_usd, latency_ms, status_code, created_at, data_source
+             ) VALUES
+             ('kimi:moonshotai:msg-1', '_kimi_session', 'kimi', 'kimi-k2', 'kimi-k2', 100, 50, 0, 0, '0', '0', '0', '0', '0', 10, 200, 1700000000, 'kimi_session'),
+             ('kimi:unknown:msg-2', '_kimi_session', 'kimi', 'kimi-k2', 'kimi-k2', 100, 50, 0, 0, '0', '0', '0', '0', '0', 10, 200, 1700000001, 'kimi_session');",
+        )
+        .unwrap();
+
+        let (preview_count, planned) = backfill_kimi_providers(&db, true).unwrap();
+        assert_eq!(preview_count, 1);
+        assert_eq!(
+            planned.get("kimi:moonshotai:msg-1").map(String::as_str),
+            Some("moonshotai")
+        );
+
+        let (applied, _) = backfill_kimi_providers(&db, false).unwrap();
+        assert_eq!(applied, 1);
+
+        let conn = db.conn.lock().unwrap();
+        let pid1: String = conn
+            .query_row(
+                "SELECT provider_id FROM proxy_request_logs WHERE request_id = 'kimi:moonshotai:msg-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let pid2: String = conn
+            .query_row(
+                "SELECT provider_id FROM proxy_request_logs WHERE request_id = 'kimi:unknown:msg-2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid1, "moonshotai");
+        assert_eq!(pid2, "_kimi_session");
     }
 }

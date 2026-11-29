@@ -256,7 +256,13 @@ fn import_steps(
         let model = model_id_of(&display);
         let pricing = pricing_cache
             .entry(model.clone())
-            .or_insert_with(|| crate::services::usage_stats::find_model_pricing(&tx, &model))
+            .or_insert_with(|| {
+                crate::services::usage_stats::find_model_pricing_for_provider(
+                    &tx,
+                    Some("_agy_session"),
+                    &model,
+                )
+            })
             .as_ref();
         let [input_cost, output_cost, cache_cost, write_cost, total_cost] =
             costs(pricing, &model, [input, output, cache, write]);

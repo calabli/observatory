@@ -727,6 +727,9 @@ pub fn action_label(op: &str, args: &Value) -> Option<&'static str> {
         "pricing_update" => "修改模型价格",
         "pricing_batch" => "批量导入模型价格",
         "pricing_delete" => "删除模型价格",
+        "history_repair" if args.get("preview").and_then(Value::as_bool) != Some(true) => {
+            "一键修复历史数据"
+        }
         "modelsdev_config_save" => "保存 models.dev 同步设置",
         "markets_config_save" => "保存市场行情配置",
         "benchmarks_config_save" => "保存模型榜单配置",
