@@ -285,7 +285,7 @@ pub(crate) fn backfill_agy_and_gemini_efforts(
         let mut conn = lock_conn!(db.conn);
         let tx = conn.transaction()?;
         for (app_type, provider_id, model, base) in &rollup_renames {
-            rollup_rows += crate::services::usage_stats::move_rollup_rows(
+            rollup_rows += crate::services::usage_costs::move_rollup_rows(
                 &tx,
                 app_type,
                 provider_id,

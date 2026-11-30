@@ -263,6 +263,88 @@ pub(crate) fn run_one_off_backfill(
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+/// Remembers which log files an effort backfill has already read in full, keyed by path
+/// with the file's size and modification time, so later runs (and 一键修复's detection)
+/// only read new or changed files. A row whose effort could not be found in an unchanged
+/// file cannot be found there on the next run either. The memo also records how many rows
+/// were still missing an effort; when more are missing now (rows imported or cleared
+/// since), it is ignored and every file is read again.
+pub(crate) struct ScanMemo {
+    key: &'static str,
+    seen: HashMap<String, String>,
+    next: HashMap<String, String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ScanMemoState {
+    pending: usize,
+    files: HashMap<String, String>,
+}
+
+impl ScanMemo {
+    pub(crate) fn load(db: &Database, key: &'static str, pending_now: usize) -> Self {
+        let state: ScanMemoState = db
+            .get_setting(key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let seen = if pending_now > state.pending {
+            HashMap::new()
+        } else {
+            state.files
+        };
+        Self {
+            key,
+            seen,
+            next: HashMap::new(),
+        }
+    }
+
+    fn stamp(path: &Path) -> Option<(String, String)> {
+        let meta = fs::metadata(path).ok()?;
+        Some((
+            path.to_string_lossy().into_owned(),
+            format!("{}:{}", meta.len(), metadata_modified_nanos(&meta)),
+        ))
+    }
+
+    /// Whether the file is unchanged since a completed scan read it.
+    pub(crate) fn unchanged(&self, path: &Path) -> bool {
+        Self::stamp(path).is_some_and(|(key, stamp)| self.seen.get(&key) == Some(&stamp))
+    }
+
+    /// Record that the file was read in full in this run.
+    pub(crate) fn mark(&mut self, path: &Path) {
+        if let Some((key, stamp)) = Self::stamp(path) {
+            self.next.insert(key, stamp);
+        }
+    }
+
+    /// Save the files read in this run plus the unchanged ones it skipped (files that no
+    /// longer exist drop out) and the rows still missing an effort. Written quietly: it
+    /// changes no statistics.
+    pub(crate) fn save(mut self, db: &Database, skipped: &[&Path], pending_after: usize) {
+        for path in skipped {
+            if let Some((key, stamp)) = Self::stamp(path) {
+                self.next.insert(key, stamp);
+            }
+        }
+        let state = ScanMemoState {
+            pending: pending_after,
+            files: self.next,
+        };
+        match serde_json::to_string(&state) {
+            Ok(raw) => {
+                if let Err(error) = db.set_setting_quietly(self.key, &raw) {
+                    log::warn!("[BACKFILL] 保存 {} 失败: {error}", self.key);
+                }
+            }
+            Err(error) => log::warn!("[BACKFILL] 序列化 {} 失败: {error}", self.key),
+        }
+    }
+}
+
 pub(crate) fn normalize_reasoning_effort(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1646,13 +1728,35 @@ fn backfill_claude_efforts_from_dir(
     };
 
     let mut updates = HashMap::<String, String>::new();
-    for file_path in collect_jsonl_files(dir) {
-        let Ok(file) = fs::File::open(&file_path) else {
+    let mut memo = ScanMemo::load(db, "claude_effort_scanned_files", pending.len());
+    let files = collect_jsonl_files(dir);
+    let mut skipped = Vec::new();
+    for file_path in &files {
+        if memo.unchanged(file_path) {
+            skipped.push(file_path.as_path());
+            continue;
+        }
+        let Ok(file) = fs::File::open(file_path) else {
             continue;
         };
         let mut reader = BufReader::new(file);
         let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let mut complete = true;
+        loop {
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                // A line that is not valid UTF-8 is skipped (its bytes were consumed);
+                // any other read error leaves the file unfinished, so it is read again.
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    line.clear();
+                    continue;
+                }
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            }
             if !line.contains("\"effort\"") && !line.contains("\"perTurnEffort\"") {
                 line.clear();
                 continue;
@@ -1679,25 +1783,31 @@ fn backfill_claude_efforts_from_dir(
             }
             line.clear();
         }
+        if complete {
+            memo.mark(file_path);
+        }
     }
 
-    if updates.is_empty() || preview {
+    if preview {
         return Ok(updates.len());
     }
 
-    let mut conn = lock_conn!(db.conn);
-    let tx = conn.transaction()?;
     let mut changed = 0usize;
-    {
-        let mut stmt = tx.prepare(
-            "UPDATE proxy_request_logs SET reasoning_effort = ?1
-             WHERE request_id = ?2 AND (reasoning_effort IS NULL OR reasoning_effort = '')",
-        )?;
-        for (request_id, effort) in &updates {
-            changed += stmt.execute(rusqlite::params![effort, request_id])?;
+    if !updates.is_empty() {
+        let mut conn = lock_conn!(db.conn);
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE proxy_request_logs SET reasoning_effort = ?1
+                 WHERE request_id = ?2 AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+            )?;
+            for (request_id, effort) in &updates {
+                changed += stmt.execute(rusqlite::params![effort, request_id])?;
+            }
         }
+        tx.commit()?;
     }
-    tx.commit()?;
+    memo.save(db, &skipped, pending.len().saturating_sub(changed));
     Ok(changed)
 }
 
@@ -1736,6 +1846,27 @@ pub fn get_data_source_breakdown(db: &Database) -> Result<Vec<DataSourceSummary>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_memo_skips_unchanged_files_until_more_rows_are_pending() {
+        let db = Database::memory().expect("memory db");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("a.jsonl");
+        fs::write(&file, "one\n").expect("write file");
+
+        let mut memo = ScanMemo::load(&db, "test_scan_memo", 3);
+        assert!(!memo.unchanged(&file));
+        memo.mark(&file);
+        memo.save(&db, &[], 3);
+
+        assert!(ScanMemo::load(&db, "test_scan_memo", 3).unchanged(&file));
+        assert!(ScanMemo::load(&db, "test_scan_memo", 2).unchanged(&file));
+        // More rows missing an effort than when the memo was saved: read everything again.
+        assert!(!ScanMemo::load(&db, "test_scan_memo", 4).unchanged(&file));
+
+        fs::write(&file, "one\ntwo\n").expect("grow file");
+        assert!(!ScanMemo::load(&db, "test_scan_memo", 3).unchanged(&file));
+    }
 
     fn pricing_test_message(model: &str) -> ParsedAssistantUsage {
         ParsedAssistantUsage {

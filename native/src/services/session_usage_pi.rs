@@ -208,11 +208,23 @@ fn backfill_pi_efforts_from_files(
         return Ok(0);
     }
 
+    let pending_count = pending.len();
     let cutoff = chrono::Utc::now().timestamp();
     let scope = ChildScope::new(files, cutoff);
     let mut updates = std::collections::HashMap::<String, String>::new();
+    // Files read in full by an earlier run are skipped while unchanged.
+    let mut memo = crate::services::session_usage::ScanMemo::load(
+        db,
+        "pi_effort_scanned_files",
+        pending.len(),
+    );
+    let mut skipped = Vec::new();
 
     for file_path in files {
+        if memo.unchanged(file_path) {
+            skipped.push(file_path.as_path());
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(file_path) else {
             continue;
         };
@@ -229,6 +241,7 @@ fn backfill_pi_efforts_from_files(
         ) else {
             continue;
         };
+        memo.mark(file_path);
         for rec in parsed.records {
             if let Some(effort) = rec.reasoning_effort {
                 if pending.contains(&rec.request_id) {
@@ -238,24 +251,27 @@ fn backfill_pi_efforts_from_files(
         }
     }
 
-    if updates.is_empty() || preview {
+    if preview {
         return Ok(updates.len());
     }
 
-    let mut conn = lock_conn!(db.conn);
-    let tx = conn.transaction()?;
     let mut changed = 0usize;
-    {
-        let mut stmt = tx.prepare(
-            "UPDATE proxy_request_logs SET reasoning_effort = ?1
-             WHERE request_id = ?2 AND app_type = 'pi'
-               AND (reasoning_effort IS NULL OR reasoning_effort = '')",
-        )?;
-        for (request_id, effort) in &updates {
-            changed += stmt.execute(rusqlite::params![effort, request_id])?;
+    if !updates.is_empty() {
+        let mut conn = lock_conn!(db.conn);
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE proxy_request_logs SET reasoning_effort = ?1
+                 WHERE request_id = ?2 AND app_type = 'pi'
+                   AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+            )?;
+            for (request_id, effort) in &updates {
+                changed += stmt.execute(rusqlite::params![effort, request_id])?;
+            }
         }
+        tx.commit()?;
     }
-    tx.commit()?;
+    memo.save(db, &skipped, pending_count.saturating_sub(changed));
     Ok(changed)
 }
 

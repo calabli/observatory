@@ -1129,6 +1129,11 @@ function UsageWorkspaceImpl({
           所选设备已不可用，请重新选择要统计的设备。
         </div>
       )}
+      {effort && dashboard.data?.effortSkipsRollups && (
+        <div className="usage-note" role="status">
+          等级筛选只统计保留明细的近期记录；更早的历史已合并为按日汇总，不含等级，未计入当前结果。
+        </div>
+      )}
       {(status.error || dashboard.error || importHistory.error) && (
         <div className="usage-error" role="alert">
           <TriangleAlert size={15} />

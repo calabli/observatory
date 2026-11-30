@@ -234,12 +234,13 @@ pub fn query_insights_on_conn(
         Database::usage_summary_impl(conn, start_date, end_date, app_type, None, None, false)?;
     let actual_cost_usd = summary.total_cost.parse::<f64>().unwrap_or(0.0);
 
-    // Compute exact cache savings on detail rows using the same `find_model_pricing`
-    // candidate/prefix resolution as CostCalculator (handles tiered IDs like
+    // Compute exact cache savings on detail rows using the same provider-first
+    // `find_model_pricing_for_provider` candidate/prefix resolution as CostCalculator (handles tiered IDs like
     // `gemini-3.8-flash-high`, dated Claude/Codex IDs, etc.).
     let savings_sql = format!(
         "SELECT
             COALESCE(NULLIF(l.pricing_model, ''), l.model) AS pricing_key,
+            l.provider_id AS provider_id,
             COALESCE(SUM(CAST(l.cache_read_cost_usd AS REAL)), 0.0) AS cache_read_cost,
             COALESCE(SUM(
                 l.cache_read_tokens * CASE
@@ -249,7 +250,7 @@ pub fn query_insights_on_conn(
             ), 0.0) AS weighted_cache_read_tokens
          FROM proxy_request_logs l
          {where_sql}
-         GROUP BY pricing_key"
+         GROUP BY pricing_key, l.provider_id"
     );
     let mut cache_read_cost_usd = 0.0f64;
     let mut saved_usd = 0.0f64;
@@ -258,13 +259,18 @@ pub fn query_insights_on_conn(
         let mut rows = stmt.query(params_from_iter(params.iter()))?;
         while let Some(row) = rows.next()? {
             let pricing_key: String = row.get(0)?;
-            let row_cache_cost: f64 = row.get(1)?;
-            let weighted_tokens: f64 = row.get(2)?;
+            let provider_id: String = row.get(1)?;
+            let row_cache_cost: f64 = row.get(2)?;
+            let weighted_tokens: f64 = row.get(3)?;
             cache_read_cost_usd += row_cache_cost;
             if weighted_tokens > 0.0 {
-                if let Some(pricing) =
-                    crate::services::usage_stats::find_model_pricing(conn, &pricing_key)
-                {
+                // The same provider-first lookup as the stored costs, so the saving is
+                // measured against the price the request was actually billed at.
+                if let Some(pricing) = crate::services::usage_stats::find_model_pricing_for_provider(
+                    conn,
+                    Some(&provider_id),
+                    &pricing_key,
+                ) {
                     let input_per_m = pricing
                         .input_cost_per_million
                         .to_string()

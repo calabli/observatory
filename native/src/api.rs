@@ -528,8 +528,10 @@ impl UsageBackend {
                     )
                 };
             let option_efforts = Database::effort_options_on_conn(conn, s, e, a)?;
+            let effort_skips_rollups = ef.is_some()
+                && usage_stats::rollups_exist_in_range(conn, s, e, a)?;
             Ok::<_, AppError>(
-                json!({"summary":summary,"trends":trends,"providers":providers,"models":models,"modelProviders":model_providers,"modelEfforts":model_efforts,"logs":logs,"byApp":by_app,"firstDate":first_date,"options":{"models":option_models,"providers":option_providers,"efforts":option_efforts}}),
+                json!({"summary":summary,"trends":trends,"providers":providers,"models":models,"modelProviders":model_providers,"modelEfforts":model_efforts,"logs":logs,"byApp":by_app,"firstDate":first_date,"effortSkipsRollups":effort_skips_rollups,"options":{"models":option_models,"providers":option_providers,"efforts":option_efforts}}),
             )
         })?;
         store_result(key, &value);

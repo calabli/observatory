@@ -11,4 +11,5 @@ pub mod session_usage_opencode;
 pub mod session_usage_pi;
 pub mod session_usage_zcode;
 pub mod sql_helpers;
+pub mod usage_costs;
 pub mod usage_stats;

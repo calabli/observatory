@@ -47,6 +47,8 @@ export interface Dashboard {
   modelEfforts?: ModelEffortStats[];
   logs: PaginatedLogs;
   firstDate: string | null;
+  /** An effort filter is active and the range includes daily rollups, which keep no effort. */
+  effortSkipsRollups?: boolean;
   options: { models: string[]; providers: string[]; efforts?: string[] };
 }
 export interface UsageFilters extends LogFilters {

@@ -6,6 +6,14 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.28] - 2026-11-30
+
+- AI Usage: when a reasoning-level filter is active and the range includes history older than the detail window, a notice explains that those daily totals keep no level and are not counted.
+- Insights: the cache-savings estimate now uses provider-specific prices first, matching how the stored costs were calculated.
+- History repair speed: the Claude Code, Codex, and Pi effort backfills remember which log files they have already read in full and skip them while unchanged (rereading everything when more rows are missing a level than before), so repeated **修复历史数据** detection no longer rescans every log.
+- Cost recalculation: provider-scoped recalculation and the reasoning-level filter now use their indexes, and updates reuse prepared statements.
+- Maintenance: historical cost recalculation moved into its own module (`usage_costs.rs`), and UI tests cover history repair detection, provider price edits, and the reasoning-level notice.
+
 ## [0.1.27] - 2026-11-30
 
 - History repair & cost recalculation: recalculating daily rollups (history older than 30 days) now keeps each provider's cost multiplier instead of resetting it to 1×; **回刷历史平台** also moves daily rollups off the `_codex_session` / `_opencode_session` / `_kimi_session` / `_mcode_session` placeholders when the model maps to exactly one real provider (shown as **30 天前日汇总** in the preview); the Antigravity/Gemini tier backfill renames daily rollups together with detail rows (merging into existing rows) so one model no longer appears under two names.

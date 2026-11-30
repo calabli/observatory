@@ -1260,13 +1260,43 @@ fn backfill_codex_efforts_from_dir(
         }
     }
 
+    let pending_count = pending.len();
     let rollout_index = build_rollout_index(&files);
     let mut effort_by_request_id = HashMap::<String, String>::new();
     let mut efforts_by_thread = HashMap::<String, std::collections::HashSet<String>>::new();
 
+    // Files read in full by an earlier run are skipped while unchanged. The session-level
+    // fallback below looks at every file of a thread together, so when any file of a
+    // thread changed, all of that thread's files are read again.
+    let mut memo = crate::services::session_usage::ScanMemo::load(
+        db,
+        "codex_effort_scanned_files",
+        pending.len(),
+    );
+    let changed_threads: std::collections::HashSet<String> = files
+        .iter()
+        .filter(|file| !memo.unchanged(file))
+        .flat_map(|file| {
+            [
+                thread_id_from_filename(file),
+                leading_thread_id_from_filename(file),
+            ]
+        })
+        .flatten()
+        .collect();
+    let mut skipped = Vec::new();
+
     for file in &files {
         let file_tid = thread_id_from_filename(file);
         let lead_tid = leading_thread_id_from_filename(file);
+        let thread_changed = [file_tid.as_deref(), lead_tid.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|tid| changed_threads.contains(tid));
+        if memo.unchanged(file) && !thread_changed {
+            skipped.push(file.as_path());
+            continue;
+        }
         if !pending_threads.is_empty()
             && !file_tid
                 .as_deref()
@@ -1280,6 +1310,7 @@ fn backfill_codex_efforts_from_dir(
         let Ok(parsed) = parse_codex_file_with_index(file, file_tid, Some(&rollout_index)) else {
             continue;
         };
+        memo.mark(file);
         let root_id = parsed
             .root_thread_id
             .as_deref()
@@ -1334,23 +1365,26 @@ fn backfill_codex_efforts_from_dir(
         }
     }
 
-    if updates.is_empty() || preview {
+    if preview {
         return Ok(updates.len());
     }
 
-    let mut conn = lock_conn!(db.conn);
-    let tx = conn.transaction()?;
     let mut changed = 0usize;
-    {
-        let mut stmt = tx.prepare(
-            "UPDATE proxy_request_logs SET reasoning_effort = ?1
-             WHERE request_id = ?2 AND (reasoning_effort IS NULL OR reasoning_effort = '')",
-        )?;
-        for (effort, request_id) in &updates {
-            changed += stmt.execute(rusqlite::params![effort, request_id])?;
+    if !updates.is_empty() {
+        let mut conn = lock_conn!(db.conn);
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE proxy_request_logs SET reasoning_effort = ?1
+                 WHERE request_id = ?2 AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+            )?;
+            for (effort, request_id) in &updates {
+                changed += stmt.execute(rusqlite::params![effort, request_id])?;
+            }
         }
+        tx.commit()?;
     }
-    tx.commit()?;
+    memo.save(db, &skipped, pending_count.saturating_sub(changed));
     Ok(changed)
 }
 

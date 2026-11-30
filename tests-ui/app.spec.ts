@@ -311,3 +311,127 @@ test("Report export and close work at phone width", async ({ page }) => {
   await report.getByRole("button", { name: "关闭报告预览" }).click();
   await expect(report).toBeHidden();
 });
+
+test("History repair detects once and again only on request", async ({
+  page,
+}) => {
+  let previews = 0;
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "history_repair" && args?.preview) {
+      previews += 1;
+      await route.fulfill({
+        json: {
+          result: {
+            preview: true,
+            providers: {
+              total: 2,
+              opencode: 2,
+              codex: 0,
+              kimi: 0,
+              mcode: 0,
+              rollups: 0,
+            },
+            efforts: {
+              total: 0,
+              claude: 0,
+              codex: 0,
+              opencode: 0,
+              pi: 0,
+              agy: 0,
+            },
+            costs: { detailRows: 1, rollupRows: 0, total: 1 },
+            warnings: [],
+          },
+        },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await openPage(page, "AI 用量");
+  await page.getByRole("button", { name: "修复历史" }).click();
+  const run = page.getByRole("button", { name: /一键修复（共 3 条）/ });
+  await expect(run).toBeEnabled();
+  expect(previews).toBe(1);
+
+  // Changing the scope marks the result as outdated instead of scanning again.
+  await page.getByRole("checkbox", { name: /补齐历史模型等级/ }).uncheck();
+  await expect(page.getByText(/修复范围已变化/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "请先检测" })).toBeDisabled();
+  expect(previews).toBe(1);
+
+  await page.getByRole("button", { name: "重新检测" }).click();
+  await expect(run).toBeEnabled();
+  expect(previews).toBe(2);
+});
+
+test("Editing a provider price under a new key removes the original row", async ({
+  page,
+}) => {
+  const calls: { op: string; args: Record<string, unknown> }[] = [];
+  const rows = [
+    {
+      providerId: "openrouter",
+      modelId: "ui-test-model",
+      displayName: "UI Test Model",
+      inputCostPerMillion: "1",
+      outputCostPerMillion: "2",
+      cacheReadCostPerMillion: "0",
+      cacheCreationCostPerMillion: "0",
+    },
+  ];
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "pricing_list") {
+      await route.fulfill({ json: { result: rows } });
+    } else if (op === "pricing_update" || op === "pricing_delete") {
+      calls.push({ op, args });
+      await route.fulfill({ json: { result: true } });
+    } else {
+      await route.fallback();
+    }
+  });
+  await openPage(page, "AI 用量");
+  await page.getByRole("button", { name: "价格管理" }).click();
+  await page.getByRole("button", { name: "编辑 ui-test-model" }).click();
+  await page.getByLabel("平台价格字段").fill("deepseek");
+  await page.getByRole("button", { name: "保存价格" }).click();
+  await expect
+    .poll(() => calls.map((call) => call.op))
+    .toEqual(["pricing_update", "pricing_delete"]);
+  expect(calls[0].args.providerId).toBe("deepseek");
+  expect(calls[1].args).toEqual({
+    modelId: "ui-test-model",
+    providerId: "openrouter",
+  });
+});
+
+test("The effort filter says when older daily totals are left out", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op !== "dashboard") {
+      await route.fallback();
+      return;
+    }
+    const response = await route.fetch();
+    const body = await response.json();
+    if (body.result) {
+      body.result.options.efforts = ["high", "medium"];
+      body.result.effortSkipsRollups = Boolean(args?.reasoningEffort);
+    }
+    await route.fulfill({ response, json: body });
+  });
+  await openPage(page, "AI 用量");
+  const effort = page.getByLabel("统计等级");
+  await expect(effort.locator("option")).toHaveText([
+    "全部等级",
+    "High",
+    "Medium",
+  ]);
+  await expect(page.getByText(/等级筛选只统计/)).toHaveCount(0);
+  await effort.selectOption("high");
+  await expect(page.getByText(/等级筛选只统计/)).toBeVisible();
+});
