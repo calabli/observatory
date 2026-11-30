@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.29] - 2026-11-30
+
+- Markets: list sparklines whose request failed are retried as soon as the source back-off ends instead of staying blank for 5 minutes, symbols answered without points are retried after a minute, and the sparkline cache keeps at most 300 symbols (dropping off-screen ones first) so long scrolls through large pools no longer grow memory without limit.
+- Startup: the device manager and the tray panel load on demand, shrinking the main window's startup bundle from about 328 KB to 256 KB.
+- Overview: with no paired device holding a synced snapshot, the **全部设备今日费用** card reads the local database directly instead of rebuilding the multi-device projection (a full in-memory copy of local records) after every new write.
+
 ## [0.1.28] - 2026-11-30
 
 - AI Usage: when a reasoning-level filter is active and the range includes history older than the detail window, a notice explains that those daily totals keep no level and are not counted.
