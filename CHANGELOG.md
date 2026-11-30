@@ -6,6 +6,14 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.27] - 2026-11-30
+
+- History repair & cost recalculation: recalculating daily rollups (history older than 30 days) now keeps each provider's cost multiplier instead of resetting it to 1×; **回刷历史平台** also moves daily rollups off the `_codex_session` / `_opencode_session` / `_kimi_session` / `_mcode_session` placeholders when the model maps to exactly one real provider (shown as **30 天前日汇总** in the preview); the Antigravity/Gemini tier backfill renames daily rollups together with detail rows (merging into existing rows) so one model no longer appears under two names.
+- Sync robustness: the one-time provider/effort backfills for Claude Code, Codex, OpenCode, Pi, Kimi Code, and MiniMax Code no longer fail the sync they run in (errors are logged and skipped), and Codex runs them after the regular import so new usage is not held back by the full log scan.
+- Pricing: editing a price's provider or model ID now removes the row it was edited from (giving a global price a provider still adds a separate override), and saving over an existing price asks for confirmation first.
+- Performance: the reasoning-level filter now uses the `reasoning_effort` index (levels from paired devices are normalized on import), and the **修复历史数据** dialog scans local logs once on open and on **重新检测** instead of on every option change and after each repair.
+- Markets: a chart response without a symbol no longer crashes the page.
+
 ## [0.1.26] - 2026-11-30
 
 - Model reasoning/effort tiers (`reasoning_effort`): added `proxy_request_logs.reasoning_effort` with safe SQLite auto-migration and backward-compatible LAN sync; extracted reasoning/thinking tiers across Claude Code (`perTurnEffort`/`effort`), Codex/GPT (`turn_context`/`thread_settings_applied`), OpenCode (`model.variant`), Pi (`thinking_level_change`), and Antigravity/Gemini (splitting tier-suffixed models such as `gemini-4-neon-xhigh` and `Gemini 3.8 Flash (High)` into base model ID + `reasoning_effort` while preserving raw `request_model` and pricing compatibility), backed by automatic first-sync backfill and one-click **补齐历史模型等级** in **修复历史** (`history_repair`).

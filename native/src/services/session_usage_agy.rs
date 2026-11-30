@@ -248,9 +248,53 @@ pub(crate) fn backfill_agy_and_gemini_efforts(
         }
     }
 
-    if !preview && !updates.is_empty() {
+    // The rollups (history older than the detail window) carry the same display names;
+    // rename them too, or the ranking would list the old and the new name side by side.
+    let rollup_keys: Vec<(String, String, String)> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT app_type, provider_id, model FROM usage_daily_rollups
+             WHERE app_type IN ('agy', 'gemini')",
+        )?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        mapped.collect::<Result<Vec<_>, _>>()?
+    };
+    let rollup_renames: Vec<(String, String, String, String)> = rollup_keys
+        .into_iter()
+        .filter_map(|(app_type, provider_id, model)| {
+            let (base, _) = split_model_and_effort(&model);
+            (!base.is_empty() && base != model).then_some((app_type, provider_id, model, base))
+        })
+        .collect();
+    let mut rollup_rows = 0usize;
+
+    if preview {
+        let conn = lock_conn!(db.conn);
+        for (app_type, provider_id, model, _) in &rollup_renames {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM usage_daily_rollups
+                 WHERE app_type = ?1 AND provider_id = ?2 AND model = ?3",
+                params![app_type, provider_id, model],
+                |row| row.get(0),
+            )?;
+            rollup_rows += count.max(0) as usize;
+        }
+    }
+
+    if !preview && (!updates.is_empty() || !rollup_renames.is_empty()) {
         let mut conn = lock_conn!(db.conn);
         let tx = conn.transaction()?;
+        for (app_type, provider_id, model, base) in &rollup_renames {
+            rollup_rows += crate::services::usage_stats::move_rollup_rows(
+                &tx,
+                app_type,
+                provider_id,
+                model,
+                provider_id,
+                base,
+                true,
+            )?;
+        }
         {
             let mut stmt = tx.prepare(
                 "UPDATE proxy_request_logs
@@ -275,7 +319,7 @@ pub(crate) fn backfill_agy_and_gemini_efforts(
         db.set_setting(EFFORT_BACKFILL_SETTING, "1")?;
     }
 
-    Ok(updates.len())
+    Ok(updates.len() + rollup_rows)
 }
 
 /// The five amounts (input, output, cache read, cache write, total); a model without a price

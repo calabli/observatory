@@ -600,7 +600,9 @@ fn push_effort_filter(
     let Some(raw) = effort.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    detail_conditions.push(format!("LOWER(TRIM({log_alias}.reasoning_effort)) = ?"));
+    // Every writer stores the normalized form (lower-case, trimmed), so a plain
+    // comparison matches and can use idx_request_logs_effort.
+    detail_conditions.push(format!("{log_alias}.reasoning_effort = ?"));
     detail_params.push(Box::new(raw.to_ascii_lowercase()));
     if let Some(rc) = rollup_conditions {
         // Daily rollups aggregate pre-30d totals without per-tier columns.
@@ -3888,6 +3890,11 @@ impl Database {
 
         let million = rust_decimal::Decimal::from(1_000_000u64);
         let mut updated = 0u64;
+        // A daily rollup keeps no cost multiplier of its own: the totals were summed from
+        // detail rows that already had it applied. Reuse the multiplier of the provider's
+        // most recent detail row (the same provider config the rollup came from), or 1
+        // when none remains, so a recalculation does not drop a discount or markup.
+        let mut multipliers: HashMap<(String, String), rust_decimal::Decimal> = HashMap::new();
         for row in rows {
             if crate::services::model_pricing::is_non_billable_model(&row.model) {
                 continue;
@@ -3951,6 +3958,14 @@ impl Database {
                 + rust_decimal::Decimal::from(row.cache_creation_tokens.max(0) as u64)
                     * pricing.cache_creation)
                 / million;
+            let multiplier =
+                match multipliers.entry((row.app_type.clone(), row.provider_id.clone())) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                        Self::latest_cost_multiplier(conn, &row.app_type, &row.provider_id)?,
+                    ),
+                };
+            let total = total * multiplier;
             let new_total = format!("{total:.6}");
             let old_decimal = rust_decimal::Decimal::from_str(&row.total_cost_usd)
                 .unwrap_or(rust_decimal::Decimal::ZERO);
@@ -3977,6 +3992,27 @@ impl Database {
             updated += 1;
         }
         Ok(updated)
+    }
+
+    /// The cost multiplier of the provider's most recent detail row, 1 when there is none.
+    fn latest_cost_multiplier(
+        conn: &Connection,
+        app_type: &str,
+        provider_id: &str,
+    ) -> Result<rust_decimal::Decimal, AppError> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT cost_multiplier FROM proxy_request_logs
+                 WHERE app_type = ?1 AND provider_id = ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![app_type, provider_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|value| rust_decimal::Decimal::from_str(value.trim()).ok())
+            .filter(|value| *value > rust_decimal::Decimal::ZERO)
+            .unwrap_or(rust_decimal::Decimal::ONE))
     }
 
     /// Try to backfill or recompute the cost fields of a single log.
@@ -4460,6 +4496,175 @@ pub(crate) fn rollup_dates(
         dates.push(row?);
     }
     Ok(dates)
+}
+
+/// Move the daily rollups of `(app_type, from_provider, from_model)` to
+/// `(to_provider, to_model)`, merging into rows that already exist under the new key.
+/// With `keep_old_model` the old model name is kept as `request_model` when that is
+/// empty, the same way the detail rows are renamed. Returns the number of rows moved.
+pub(crate) fn move_rollup_rows(
+    conn: &Connection,
+    app_type: &str,
+    from_provider: &str,
+    from_model: &str,
+    to_provider: &str,
+    to_model: &str,
+    keep_old_model: bool,
+) -> Result<usize, AppError> {
+    if from_provider == to_provider && from_model == to_model {
+        return Ok(0);
+    }
+    let request_model = if keep_old_model {
+        "COALESCE(NULLIF(request_model, ''), ?3)"
+    } else {
+        "request_model"
+    };
+    conn.execute(
+        &format!(
+            "INSERT INTO usage_daily_rollups (
+                date, app_type, provider_id, model, request_model, pricing_model,
+                request_count, success_count, input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                total_cost_usd, avg_latency_ms)
+            SELECT date, app_type, ?4, ?5, {request_model}, pricing_model,
+                request_count, success_count, input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                total_cost_usd, avg_latency_ms
+            FROM usage_daily_rollups
+            WHERE app_type = ?1 AND provider_id = ?2 AND model = ?3
+            ON CONFLICT(date, app_type, provider_id, model, request_model, pricing_model) DO UPDATE SET
+                request_count = usage_daily_rollups.request_count + excluded.request_count,
+                success_count = usage_daily_rollups.success_count + excluded.success_count,
+                input_tokens = usage_daily_rollups.input_tokens + excluded.input_tokens,
+                output_tokens = usage_daily_rollups.output_tokens + excluded.output_tokens,
+                cache_read_tokens = usage_daily_rollups.cache_read_tokens + excluded.cache_read_tokens,
+                cache_creation_tokens = usage_daily_rollups.cache_creation_tokens + excluded.cache_creation_tokens,
+                total_cost_usd = CAST(CAST(usage_daily_rollups.total_cost_usd AS REAL)
+                    + CAST(excluded.total_cost_usd AS REAL) AS TEXT),
+                avg_latency_ms = CAST(
+                    (usage_daily_rollups.avg_latency_ms * usage_daily_rollups.request_count
+                        + excluded.avg_latency_ms * excluded.request_count)
+                    / MAX(1, usage_daily_rollups.request_count + excluded.request_count)
+                    AS INTEGER)"
+        ),
+        params![app_type, from_provider, from_model, to_provider, to_model],
+    )?;
+    let moved = conn.execute(
+        "DELETE FROM usage_daily_rollups WHERE app_type = ?1 AND provider_id = ?2 AND model = ?3",
+        params![app_type, from_provider, from_model],
+    )?;
+    Ok(moved)
+}
+
+/// Session placeholders the provider backfills replace, by app, and whether that app's
+/// backfill also reads the provider from a `provider/model` prefix.
+const PLACEHOLDER_PROVIDERS: &[(&str, &str, bool)] = &[
+    ("codex", "_codex_session", true),
+    ("opencode", "_opencode_session", false),
+    ("kimi", "_kimi_session", false),
+    ("mcode", "_mcode_session", true),
+];
+
+fn provider_prefix_of(model: &str) -> Option<String> {
+    let (prefix, _) = model.rsplit_once('/')?;
+    let prefix = prefix.trim();
+    (!prefix.is_empty() && !prefix.eq_ignore_ascii_case("unknown") && !prefix.starts_with('_'))
+        .then(|| prefix.chars().take(128).collect())
+}
+
+impl Database {
+    /// Reattribute the daily rollups (history older than the detail window) still filed
+    /// under a session placeholder provider. The detail rows can be matched to their source
+    /// logs one by one, the rollups cannot, so a rollup is only moved when its model maps to
+    /// exactly one real provider: a `provider/model` prefix, or the single provider that the
+    /// app's session rows of that model use (including `planned`, the request_id -> provider
+    /// assignments of a dry run). Ambiguous models are left alone. Returns the rollup rows
+    /// moved (or that would be moved, when `preview`).
+    pub(crate) fn remap_placeholder_rollup_providers(
+        &self,
+        preview: bool,
+        planned: &HashMap<String, String>,
+    ) -> Result<usize, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let mut moved = 0usize;
+        for (app_type, placeholder, use_prefix) in PLACEHOLDER_PROVIDERS {
+            let models: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT model, COUNT(*) FROM usage_daily_rollups
+                     WHERE app_type = ?1 AND provider_id = ?2 GROUP BY model",
+                )?;
+                let rows = stmt.query_map(params![app_type, placeholder], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+                rows.collect::<Result<_, _>>()?
+            };
+            if models.is_empty() {
+                continue;
+            }
+            let mut providers_by_model: HashMap<String, std::collections::BTreeSet<String>> =
+                HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT model, provider_id FROM proxy_request_logs
+                     WHERE app_type = ?1 AND provider_id <> ?2
+                       AND COALESCE(data_source, 'proxy') <> 'proxy'
+                       AND TRIM(provider_id) <> '' AND SUBSTR(provider_id, 1, 1) <> '_'",
+                )?;
+                let rows = stmt.query_map(params![app_type, placeholder], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (model, provider) = row?;
+                    providers_by_model
+                        .entry(model)
+                        .or_default()
+                        .insert(provider);
+                }
+            }
+            if !planned.is_empty() {
+                let mut stmt = tx.prepare(
+                    "SELECT request_id, model FROM proxy_request_logs
+                     WHERE app_type = ?1 AND provider_id = ?2",
+                )?;
+                let rows = stmt.query_map(params![app_type, placeholder], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (request_id, model) = row?;
+                    if let Some(provider) = planned.get(&request_id) {
+                        providers_by_model
+                            .entry(model)
+                            .or_default()
+                            .insert(provider.clone());
+                    }
+                }
+            }
+            for (model, count) in models {
+                let target = use_prefix
+                    .then(|| provider_prefix_of(&model))
+                    .flatten()
+                    .or_else(|| {
+                        providers_by_model
+                            .get(&model)
+                            .filter(|set| set.len() == 1)
+                            .and_then(|set| set.iter().next().cloned())
+                    });
+                let Some(target) = target else {
+                    continue;
+                };
+                moved += if preview {
+                    count.max(0) as usize
+                } else {
+                    move_rollup_rows(&tx, app_type, placeholder, &model, &target, &model, false)?
+                };
+            }
+        }
+        if !preview {
+            tx.commit()?;
+        }
+        Ok(moved)
+    }
 }
 
 pub(crate) fn find_model_pricing(conn: &Connection, model_id: &str) -> Option<ModelPricing> {
@@ -8192,6 +8397,231 @@ mod tests {
         assert_eq!(summary_filtered.total_requests, 1);
         assert_eq!(summary_filtered.total_cost, "0.200000");
 
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_rollup(
+        conn: &Connection,
+        date: &str,
+        app: &str,
+        provider: &str,
+        model: &str,
+        requests: i64,
+        input: i64,
+        cost: &str,
+    ) -> Result<(), AppError> {
+        conn.execute(
+            "INSERT INTO usage_daily_rollups (
+                date, app_type, provider_id, model, request_model, pricing_model,
+                request_count, success_count, input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                total_cost_usd, avg_latency_ms
+             ) VALUES (?1, ?2, ?3, ?4, '', '', ?5, ?5, ?6, 0, 0, 0, 1, ?7, 100)",
+            params![date, app, provider, model, requests, input, cost],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn rollup_recalculation_keeps_the_provider_cost_multiplier() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('mult-model', 'Mult', '20', '0', '0', '0')",
+                [],
+            )?;
+            // The provider bills at half price: its latest detail row carries 0.5.
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, cost_multiplier
+                 ) VALUES ('m-1', 'half', 'claude', 'mult-model', 0, 0, '0', 10, 200, 1700000000, '0.5')",
+                [],
+            )?;
+            insert_rollup(
+                &conn,
+                "2026-01-01",
+                "claude",
+                "half",
+                "mult-model",
+                1,
+                1_000_000,
+                "5.000000",
+            )?;
+            insert_rollup(
+                &conn,
+                "2026-01-01",
+                "claude",
+                "full",
+                "mult-model",
+                1,
+                1_000_000,
+                "5.000000",
+            )?;
+        }
+        db.recalculate_usage_costs(None, Some("mult-model"), true, false)?;
+        let conn = lock_conn!(db.conn);
+        let cost = |provider: &str| -> String {
+            conn.query_row(
+                "SELECT total_cost_usd FROM usage_daily_rollups WHERE provider_id = ?1",
+                [provider],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(cost("half"), "10.000000");
+        assert_eq!(cost("full"), "20.000000");
+        Ok(())
+    }
+
+    #[test]
+    fn move_rollup_rows_merges_into_existing_keys() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_rollup(
+            &conn,
+            "2026-01-01",
+            "agy",
+            "_agy_session",
+            "gemini-3-pro-high",
+            2,
+            100,
+            "1.0",
+        )?;
+        insert_rollup(
+            &conn,
+            "2026-01-02",
+            "agy",
+            "_agy_session",
+            "gemini-3-pro-high",
+            1,
+            50,
+            "0.5",
+        )?;
+        // Already renamed earlier, with request_model holding the old name.
+        conn.execute(
+            "INSERT INTO usage_daily_rollups (
+                date, app_type, provider_id, model, request_model, pricing_model,
+                request_count, success_count, input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                total_cost_usd, avg_latency_ms
+             ) VALUES ('2026-01-01', 'agy', '_agy_session', 'gemini-3-pro', 'gemini-3-pro-high', '',
+                       3, 3, 300, 0, 0, 0, 1, '2.0', 300)",
+            [],
+        )?;
+        let moved = move_rollup_rows(
+            &conn,
+            "agy",
+            "_agy_session",
+            "gemini-3-pro-high",
+            "_agy_session",
+            "gemini-3-pro",
+            true,
+        )?;
+        assert_eq!(moved, 2);
+        let rows: Vec<(String, i64, i64, f64, i64)> = conn
+            .prepare(
+                "SELECT date, request_count, input_tokens, CAST(total_cost_usd AS REAL), avg_latency_ms
+                 FROM usage_daily_rollups ORDER BY date",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            rows,
+            vec![
+                ("2026-01-01".to_string(), 5, 400, 3.0, 220),
+                ("2026-01-02".to_string(), 1, 50, 0.5, 100),
+            ]
+        );
+        let models: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM usage_daily_rollups WHERE model = 'gemini-3-pro-high'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(models, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn placeholder_rollups_move_only_to_an_unambiguous_provider() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, provider, model) in [
+                ("c-1", "openai", "gpt-6"),
+                ("c-2", "openai", "gpt-6"),
+                ("c-3", "openai", "gpt-6-mini"),
+                ("c-4", "azure", "gpt-6-mini"),
+            ] {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                        total_cost_usd, latency_ms, status_code, created_at, data_source
+                     ) VALUES (?1, ?2, 'codex', ?3, 1, 1, '0', 10, 200, 1700000000, 'codex_session')",
+                    params![id, provider, model],
+                )?;
+            }
+            // A proxy row with a different provider id must not make gpt-6 ambiguous.
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                 ) VALUES ('p-1', 'cc-switch-1', 'codex', 'gpt-6', 1, 1, '0', 10, 200, 1700000000, 'proxy')",
+                [],
+            )?;
+            insert_rollup(
+                &conn,
+                "2026-01-01",
+                "codex",
+                "_codex_session",
+                "gpt-6",
+                1,
+                10,
+                "1",
+            )?;
+            insert_rollup(&conn, "2026-01-01", "codex", "openai", "gpt-6", 1, 10, "1")?;
+            insert_rollup(
+                &conn,
+                "2026-01-01",
+                "codex",
+                "_codex_session",
+                "gpt-6-mini",
+                1,
+                10,
+                "1",
+            )?;
+            insert_rollup(
+                &conn,
+                "2026-01-01",
+                "codex",
+                "_codex_session",
+                "openrouter/x-1",
+                1,
+                10,
+                "1",
+            )?;
+        }
+        let planned = HashMap::new();
+        assert_eq!(db.remap_placeholder_rollup_providers(true, &planned)?, 2);
+        assert_eq!(db.remap_placeholder_rollup_providers(false, &planned)?, 2);
+        let conn = lock_conn!(db.conn);
+        let rows: Vec<(String, String, i64)> = conn
+            .prepare("SELECT provider_id, model, request_count FROM usage_daily_rollups ORDER BY model, provider_id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            rows,
+            vec![
+                ("openai".to_string(), "gpt-6".to_string(), 2),
+                ("_codex_session".to_string(), "gpt-6-mini".to_string(), 1),
+                ("openrouter".to_string(), "openrouter/x-1".to_string(), 1),
+            ]
+        );
         Ok(())
     }
 }

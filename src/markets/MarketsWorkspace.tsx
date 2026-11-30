@@ -607,7 +607,10 @@ export function MarketsWorkspace() {
   const validChart = useMemo(() => {
     const d = chartQuery.data;
     if (!d || chartQuery.isPlaceholderData) return null;
+    // The response's shape is not guaranteed (an error or an empty result can come
+    // back): a chart without its symbol is treated as not matching rather than crashing.
     if (
+      typeof d.symbol !== "string" ||
       d.symbol.trim().toUpperCase() !== activeSymbol.trim().toUpperCase() ||
       d.range !== chartRange
     ) {
@@ -620,6 +623,7 @@ export function MarketsWorkspace() {
     const d = benchChartQuery.data;
     if (!d || benchChartQuery.isPlaceholderData) return null;
     if (
+      typeof d.symbol !== "string" ||
       d.symbol.trim().toUpperCase() !==
         benchmarkInfo.symbol.trim().toUpperCase() ||
       d.range !== chartRange

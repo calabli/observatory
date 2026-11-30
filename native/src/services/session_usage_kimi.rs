@@ -21,12 +21,11 @@ use std::{
 };
 
 pub fn sync_kimi_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
-    let mut backfilled = 0u32;
-    if db.get_setting("kimi_provider_backfill_v1")?.is_none() {
-        let (count, _) = backfill_kimi_providers(db, false)?;
-        db.set_setting("kimi_provider_backfill_v1", "1")?;
-        backfilled = count as u32;
-    }
+    let backfilled = crate::services::session_usage::run_one_off_backfill(
+        db,
+        "kimi_provider_backfill_v1",
+        || backfill_kimi_providers(db, false).map(|(count, _)| count),
+    );
     let mut res = sync_sessions(db, &crate::kimi_config::data_dir().join("sessions"))?;
     res.imported = res.imported.saturating_add(backfilled);
     Ok(res)

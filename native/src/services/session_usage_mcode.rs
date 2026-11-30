@@ -14,12 +14,11 @@ pub fn sync_mcode_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
         return Ok(SessionSyncResult::default());
     }
     let source = mcode::open_database()?;
-    let mut backfilled = 0u32;
-    if db.get_setting("mcode_provider_backfill_v1")?.is_none() {
-        let (count, _) = backfill_mcode_providers_from_conn(db, Some(&source), false)?;
-        db.set_setting("mcode_provider_backfill_v1", "1")?;
-        backfilled = count as u32;
-    }
+    let backfilled = crate::services::session_usage::run_one_off_backfill(
+        db,
+        "mcode_provider_backfill_v1",
+        || backfill_mcode_providers_from_conn(db, Some(&source), false).map(|(count, _)| count),
+    );
     let key = format!("mcode:{}", mcode::database_path().display());
     let mut res = sync_from_database(db, &source, &key)?;
     res.imported = res.imported.saturating_add(backfilled);

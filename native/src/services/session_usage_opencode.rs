@@ -138,25 +138,20 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
         rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
 
-    let mut backfilled_total = 0u32;
-    if needs_provider_backfill {
-        let backfilled = backfill_existing_opencode_providers(db, &opencode_conn)?;
-        db.set_setting("opencode_provider_backfill_v1", "1")?;
-        if backfilled > 0 {
-            log::info!(
-                "[OPENCODE-SYNC] 已为 {backfilled} 条历史 OpenCode 记录回填真实 provider_id"
-            );
-            backfilled_total = backfilled_total.saturating_add(backfilled as u32);
-        }
-    }
-    if needs_effort_backfill {
-        let backfilled =
-            backfill_existing_opencode_efforts_with_preview(db, &opencode_conn, false)?;
-        db.set_setting("opencode_effort_backfill_v1", "1")?;
-        if backfilled > 0 {
-            log::info!("[OPENCODE-SYNC] 已为 {backfilled} 条历史 OpenCode 记录回填模型等级");
-            backfilled_total = backfilled_total.saturating_add(backfilled as u32);
-        }
+    // One-time backfills of rows imported before provider/effort were recorded; a failure
+    // is logged and skipped rather than failing the sync.
+    let backfilled_total = crate::services::session_usage::run_one_off_backfill(
+        db,
+        "opencode_provider_backfill_v1",
+        || backfill_existing_opencode_providers(db, &opencode_conn),
+    )
+    .saturating_add(crate::services::session_usage::run_one_off_backfill(
+        db,
+        "opencode_effort_backfill_v1",
+        || backfill_existing_opencode_efforts_with_preview(db, &opencode_conn, false),
+    ));
+    if backfilled_total > 0 {
+        log::info!("[OPENCODE-SYNC] 已为 {backfilled_total} 条历史 OpenCode 记录回填平台/模型等级");
     }
     if file_modified <= last_modified {
         return Ok(SessionSyncResult {

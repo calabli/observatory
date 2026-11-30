@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
   Check,
@@ -34,26 +34,41 @@ export function HistoryRepairDialog({
   const nothingSelected =
     !repairProviders && !repairEfforts && !recalculateCosts;
 
-  const preview = useQuery({
-    queryKey: [
-      "usage",
-      "history-repair-preview",
-      repairProviders,
-      repairEfforts,
-      recalculateCosts,
-      overwriteExistingCosts,
-    ],
-    queryFn: () =>
+  const options = {
+    repairProviders,
+    repairEfforts,
+    recalculateCosts,
+    overwriteExistingCosts,
+  };
+  type RepairOptions = typeof options;
+  const sameOptions = (a: RepairOptions, b: RepairOptions) =>
+    a.repairProviders === b.repairProviders &&
+    a.repairEfforts === b.repairEfforts &&
+    a.recalculateCosts === b.recalculateCosts &&
+    a.overwriteExistingCosts === b.overwriteExistingCosts;
+
+  // Detection scans every local log source, so it runs once when the dialog opens and
+  // then only on an explicit 重新检测: toggling options marks the result as outdated
+  // instead of starting another full scan.
+  const detect = useMutation({
+    mutationFn: (opts: RepairOptions) =>
       usageCall<HistoryRepairResult>("history_repair", {
         preview: true,
-        repairProviders,
-        repairEfforts,
-        recalculateCosts,
-        overwriteExistingCosts,
+        ...opts,
       }),
-    enabled: !nothingSelected,
-    staleTime: 0,
   });
+  const runDetect = () => {
+    if (!nothingSelected) detect.mutate(options);
+  };
+  const detectedOnOpen = useRef(false);
+  useEffect(() => {
+    if (detectedOnOpen.current) return;
+    detectedOnOpen.current = true;
+    runDetect();
+  });
+  const detectionCurrent =
+    detect.variables != null && sameOptions(detect.variables, options);
+  const detecting = detect.isPending;
 
   const runRepair = useMutation({
     mutationFn: () =>
@@ -66,11 +81,13 @@ export function HistoryRepairDialog({
       }),
     onSuccess: async (res) => {
       setLastResult(res);
+      // The counts shown were for the data before the repair.
+      detect.reset();
       await qc.invalidateQueries({ queryKey: ["usage"] });
     },
   });
 
-  const previewData = preview.data;
+  const previewData = detectionCurrent ? detect.data : undefined;
   const totalChanges =
     (previewData?.providers.total ?? 0) +
     (previewData?.efforts?.total ?? 0) +
@@ -82,6 +99,7 @@ export function HistoryRepairDialog({
         ["Codex", previewData.providers.codex],
         ["Kimi Code", previewData.providers.kimi],
         ["MiniMax Code", previewData.providers.mcode],
+        ["30 天前日汇总", previewData.providers.rollups ?? 0],
       ]
     : [];
 
@@ -231,27 +249,30 @@ export function HistoryRepairDialog({
           <button
             type="button"
             className="text-button"
-            disabled={nothingSelected || preview.isFetching || isBusy}
+            disabled={nothingSelected || detecting || isBusy}
             onClick={() => {
               runRepair.reset();
-              void preview.refetch();
+              runDetect();
             }}
           >
-            <RefreshCw
-              size={12}
-              className={preview.isFetching ? "refreshing" : ""}
-            />{" "}
+            <RefreshCw size={12} className={detecting ? "refreshing" : ""} />{" "}
             重新检测
           </button>
         </div>
 
         {nothingSelected ? (
           <p className="hint">请至少勾选一项修复内容。</p>
-        ) : preview.isPending || preview.isFetching ? (
+        ) : detecting ? (
           <p className="hint">正在扫描本机数据库与原始日志，请稍候…</p>
-        ) : preview.isError ? (
+        ) : detect.isError && detectionCurrent ? (
           <p className="usage-error" role="alert">
-            检测失败：{friendlyError(preview.error)}
+            检测失败：{friendlyError(detect.error)}
+          </p>
+        ) : !previewData ? (
+          <p className="hint">
+            {lastResult
+              ? "修复已完成；如需确认剩余数量，可点击“重新检测”。"
+              : "修复范围已变化，请点击“重新检测”查看待修复数量。"}
           </p>
         ) : previewData ? (
           <>
@@ -328,7 +349,11 @@ export function HistoryRepairDialog({
             <strong>{lastResult.providers.total.toLocaleString()}</strong>{" "}
             条（OpenCode {lastResult.providers.opencode} · Codex{" "}
             {lastResult.providers.codex} · Kimi {lastResult.providers.kimi} ·
-            MCode {lastResult.providers.mcode}），补齐等级{" "}
+            MCode {lastResult.providers.mcode}
+            {(lastResult.providers.rollups ?? 0) > 0
+              ? ` · 日汇总 ${lastResult.providers.rollups}`
+              : ""}
+            ），补齐等级{" "}
             <strong>{(lastResult.efforts?.total ?? 0).toLocaleString()}</strong>{" "}
             条（Claude {lastResult.efforts?.claude ?? 0} · Codex{" "}
             {lastResult.efforts?.codex ?? 0} · OpenCode{" "}
@@ -397,9 +422,8 @@ export function HistoryRepairDialog({
             className="button primary"
             disabled={
               nothingSelected ||
-              preview.isPending ||
-              preview.isFetching ||
-              preview.isError ||
+              detecting ||
+              !previewData ||
               isBusy ||
               totalChanges === 0
             }
@@ -408,10 +432,10 @@ export function HistoryRepairDialog({
             <Wrench size={13} />
             {isBusy
               ? "正在修复…"
-              : preview.isPending || preview.isFetching
+              : detecting
                 ? "检测中…"
-                : preview.isError
-                  ? "检测失败"
+                : !previewData
+                  ? "请先检测"
                   : totalChanges > 0
                     ? `一键修复（共 ${totalChanges.toLocaleString()} 条）`
                     : "无需修复"}

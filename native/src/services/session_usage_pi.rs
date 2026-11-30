@@ -169,11 +169,10 @@ impl ChildScope {
 pub fn sync_pi_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     let files = crate::session_manager::providers::pi::session_files()
         .map_err(|error| AppError::Config(format!("无法发现 Pi 会话: {error}")))?;
-    let mut backfilled = 0u32;
-    if db.get_setting("pi_effort_backfill_v1")?.is_none() {
-        backfilled = backfill_pi_efforts_from_files(db, &files, false)? as u32;
-        db.set_setting("pi_effort_backfill_v1", "1")?;
-    }
+    let backfilled =
+        crate::services::session_usage::run_one_off_backfill(db, "pi_effort_backfill_v1", || {
+            backfill_pi_efforts_from_files(db, &files, false)
+        });
     let mut res = sync_pi_files(db, &files);
     res.imported = res.imported.saturating_add(backfilled);
     Ok(res)

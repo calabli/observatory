@@ -22,7 +22,7 @@ use crate::proxy::usage::calculator::{CostCalculator, ModelPricing};
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
     estimated_first_token_ms, estimated_latency_ms, metadata_modified_nanos,
-    normalize_reasoning_effort, parse_timestamp_millis, update_sync_state,
+    normalize_reasoning_effort, parse_timestamp_millis, run_one_off_backfill, update_sync_state,
     update_sync_state_on_conn, EstimatedTiming, SessionSyncResult,
 };
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_TOTAL;
@@ -958,23 +958,12 @@ struct CodexFileSyncResult {
 /// Sync the Codex usage data (from the JSONL session logs)
 pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     let codex_dir = get_codex_config_dir();
-    let mut backfilled = 0u32;
-    if db.get_setting("codex_provider_backfill_v1")?.is_none() {
-        let (count, _) = backfill_codex_providers_from_dir(db, Some(&codex_dir), false)?;
-        db.set_setting("codex_provider_backfill_v1", "1")?;
-        backfilled = count as u32;
-    }
-    if db.get_setting("codex_effort_backfill_v1")?.is_none() {
-        let count = backfill_codex_efforts_from_dir(db, Some(&codex_dir), false)?;
-        db.set_setting("codex_effort_backfill_v1", "1")?;
-        backfilled = backfilled.saturating_add(count as u32);
-    }
     let files = collect_codex_session_files(&codex_dir);
     let rollout_index = build_rollout_index(&files);
     let mut pass = CodexSyncPass::load(db)?;
 
     let mut result = SessionSyncResult {
-        imported: backfilled,
+        imported: 0,
         skipped: 0,
         files_scanned: files.len() as u32,
         suspected_duplicates: 0,
@@ -1001,6 +990,17 @@ pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
             }
         }
     }
+
+    // The one-time backfills of the rows imported before provider/effort were recorded run
+    // after the regular import, so new usage is never held back by the full log scan, and
+    // a failure only skips the backfill (一键修复 can run it again).
+    let backfilled = run_one_off_backfill(db, "codex_provider_backfill_v1", || {
+        backfill_codex_providers_from_dir(db, Some(&codex_dir), false).map(|(count, _)| count)
+    })
+    .saturating_add(run_one_off_backfill(db, "codex_effort_backfill_v1", || {
+        backfill_codex_efforts_from_dir(db, Some(&codex_dir), false)
+    }));
+    result.imported = result.imported.saturating_add(backfilled);
 
     if result.imported > 0 || result.deferred_files > 0 {
         log::info!(

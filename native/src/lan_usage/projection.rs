@@ -182,7 +182,10 @@ fn import_peer(target: &Connection, export: &UsageExport) -> Result<(), AppError
                 row.data_source,
                 meta.is_streaming,
                 meta.cost_multiplier.as_deref().unwrap_or("1"),
+                // Stored normalized so the effort filter can compare it directly.
                 meta.reasoning_effort
+                    .as_deref()
+                    .and_then(crate::services::session_usage::normalize_reasoning_effort)
             ])
             .map_err(sql_error)?;
     }

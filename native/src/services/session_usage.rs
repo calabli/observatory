@@ -237,6 +237,32 @@ struct ParsedAssistantUsage {
 }
 
 /// Canonicalize a reasoning/thinking effort label across CLIs and log schemas.
+/// Run a one-time backfill guarded by the `setting` flag. A failure is logged instead of
+/// failing the sync it rides on, and the flag is set either way: retrying on every scan
+/// would only repeat the full log scan, and 一键修复 can run it again on demand.
+pub(crate) fn run_one_off_backfill(
+    db: &Database,
+    setting: &str,
+    backfill: impl FnOnce() -> Result<usize, AppError>,
+) -> u32 {
+    match db.get_setting(setting) {
+        Ok(Some(_)) => return 0,
+        Ok(None) => {}
+        Err(error) => {
+            log::warn!("[BACKFILL] 读取 {setting} 失败: {error}");
+            return 0;
+        }
+    }
+    let count = backfill().unwrap_or_else(|error| {
+        log::warn!("[BACKFILL] {setting} 执行失败，已跳过: {error}");
+        0
+    });
+    if let Err(error) = db.set_setting(setting, "1") {
+        log::warn!("[BACKFILL] 写入 {setting} 失败: {error}");
+    }
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 pub(crate) fn normalize_reasoning_effort(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -494,12 +520,9 @@ pub fn sync_claude_session_logs(db: &Database) -> Result<SessionSyncResult, AppE
         });
     }
 
-    let mut backfilled = 0u32;
-    if db.get_setting("claude_effort_backfill_v1")?.is_none() {
-        let count = backfill_claude_efforts_from_dir(db, Some(&projects_dir), false)?;
-        db.set_setting("claude_effort_backfill_v1", "1")?;
-        backfilled = count as u32;
-    }
+    let backfilled = run_one_off_backfill(db, "claude_effort_backfill_v1", || {
+        backfill_claude_efforts_from_dir(db, Some(&projects_dir), false)
+    });
 
     let mut result = SessionSyncResult {
         imported: backfilled,

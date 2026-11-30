@@ -58,6 +58,20 @@ type BackfillScope = {
   label: string;
 };
 
+type PriceKey = { providerId: string; modelId: string };
+
+/** The key a price is stored under: provider and model id, both case-insensitive. */
+function priceKeyOf(p: Pick<ModelPricing, "providerId" | "modelId">): PriceKey {
+  return {
+    providerId: (p.providerId ?? "").trim().toLowerCase(),
+    modelId: p.modelId.trim().toLowerCase(),
+  };
+}
+
+function samePriceKey(a: PriceKey, b: PriceKey): boolean {
+  return a.providerId === b.providerId && a.modelId === b.modelId;
+}
+
 export function PricingManager({
   close,
   openGuide,
@@ -75,6 +89,8 @@ export function PricingManager({
   // key: keep the input responsive and filter with a low-priority value.
   const deferredCatalogSearch = useDeferredValue(catalogSearch);
   const [editing, setEditing] = useState<ModelPricing | null>(null);
+  /** The (provider, model) key of the row being edited; null while adding a new price. */
+  const [editingOrigin, setEditingOrigin] = useState<PriceKey | null>(null);
   const [formError, setFormError] = useState("");
   const [catalog, setCatalog] = useState(false);
   const [includePricedBackfill, setIncludePricedBackfill] = useState(false);
@@ -170,12 +186,32 @@ export function PricingManager({
   };
 
   const save = useMutation({
-    mutationFn: (value: ModelPricing) =>
-      usageCall("pricing_update", {
+    mutationFn: async ({
+      value,
+      origin,
+    }: {
+      value: ModelPricing;
+      origin: PriceKey | null;
+    }) => {
+      await usageCall("pricing_update", {
         ...value,
         providerId: value.providerId?.trim() || undefined,
-      }),
-    onSuccess: async (_r, value) => {
+      });
+      // Editing a row's provider or model id saves it under a new key; remove the row
+      // it was edited from, so the old price does not linger next to the new one. The
+      // exception is giving a global price a provider: that adds a provider-specific
+      // override and the global default stays.
+      const target = priceKeyOf(value);
+      const addsOverride =
+        origin?.providerId === "" && target.providerId !== "";
+      if (origin && !samePriceKey(origin, target) && !addsOverride) {
+        await usageCall("pricing_delete", {
+          modelId: origin.modelId,
+          providerId: origin.providerId || undefined,
+        });
+      }
+    },
+    onSuccess: async (_r, { value }) => {
       const scoped = value.providerId?.trim();
       setEditing(null);
       setMessage(
@@ -563,6 +599,7 @@ export function PricingManager({
             onClick={() => {
               setCatalog(false);
               setFormError("");
+              setEditingOrigin(null);
               setEditing({
                 ...blank,
                 providerId:
@@ -658,8 +695,22 @@ export function PricingManager({
                 setFormError("价格必须是非负十进制数。");
                 return;
               }
+              const target = priceKeyOf(editing);
+              const overwrites =
+                !(editingOrigin && samePriceKey(editingOrigin, target)) &&
+                (prices.data ?? []).some((p) =>
+                  samePriceKey(priceKeyOf(p), target),
+                );
+              if (
+                overwrites &&
+                !window.confirm(
+                  `${target.providerId ? `平台 ${target.providerId} 下` : "全局默认价格中"}已有 ${target.modelId} 的价格，保存会覆盖它。继续？`,
+                )
+              ) {
+                return;
+              }
               save.reset();
-              save.mutate(editing);
+              save.mutate({ value: editing, origin: editingOrigin });
             }}
           >
             <div className="usage-price-fields">
@@ -803,6 +854,7 @@ export function PricingManager({
                           setCatalog(false);
                           setFormError("");
                           setEditing({ ...p, providerId: p.providerId ?? "" });
+                          setEditingOrigin(priceKeyOf(p));
                         }}
                       >
                         <Pencil size={12} />

@@ -1270,6 +1270,7 @@ impl UsageBackend {
                     let mut codex_count = 0usize;
                     let mut kimi_count = 0usize;
                     let mut mcode_count = 0usize;
+                    let mut rollup_count = 0usize;
                     let mut claude_efforts = 0usize;
                     let mut codex_efforts = 0usize;
                     let mut opencode_efforts = 0usize;
@@ -1321,6 +1322,10 @@ impl UsageBackend {
                             }
                             Err(e) => warnings.push(format!("MiniMax Code: {e}")),
                         }
+                        match db.remap_placeholder_rollup_providers(preview, &simulated_providers) {
+                            Ok(count) => rollup_count = count,
+                            Err(e) => warnings.push(format!("日汇总平台: {e}")),
+                        }
                     }
 
                     if repair_efforts {
@@ -1364,17 +1369,18 @@ impl UsageBackend {
                         usage_stats::RecalculateCostBreakdown::default()
                     };
 
-                    let provider_total = opencode_count + codex_count + kimi_count + mcode_count;
+                    let provider_total = opencode_count + codex_count + kimi_count + mcode_count + rollup_count;
                     let effort_total =
                         claude_efforts + codex_efforts + opencode_efforts + pi_efforts + agy_efforts;
                     if !preview && (provider_total > 0 || effort_total > 0 || costs.total > 0) {
                         log::info!(
-                            "[HISTORY-REPAIR] 已修复历史数据: 回刷平台 {} 条 (opencode={}, codex={}, kimi={}, mcode={}), 补齐等级 {} 条 (claude={}, codex={}, opencode={}, pi={}, agy={}), 重算费用 {} 条 (明细={}, 日汇总={})",
+                            "[HISTORY-REPAIR] 已修复历史数据: 回刷平台 {} 条 (opencode={}, codex={}, kimi={}, mcode={}, rollups={}), 补齐等级 {} 条 (claude={}, codex={}, opencode={}, pi={}, agy={}), 重算费用 {} 条 (明细={}, 日汇总={})",
                             provider_total,
                             opencode_count,
                             codex_count,
                             kimi_count,
                             mcode_count,
+                            rollup_count,
                             effort_total,
                             claude_efforts,
                             codex_efforts,
@@ -1395,6 +1401,7 @@ impl UsageBackend {
                             "codex": codex_count,
                             "kimi": kimi_count,
                             "mcode": mcode_count,
+                            "rollups": rollup_count,
                         },
                         "efforts": {
                             "total": effort_total,

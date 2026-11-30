@@ -288,6 +288,8 @@ export interface HistoryRepairResult {
     codex: number;
     kimi: number;
     mcode: number;
+    /** Daily rollups (history older than the detail window) moved off a placeholder. */
+    rollups?: number;
   };
   efforts?: {
     total: number;
