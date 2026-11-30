@@ -67,8 +67,6 @@ import "./insights/insights.css";
 import "./markets/markets.css";
 import "./benchmarks/benchmarks.css";
 import "./subscriptions/subscriptions.css";
-import { DeviceManager } from "./usage/DeviceManager";
-import { TrayPanel } from "./tray/TrayPanel";
 import "./network/network.css";
 import { UpdateControl } from "./UpdateControl";
 import packageInfo from "../package.json";
@@ -114,6 +112,13 @@ const NetworkOverview = lazy(() =>
 );
 const ActivityLog = lazy(() =>
   import("./activity/ActivityLog").then((m) => ({ default: m.ActivityLog })),
+);
+const DeviceManager = lazy(() =>
+  import("./usage/DeviceManager").then((m) => ({ default: m.DeviceManager })),
+);
+// The tray panel is its own window; the main window never needs its code.
+const TrayPanel = lazy(() =>
+  import("./tray/TrayPanel").then((m) => ({ default: m.TrayPanel })),
 );
 const ConfigGuideDialog = lazy(() =>
   import("./components/ConfigGuideDialog").then((m) => ({
@@ -1436,6 +1441,12 @@ if (isTrayPanel) {
 }
 createRoot(document.getElementById("observatory-root")!).render(
   <QueryClientProvider client={queryClient}>
-    {isTrayPanel ? <TrayPanel /> : <App />}
+    {isTrayPanel ? (
+      <Suspense fallback={null}>
+        <TrayPanel />
+      </Suspense>
+    ) : (
+      <App />
+    )}
   </QueryClientProvider>,
 );

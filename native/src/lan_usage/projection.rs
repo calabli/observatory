@@ -280,6 +280,18 @@ pub fn database(db: &Database) -> Result<Arc<Database>, AppError> {
     database_selected(db, true, None)
 }
 
+/// Whether any enabled paired device has a synced snapshot. Without one, the all-device
+/// projection holds only this machine's records, so totals can come from the local database
+/// instead of rebuilding the projection.
+pub fn has_peer_snapshots(conn: &Connection) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lan_devices d JOIN lan_usage_snapshots s ON s.device_id = d.device_id WHERE d.enabled = 1 AND s.payload IS NOT NULL AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || d.device_id))",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(sql_error)
+}
+
 pub fn database_for_peer(db: &Database, peer_id: &str) -> Result<Arc<Database>, AppError> {
     database_selected(db, false, Some(std::slice::from_ref(&peer_id.to_owned())))
 }
@@ -513,6 +525,27 @@ mod tests {
         .unwrap();
         storage::store_export(db, &export).unwrap();
         export
+    }
+
+    #[test]
+    fn peer_snapshots_are_seen_only_for_enabled_paired_devices() {
+        let local = Database::memory().unwrap();
+        let peer = Database::memory().unwrap();
+        seed(&peer, "proxy");
+        let has = |db: &Database| db.with_read_connection(has_peer_snapshots).unwrap();
+        assert!(!has(&local));
+        let export = connect(&local, &peer);
+        assert!(has(&local));
+        local
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE lan_devices SET enabled = 0 WHERE device_id = ?1",
+                [&export.device.device_id],
+            )
+            .unwrap();
+        assert!(!has(&local));
     }
 
     #[test]

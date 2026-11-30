@@ -817,7 +817,11 @@ impl UsageBackend {
                     .filter(|v| !v.is_empty())
                     .map(str::to_string);
                 self.call_blocking(move |db| {
-                    let db = if let Some(peer) = peer { lan_usage::projection::database_for_peer(db, &peer)? } else { Self::query_database(db, q.multi_device)? };
+                    // Summary, per-app and daily totals don't depend on the projection's namespaced
+                    // provider ids, so with no peer snapshots the all-device view is the local one
+                    // and the projection (a full copy of the local records) need not be rebuilt.
+                    let multi = q.multi_device && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
+                    let db = if let Some(peer) = peer { lan_usage::projection::database_for_peer(db, &peer)? } else { Self::query_database(db, multi)? };
                     let (start, end) = (q.filters.start_date, q.filters.end_date);
                     let epoch = db.write_epoch.load(std::sync::atomic::Ordering::Relaxed);
                     let key = result_key(&db, epoch, "tray_dashboard", &args);
