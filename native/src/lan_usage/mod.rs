@@ -213,6 +213,8 @@ pub struct UsageMetadata {
     pub duration_ms: Option<i64>,
     pub is_streaming: bool,
     pub cost_multiplier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// One usage detail record (a request level record the peer parsed out of its local files).

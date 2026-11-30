@@ -917,6 +917,25 @@ html[data-theme="dark"]
   margin: 0;
 }
 
+.report-modal .insights-modal-head {
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.report-modal .insights-modal-title-wrap {
+  flex: 1 1 12rem;
+}
+
+.report-modal .insights-modal-actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  max-inline-size: 100%;
+}
+
+.report-modal .insights-report-pre {
+  min-block-size: 0;
+}
+
 .insights-report-frame {
   width: 100%;
   flex: 1;

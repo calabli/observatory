@@ -127,8 +127,8 @@ fn import_peer(target: &Connection, export: &UsageExport) -> Result<(), AppError
                 session_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                 input_token_semantics, input_cost_usd, output_cost_usd, cache_read_cost_usd,
                 cache_creation_cost_usd, total_cost_usd, latency_ms, first_token_ms, duration_ms,
-                status_code, created_at, data_source, is_streaming, cost_multiplier)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+                status_code, created_at, data_source, is_streaming, cost_multiplier, reasoning_effort)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         )
         .map_err(sql_error)?;
     let mut insert_daily = target
@@ -181,7 +181,8 @@ fn import_peer(target: &Connection, export: &UsageExport) -> Result<(), AppError
                 row.created_at,
                 row.data_source,
                 meta.is_streaming,
-                meta.cost_multiplier.as_deref().unwrap_or("1")
+                meta.cost_multiplier.as_deref().unwrap_or("1"),
+                meta.reasoning_effort
             ])
             .map_err(sql_error)?;
     }

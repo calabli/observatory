@@ -6,7 +6,7 @@ import {
   type SessionTraceDetail,
   type TaskTrace,
 } from "./insightsShared";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Check,
@@ -363,6 +363,7 @@ export function SessionDetailModal({
   });
 
   const [copied, setCopied] = useState(false);
+  const pointerDownOnBackdrop = useRef(false);
   const [viewMode, setViewMode] = useState<"waterfall" | "turns">("waterfall");
   const [selectedTaskIdx, setSelectedTaskIdx] = useState<number | null>(null);
   const [ctxHoverIdx, setCtxHoverIdx] = useState<number | null>(null);
@@ -424,7 +425,15 @@ export function SessionDetailModal({
       role="dialog"
       aria-modal="true"
       aria-label="Agent 调用链与会话明细"
-      onClick={onClose}
+      onPointerDown={(e) => {
+        pointerDownOnBackdrop.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (pointerDownOnBackdrop.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        pointerDownOnBackdrop.current = false;
+      }}
     >
       <div className="insights-modal wide" onClick={(e) => e.stopPropagation()}>
         <div className="insights-modal-head">

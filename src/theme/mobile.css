@@ -25,12 +25,17 @@
   display: none !important;
 }
 
-#observatory-root .obs-shell.mobile-shell main {
+#observatory-root .obs-shell.mobile-shell > main {
   width: 100%;
   max-width: 100%;
-  padding: 10px 12px 76px !important;
+  padding: 10px 12px calc(76px + env(safe-area-inset-bottom, 0px)) !important;
   min-width: 0;
   overflow-x: clip;
+}
+
+#observatory-root .obs-shell.mobile-shell .toast {
+  bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+  max-width: calc(100vw - 24px);
 }
 
 #observatory-root .obs-shell.mobile-shell .context-bar {
@@ -43,7 +48,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 12px;
+  padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px;
   background: color-mix(in srgb, var(--bg) 94%, transparent);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
@@ -501,7 +506,7 @@
 }
 
 #observatory-root .obs-shell.mobile-shell .markets-hm-legend,
-#observatory-root .obs-shell.mobile-shell .markets-hm-fs-btn {
+#observatory-root .obs-shell.mobile-shell .markets-fs-btn {
   display: none;
 }
 
@@ -610,12 +615,24 @@
    ========================================================================== */
 #observatory-root .obs-shell.android-platform .usage-scope-bar,
 #observatory-root .obs-shell.android-platform .usage-meta,
-#observatory-root .obs-shell.mobile-shell .usage-desktop-actions,
+#observatory-root .obs-shell.android-platform .usage-desktop-actions,
 #observatory-root .obs-shell.mobile-shell .usage-range-desktop-select {
   display: none !important;
 }
 
-#observatory-root .obs-shell.mobile-shell .usage-android-banner {
+#observatory-root .obs-shell.mobile-shell .usage-scope-bar {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#observatory-root .obs-shell.mobile-shell .usage-desktop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+
+#observatory-root .obs-shell.android-platform .usage-android-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1025,4 +1042,60 @@
 
 #observatory-root .obs-shell.mobile-shell .dm-pair-code-value strong {
   font-size: 20px;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-modal-backdrop {
+  padding: 8px;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-modal,
+#observatory-root .obs-shell.mobile-shell .insights-modal.wide {
+  width: 100%;
+  max-width: calc(100vw - 16px);
+  max-height: 92dvh;
+  padding: 12px;
+  gap: 10px;
+  border-radius: 16px;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-modal.report-modal {
+  width: calc(100vw - 16px);
+  max-width: calc(100vw - 16px);
+  height: 90dvh;
+  max-height: 92dvh;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-modal-head {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-modal-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-wf-prompt strong {
+  max-width: 100%;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-wf-kpis {
+  flex-wrap: wrap;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-wf-board {
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-wf-axis-row,
+#observatory-root .obs-shell.mobile-shell .insights-wf-rows {
+  min-width: 560px;
+}
+
+#observatory-root .obs-shell.mobile-shell .insights-wf-axis-row,
+#observatory-root .obs-shell.mobile-shell .insights-wf-row {
+  grid-template-columns: 185px 1fr;
 }

@@ -21,7 +21,8 @@ use crate::opencode_config::get_opencode_db_path;
 use crate::proxy::usage::calculator::CostCalculator;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
-    metadata_modified_nanos, update_sync_state, SessionPricingCache, SessionSyncResult,
+    metadata_modified_nanos, normalize_reasoning_effort, update_sync_state, SessionPricingCache,
+    SessionSyncResult,
 };
 use crate::services::usage_stats::{should_skip_session_insert, DedupKey};
 use rust_decimal::Decimal;
@@ -38,6 +39,7 @@ struct OpenCodeMessageData {
     cost: f64,
     provider_id: Option<String>,
     model_id: String,
+    reasoning_effort: Option<String>,
     timestamp_ms: i64,
     /// The end of the duration is taken from time.streamed first (the end of the stream, without
     /// the tool execution) and falls back to time.completed when it is missing or broken; the
@@ -117,9 +119,10 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
     let last_modified = cursors.get(&db_path_str).map_or(0, |c| c.last_modified);
 
     let needs_provider_backfill = db.get_setting("opencode_provider_backfill_v1")?.is_none();
+    let needs_effort_backfill = db.get_setting("opencode_effort_backfill_v1")?.is_none();
 
-    // Skip the file when it did not change and no one-time provider backfill is pending
-    if file_modified <= last_modified && !needs_provider_backfill {
+    // Skip the file when it did not change and no one-time provider/effort backfill is pending
+    if file_modified <= last_modified && !needs_provider_backfill && !needs_effort_backfill {
         return Ok(SessionSyncResult {
             imported: 0,
             skipped: 0,
@@ -135,6 +138,7 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
         rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
 
+    let mut backfilled_total = 0u32;
     if needs_provider_backfill {
         let backfilled = backfill_existing_opencode_providers(db, &opencode_conn)?;
         db.set_setting("opencode_provider_backfill_v1", "1")?;
@@ -142,17 +146,27 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
             log::info!(
                 "[OPENCODE-SYNC] 已为 {backfilled} 条历史 OpenCode 记录回填真实 provider_id"
             );
+            backfilled_total = backfilled_total.saturating_add(backfilled as u32);
         }
-        if file_modified <= last_modified {
-            return Ok(SessionSyncResult {
-                imported: backfilled as u32,
-                skipped: 0,
-                files_scanned: 1,
-                suspected_duplicates: 0,
-                deferred_files: 0,
-                errors: vec![],
-            });
+    }
+    if needs_effort_backfill {
+        let backfilled =
+            backfill_existing_opencode_efforts_with_preview(db, &opencode_conn, false)?;
+        db.set_setting("opencode_effort_backfill_v1", "1")?;
+        if backfilled > 0 {
+            log::info!("[OPENCODE-SYNC] 已为 {backfilled} 条历史 OpenCode 记录回填模型等级");
+            backfilled_total = backfilled_total.saturating_add(backfilled as u32);
         }
+    }
+    if file_modified <= last_modified {
+        return Ok(SessionSyncResult {
+            imported: backfilled_total,
+            skipped: 0,
+            files_scanned: 1,
+            suspected_duplicates: 0,
+            deferred_files: 0,
+            errors: vec![],
+        });
     }
 
     let mut result = SessionSyncResult {
@@ -373,6 +387,113 @@ fn backfill_existing_opencode_providers_with_preview(
     Ok((changed, planned))
 }
 
+fn extract_opencode_effort(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("variant")
+        .or_else(|| value.get("model").and_then(|m| m.get("variant")))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_reasoning_effort)
+}
+
+/// Restore missing `reasoning_effort` for existing OpenCode rows from `opencode.db`.
+pub(crate) fn backfill_opencode_efforts(db: &Database, preview: bool) -> Result<usize, AppError> {
+    let db_path = get_opencode_db_path();
+    if !db_path.exists() {
+        return Ok(0);
+    }
+    let opencode_conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
+    let updated = backfill_existing_opencode_efforts_with_preview(db, &opencode_conn, preview)?;
+    if !preview {
+        db.set_setting("opencode_effort_backfill_v1", "1")?;
+    }
+    Ok(updated)
+}
+
+fn backfill_existing_opencode_efforts_with_preview(
+    db: &Database,
+    opencode_conn: &rusqlite::Connection,
+    preview: bool,
+) -> Result<usize, AppError> {
+    let pending_ids: Vec<String> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT request_id FROM proxy_request_logs
+             WHERE app_type = 'opencode' AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if pending_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut efforts_by_msg = std::collections::HashMap::<String, String>::new();
+    let queries = [
+        (
+            "session_message",
+            "SELECT id, data FROM session_message WHERE type IN ('assistant', 'compaction')",
+        ),
+        ("message", "SELECT id, data FROM message"),
+    ];
+    for (table, sql) in queries {
+        if !sqlite_table_exists(opencode_conn, table)? {
+            continue;
+        }
+        let mut stmt = opencode_conn
+            .prepare(sql)
+            .map_err(|e| AppError::Database(format!("查询 OpenCode {table} 失败: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| AppError::Database(format!("读取 OpenCode {table} 失败: {e}")))?;
+        for row in rows.flatten() {
+            let (msg_id, data_json) = row;
+            if efforts_by_msg.contains_key(&msg_id) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&data_json) else {
+                continue;
+            };
+            if let Some(effort) = extract_opencode_effort(&value) {
+                efforts_by_msg.insert(msg_id, effort);
+            }
+        }
+    }
+
+    let mut updates = Vec::new();
+    for request_id in pending_ids {
+        if let Some((_, msg_id)) = request_id.rsplit_once(':') {
+            if let Some(effort) = efforts_by_msg.get(msg_id) {
+                updates.push((effort.clone(), request_id));
+            }
+        }
+    }
+
+    if updates.is_empty() || preview {
+        return Ok(updates.len());
+    }
+
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE proxy_request_logs
+             SET reasoning_effort = ?1
+             WHERE request_id = ?2 AND app_type = 'opencode'
+               AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+        )?;
+        for (effort, request_id) in &updates {
+            changed += stmt.execute(rusqlite::params![effort, request_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
 /// Query the (id, sync_watermark) of all the sessions
 fn query_sessions(
     conn: &rusqlite::Connection,
@@ -557,6 +678,8 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         .unwrap_or("unknown")
         .to_string();
 
+    let reasoning_effort = extract_opencode_effort(value);
+
     let timestamp_ms = value
         .get("time")
         .and_then(|t| t.get("created"))
@@ -596,6 +719,7 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         cost,
         provider_id,
         model_id,
+        reasoning_effort,
         timestamp_ms,
         latency_ms,
     })
@@ -742,8 +866,8 @@ fn insert_opencode_message_on_conn(
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         rusqlite::params![
             request_id,
             provider_id,           // provider_id (extracted providerID or _opencode_session)
@@ -770,6 +894,7 @@ fn insert_opencode_message_on_conn(
             "1.0",                 // cost_multiplier
             created_at,
             "opencode_session",    // data_source
+            msg.reasoning_effort,
         ],
     )
     .map_err(|e| AppError::Database(format!("插入 OpenCode 会话日志失败: {e}")))?;
@@ -1289,5 +1414,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(provider, "minimax-cn");
+    }
+
+    #[test]
+    fn test_opencode_extracts_and_backfills_variant_effort() {
+        let db = Database::memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, request_model, input_tokens, output_tokens,
+                  cache_read_tokens, cache_creation_tokens, input_cost_usd, output_cost_usd,
+                  cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd, latency_ms,
+                  status_code, session_id, provider_type, is_streaming, cost_multiplier, created_at, data_source)
+                 VALUES ('opencode_session:s1:var1', 'opencode-go', 'opencode', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash',
+                         100, 50, 0, 0, '0', '0', '0', '0', '0', 100, 200, 's1', 'opencode_session', 1, '1', 1700000000, 'opencode_session')",
+                [],
+            )
+            .unwrap();
+        }
+        let opencode = rusqlite::Connection::open_in_memory().unwrap();
+        opencode
+            .execute_batch(
+                "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);",
+            )
+            .unwrap();
+        let payload = serde_json::json!({
+            "model": { "id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max" }
+        })
+        .to_string();
+        opencode
+            .execute(
+                "INSERT INTO session_message VALUES ('var1', 's1', 'assistant', 1, ?1)",
+                [payload],
+            )
+            .unwrap();
+
+        assert_eq!(
+            backfill_existing_opencode_efforts_with_preview(&db, &opencode, false).unwrap(),
+            1
+        );
+        let conn = db.conn.lock().unwrap();
+        let effort: Option<String> = conn
+            .query_row(
+                "SELECT reasoning_effort FROM proxy_request_logs WHERE request_id = 'opencode_session:s1:var1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(effort.as_deref(), Some("max"));
     }
 }

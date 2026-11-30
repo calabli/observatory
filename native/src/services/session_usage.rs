@@ -225,6 +225,7 @@ pub struct DataSourceSummary {
 struct ParsedAssistantUsage {
     message_id: String,
     model: String,
+    reasoning_effort: Option<String>,
     input_tokens: u32,
     output_tokens: u32,
     cache_read_tokens: u32,
@@ -233,6 +234,48 @@ struct ParsedAssistantUsage {
     stop_reason: Option<String>,
     timestamp: Option<String>,
     session_id: Option<String>,
+}
+
+/// Canonicalize a reasoning/thinking effort label across CLIs and log schemas.
+pub(crate) fn normalize_reasoning_effort(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "default" | "unknown" | "null" | "undefined" | "auto" => None,
+        "xhigh" | "x-high" | "x_high" | "extra-high" | "extra_high" | "extra high" => {
+            Some("xhigh".to_string())
+        }
+        "med" => Some("medium".to_string()),
+        "min" => Some("minimal".to_string()),
+        "off" | "none" | "non-reasoning" | "non_reasoning" | "non reasoning" => {
+            Some("none".to_string())
+        }
+        "max" | "ultra" | "high" | "medium" | "low" | "minimal" | "adaptive" | "reasoning" => {
+            Some(lower)
+        }
+        _ => {
+            if lower.len() <= 32
+                && lower
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                Some(lower)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn extract_claude_effort(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("perTurnEffort")
+        .or_else(|| value.get("effort"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_reasoning_effort)
 }
 
 /// An estimated request duration shorter than this many milliseconds is dropped: a real request cannot be that fast, the start is most likely wrong.
@@ -451,8 +494,15 @@ pub fn sync_claude_session_logs(db: &Database) -> Result<SessionSyncResult, AppE
         });
     }
 
+    let mut backfilled = 0u32;
+    if db.get_setting("claude_effort_backfill_v1")?.is_none() {
+        let count = backfill_claude_efforts_from_dir(db, Some(&projects_dir), false)?;
+        db.set_setting("claude_effort_backfill_v1", "1")?;
+        backfilled = count as u32;
+    }
+
     let mut result = SessionSyncResult {
-        imported: 0,
+        imported: backfilled,
         skipped: 0,
         files_scanned: 0,
         suspected_duplicates: 0,
@@ -856,13 +906,14 @@ fn sync_single_file(
             None => continue,
         };
 
-        let parsed = ParsedAssistantUsage {
+        let mut parsed = ParsedAssistantUsage {
             message_id: msg_id.clone(),
             model: message
                 .get("model")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string(),
+            reasoning_effort: extract_claude_effort(&value),
             input_tokens: usage
                 .get("input_tokens")
                 .and_then(|v| v.as_u64())
@@ -909,7 +960,18 @@ fn sync_single_file(
         };
 
         if should_replace {
+            if parsed.reasoning_effort.is_none() {
+                if let Some(existing) = messages.get(&msg_id) {
+                    parsed.reasoning_effort = existing.reasoning_effort.clone();
+                }
+            }
             messages.insert(msg_id, parsed);
+        } else if parsed.reasoning_effort.is_some() {
+            if let Some(existing) = messages.get_mut(&msg_id) {
+                if existing.reasoning_effort.is_none() {
+                    existing.reasoning_effort = parsed.reasoning_effort;
+                }
+            }
         }
     }
 
@@ -1196,6 +1258,7 @@ struct StoredSessionRow {
     output_tokens: i64,
     latency_ms: i64,
     first_token_ms: Option<i64>,
+    reasoning_effort: Option<String>,
 }
 
 fn find_stored_session_row(
@@ -1203,7 +1266,8 @@ fn find_stored_session_row(
     request_id: &str,
 ) -> Result<Option<StoredSessionRow>, AppError> {
     conn.prepare_cached(
-        "SELECT COALESCE(data_source, 'proxy'), output_tokens, latency_ms, first_token_ms
+        "SELECT COALESCE(data_source, 'proxy'), output_tokens, latency_ms, first_token_ms,
+                NULLIF(reasoning_effort, '')
          FROM proxy_request_logs WHERE request_id = ?1",
     )
     .and_then(|mut stmt| {
@@ -1213,6 +1277,7 @@ fn find_stored_session_row(
                 output_tokens: row.get(1)?,
                 latency_ms: row.get(2)?,
                 first_token_ms: row.get(3)?,
+                reasoning_effort: row.get(4)?,
             })
         })
         .optional()
@@ -1356,15 +1421,26 @@ fn refresh_session_log_entry_on_conn(
     let first_token_ms = stored
         .first_token_ms
         .or(timing.and_then(|timing| timing.first_token_ms));
-    if !output_grew && latency_ms == stored.latency_ms && first_token_ms == stored.first_token_ms {
+    let next_effort = stored
+        .reasoning_effort
+        .clone()
+        .or_else(|| msg.reasoning_effort.clone());
+    let effort_changed = stored.reasoning_effort.is_none() && next_effort.is_some();
+    if !output_grew
+        && latency_ms == stored.latency_ms
+        && first_token_ms == stored.first_token_ms
+        && !effort_changed
+    {
         return Ok(SessionRowOutcome::Skipped);
     }
 
     if !output_grew {
         conn.execute(
-            "UPDATE proxy_request_logs SET latency_ms = ?1, first_token_ms = ?2
-             WHERE request_id = ?3",
-            rusqlite::params![latency_ms, first_token_ms, request_id],
+            "UPDATE proxy_request_logs
+             SET latency_ms = ?1, first_token_ms = ?2,
+                 reasoning_effort = COALESCE(NULLIF(reasoning_effort, ''), ?3)
+             WHERE request_id = ?4",
+            rusqlite::params![latency_ms, first_token_ms, next_effort, request_id],
         )
         .map_err(|e| AppError::Database(format!("更新会话日志耗时失败: {e}")))?;
         return Ok(SessionRowOutcome::Updated);
@@ -1389,8 +1465,9 @@ fn refresh_session_log_entry_on_conn(
             input_tokens = ?1, output_tokens = ?2, cache_read_tokens = ?3,
             cache_creation_tokens = ?4, input_cost_usd = ?5, output_cost_usd = ?6,
             cache_read_cost_usd = ?7, cache_creation_cost_usd = ?8, total_cost_usd = ?9,
-            latency_ms = ?10, first_token_ms = ?11
-         WHERE request_id = ?12",
+            latency_ms = ?10, first_token_ms = ?11,
+            reasoning_effort = COALESCE(NULLIF(reasoning_effort, ''), ?12)
+         WHERE request_id = ?13",
         rusqlite::params![
             msg.input_tokens,
             msg.output_tokens,
@@ -1403,6 +1480,7 @@ fn refresh_session_log_entry_on_conn(
             total_cost,
             latency_ms,
             first_token_ms,
+            next_effort,
             request_id,
         ],
     )
@@ -1473,8 +1551,8 @@ fn upsert_session_log_entry_on_conn(
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             rusqlite::params![
                 request_id,
                 "_session",         // provider_id: marks the origin as a session
@@ -1500,6 +1578,7 @@ fn upsert_session_log_entry_on_conn(
                 "1.0",              // cost_multiplier
                 created_at,
                 "session_log",      // data_source
+                msg.reasoning_effort,
             ],
         )
         .map_err(|e| AppError::Database(format!("插入会话日志失败: {e}")))?;
@@ -1509,6 +1588,94 @@ fn upsert_session_log_entry_on_conn(
     } else {
         SessionRowOutcome::Skipped
     })
+}
+
+/// Restore missing `reasoning_effort` for existing Claude Code session rows from local JSONL logs.
+pub(crate) fn backfill_claude_efforts(db: &Database, preview: bool) -> Result<usize, AppError> {
+    let projects_dir = get_claude_config_dir().join("projects");
+    let dir_opt = projects_dir.is_dir().then_some(projects_dir.as_path());
+    let updated = backfill_claude_efforts_from_dir(db, dir_opt, preview)?;
+    if !preview {
+        db.set_setting("claude_effort_backfill_v1", "1")?;
+    }
+    Ok(updated)
+}
+
+fn backfill_claude_efforts_from_dir(
+    db: &Database,
+    projects_dir: Option<&Path>,
+    preview: bool,
+) -> Result<usize, AppError> {
+    let pending: std::collections::HashSet<String> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT request_id FROM proxy_request_logs
+             WHERE app_type = 'claude' AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let Some(dir) = projects_dir.filter(|d| d.is_dir()) else {
+        return Ok(0);
+    };
+
+    let mut updates = HashMap::<String, String>::new();
+    for file_path in collect_jsonl_files(dir) {
+        let Ok(file) = fs::File::open(&file_path) else {
+            continue;
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if !line.contains("\"effort\"") && !line.contains("\"perTurnEffort\"") {
+                line.clear();
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                if value.get("type").and_then(|t| t.as_str()) == Some("assistant") {
+                    if let (Some(msg_id), Some(effort)) = (
+                        value
+                            .get("message")
+                            .and_then(|m| m.get("id"))
+                            .and_then(|v| v.as_str()),
+                        extract_claude_effort(&value),
+                    ) {
+                        let req_id = format!(
+                            "{}{}",
+                            crate::proxy::usage::parser::SESSION_REQUEST_ID_PREFIX,
+                            msg_id
+                        );
+                        if pending.contains(&req_id) {
+                            updates.entry(req_id).or_insert(effort);
+                        }
+                    }
+                }
+            }
+            line.clear();
+        }
+    }
+
+    if updates.is_empty() || preview {
+        return Ok(updates.len());
+    }
+
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE proxy_request_logs SET reasoning_effort = ?1
+             WHERE request_id = ?2 AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+        )?;
+        for (request_id, effort) in &updates {
+            changed += stmt.execute(rusqlite::params![effort, request_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Query the distribution statistics of the data sources
@@ -1551,6 +1718,7 @@ mod tests {
         ParsedAssistantUsage {
             message_id: "pricing-test".to_string(),
             model: model.to_string(),
+            reasoning_effort: None,
             input_tokens: 100,
             output_tokens: 20,
             cache_read_tokens: 10,
@@ -1782,6 +1950,7 @@ mod tests {
         let intermediate = ParsedAssistantUsage {
             message_id: "msg_1".to_string(),
             model: "claude-opus-4-6".to_string(),
+            reasoning_effort: None,
             input_tokens: 3,
             output_tokens: 26,
             cache_read_tokens: 5000,
@@ -1797,6 +1966,7 @@ mod tests {
         let final_entry = ParsedAssistantUsage {
             message_id: "msg_1".to_string(),
             model: "claude-opus-4-6".to_string(),
+            reasoning_effort: None,
             input_tokens: 3,
             output_tokens: 1349,
             cache_read_tokens: 5000,
@@ -1849,6 +2019,7 @@ mod tests {
         let msg = ParsedAssistantUsage {
             message_id: "msg_1".to_string(),
             model: "claude-sonnet-4-5".to_string(),
+            reasoning_effort: None,
             input_tokens: 100,
             output_tokens: 20,
             cache_read_tokens: 10,
@@ -2782,6 +2953,55 @@ mod tests {
         })?;
         assert_eq!(count, 1);
         drop(conn);
+
+        fs::remove_dir_all(&tmp).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_and_backfill_claude_efforts() -> Result<(), AppError> {
+        assert_eq!(normalize_reasoning_effort("MEDIUM"), Some("medium".into()));
+        assert_eq!(
+            normalize_reasoning_effort("Extra-High"),
+            Some("xhigh".into())
+        );
+        assert_eq!(normalize_reasoning_effort("off"), Some("none".into()));
+        assert_eq!(normalize_reasoning_effort("default"), None);
+
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                ) VALUES ('session:msg_eff1', '_session', 'claude', 'claude-opus-5-5', 'claude-opus-5-5',
+                          100, 50, 0, 0, '0.01', 200, 200, 1700000000, 'session_log')",
+                [],
+            )?;
+        }
+
+        let tmp = std::env::temp_dir().join(format!("claude-eff-{}", std::process::id()));
+        let proj = tmp.join("demo");
+        fs::create_dir_all(&proj).unwrap();
+        let file = proj.join("sess.jsonl");
+        fs::write(
+            &file,
+            "{\"type\":\"assistant\",\"perTurnEffort\":\"high\",\"effort\":\"medium\",\"message\":{\"id\":\"msg_eff1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50}},\"timestamp\":\"2026-11-30T06:00:00Z\"}\n",
+        )
+        .unwrap();
+
+        assert_eq!(backfill_claude_efforts_from_dir(&db, Some(&tmp), true)?, 1);
+        assert_eq!(backfill_claude_efforts_from_dir(&db, Some(&tmp), false)?, 1);
+
+        let conn = lock_conn!(db.conn);
+        let eff: Option<String> = conn.query_row(
+            "SELECT reasoning_effort FROM proxy_request_logs WHERE request_id = 'session:msg_eff1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(eff.as_deref(), Some("high"));
 
         fs::remove_dir_all(&tmp).ok();
         Ok(())

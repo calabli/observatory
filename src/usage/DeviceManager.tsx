@@ -375,7 +375,7 @@ function DeviceManagerImpl() {
                         <input
                           className="usage-input dm-code-input"
                           inputMode="numeric"
-                          maxLength={6}
+                          maxLength={12}
                           autoFocus
                           placeholder="6 位配对码"
                           aria-label={`${d.deviceName} 的配对码`}
@@ -442,7 +442,7 @@ function DeviceManagerImpl() {
                 <input
                   className="usage-input dm-code-input"
                   inputMode="numeric"
-                  maxLength={6}
+                  maxLength={12}
                   placeholder="6 位配对码"
                   aria-label="对方的配对码"
                   value={manualCode}

@@ -1632,6 +1632,10 @@
   gap: 6px;
 }
 
+#observatory-root .cell-sub.usage-mp-cell {
+  display: flex;
+}
+
 #observatory-root .usage-provider-pill,
 #observatory-root .usage-price-scope-badge {
   display: inline-flex;
@@ -1650,6 +1654,68 @@
 #observatory-root .usage-price-scope-badge.is-provider {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+#observatory-root .usage-effort-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  background: color-mix(
+    in srgb,
+    var(--accent-blue, #3b82f6) 14%,
+    var(--surface)
+  );
+  color: var(--accent-blue, #2563eb);
+  white-space: nowrap;
+}
+
+#observatory-root .usage-effort-pill.tier-max {
+  background: color-mix(
+    in srgb,
+    var(--accent-pink, #ec4899) 16%,
+    var(--surface)
+  );
+  color: var(--accent-pink, #db2777);
+}
+
+#observatory-root .usage-effort-pill.tier-xhigh {
+  background: color-mix(
+    in srgb,
+    var(--accent-orange, #f97316) 16%,
+    var(--surface)
+  );
+  color: var(--accent-orange, #ea580c);
+}
+
+#observatory-root .usage-effort-pill.tier-high {
+  background: color-mix(in srgb, var(--accent, #f0782f) 16%, var(--surface));
+  color: var(--accent, #d97706);
+}
+
+#observatory-root .usage-effort-pill.tier-medium {
+  background: color-mix(
+    in srgb,
+    var(--accent-cyan, #06b6d4) 15%,
+    var(--surface)
+  );
+  color: var(--accent-cyan, #0891b2);
+}
+
+#observatory-root .usage-effort-pill.tier-low,
+#observatory-root .usage-effort-pill.tier-minimal {
+  background: color-mix(in srgb, var(--good, #22c55e) 14%, var(--surface));
+  color: var(--good, #16a34a);
+}
+
+#observatory-root .usage-effort-pill.tier-none,
+#observatory-root .usage-effort-pill.tier-unrecorded {
+  background: var(--soft);
+  color: var(--muted);
 }
 
 #observatory-root .usage-catalog-actions {

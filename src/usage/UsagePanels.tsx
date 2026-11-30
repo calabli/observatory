@@ -3,11 +3,13 @@ import {
   getFreshInputTokens,
   isNotBillableUsage,
   isUnpricedUsage,
+  type ModelEffortStats,
   type ModelProviderStats,
   type ModelStats,
   type ProviderStats,
   type RequestLog,
 } from "../types/usage";
+import { effortLabel, effortToneClass } from "./effortDisplay";
 import { dateInput, timeText } from "./usageShared";
 import { AppGlyph } from "./AppGlyph";
 import { modelDisplayName } from "./modelDisplay";
@@ -40,8 +42,15 @@ export const LogRow = memo(function LogRow({
           <AppGlyph app={log.appType} />
           <span>
             {appNameText}
-            <small className="cell-sub">
-              {modelDisplayName(log.model || "unknown")}
+            <small className="cell-sub usage-mp-cell">
+              <span>{modelDisplayName(log.model || "unknown")}</span>
+              {log.reasoningEffort && (
+                <span
+                  className={`usage-effort-pill ${effortToneClass(log.reasoningEffort)}`}
+                >
+                  {effortLabel(log.reasoningEffort)}
+                </span>
+              )}
             </small>
             {log.model && modelDisplayName(log.model) !== log.model && (
               <small className="cell-sub">{log.model}</small>
@@ -313,8 +322,8 @@ export function StatsTable({
   rows,
   mode,
 }: {
-  rows: (ModelStats | ProviderStats | ModelProviderStats)[];
-  mode: "models" | "providers" | "modelProviders";
+  rows: (ModelStats | ProviderStats | ModelProviderStats | ModelEffortStats)[];
+  mode: "models" | "providers" | "modelProviders" | "modelEfforts";
 }) {
   const [sort, setSort] = useState<{
     key: StatsSortKey;
@@ -333,11 +342,13 @@ export function StatsTable({
     ["successRate", "成功率"],
   ];
   const firstColLabel =
-    mode === "modelProviders"
-      ? "模型 × 平台"
-      : mode === "models"
-        ? "模型"
-        : "供应商 / 应用";
+    mode === "modelEfforts"
+      ? "模型 × 等级"
+      : mode === "modelProviders"
+        ? "模型 × 平台"
+        : mode === "models"
+          ? "模型"
+          : "供应商 / 应用";
   return (
     <div className="table-wrap">
       <table>
@@ -386,7 +397,27 @@ export function StatsTable({
           {ordered.map((r, i) => (
             <tr key={i}>
               <td>
-                {"model" in r && "providerName" in r ? (
+                {mode === "modelEfforts" && "model" in r ? (
+                  <>
+                    <span className="usage-mp-cell">
+                      <span>{modelDisplayName(r.model)}</span>
+                      {"reasoningEffort" in r && r.reasoningEffort ? (
+                        <span
+                          className={`usage-effort-pill ${effortToneClass(r.reasoningEffort)}`}
+                        >
+                          {effortLabel(r.reasoningEffort)}
+                        </span>
+                      ) : (
+                        <span className="usage-effort-pill tier-unrecorded">
+                          未记录
+                        </span>
+                      )}
+                    </span>
+                    {modelDisplayName(r.model) !== r.model && (
+                      <small className="cell-sub">{r.model}</small>
+                    )}
+                  </>
+                ) : "model" in r && "providerName" in r ? (
                   <>
                     <span className="usage-mp-cell">
                       <span>{modelDisplayName(r.model)}</span>

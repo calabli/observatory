@@ -493,7 +493,8 @@ pub fn export_local_usage(db: &Database) -> Result<UsageExport, AppError> {
                         l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                         l.status_code, l.latency_ms, l.created_at,
                         l.provider_id, {provider_name}, l.request_model, l.pricing_model,
-                        l.first_token_ms, l.duration_ms, l.is_streaming, l.cost_multiplier
+                        l.first_token_ms, l.duration_ms, l.is_streaming, l.cost_multiplier,
+                        l.reasoning_effort
                  FROM proxy_request_logs l LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
                  WHERE l.app_type IN ({app_types}) AND {effective}
 "
@@ -511,6 +512,7 @@ pub fn export_local_usage(db: &Database) -> Result<UsageExport, AppError> {
                         duration_ms: row.get(23)?,
                         is_streaming: row.get(24)?,
                         cost_multiplier: row.get(25)?,
+                        reasoning_effort: row.get(26)?,
                     },
                     request_id: row.get(0)?,
                     data_source: row.get(1)?,

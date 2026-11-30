@@ -24,19 +24,22 @@ export function HistoryRepairDialog({
 }) {
   const qc = useQueryClient();
   const [repairProviders, setRepairProviders] = useState(!IS_ANDROID);
+  const [repairEfforts, setRepairEfforts] = useState(!IS_ANDROID);
   const [recalculateCosts, setRecalculateCosts] = useState(true);
   const [overwriteExistingCosts, setOverwriteExistingCosts] = useState(false);
   const [lastResult, setLastResult] = useState<HistoryRepairResult | null>(
     null,
   );
 
-  const nothingSelected = !repairProviders && !recalculateCosts;
+  const nothingSelected =
+    !repairProviders && !repairEfforts && !recalculateCosts;
 
   const preview = useQuery({
     queryKey: [
       "usage",
       "history-repair-preview",
       repairProviders,
+      repairEfforts,
       recalculateCosts,
       overwriteExistingCosts,
     ],
@@ -44,6 +47,7 @@ export function HistoryRepairDialog({
       usageCall<HistoryRepairResult>("history_repair", {
         preview: true,
         repairProviders,
+        repairEfforts,
         recalculateCosts,
         overwriteExistingCosts,
       }),
@@ -56,6 +60,7 @@ export function HistoryRepairDialog({
       usageCall<HistoryRepairResult>("history_repair", {
         preview: false,
         repairProviders,
+        repairEfforts,
         recalculateCosts,
         overwriteExistingCosts,
       }),
@@ -67,8 +72,9 @@ export function HistoryRepairDialog({
 
   const previewData = preview.data;
   const totalChanges =
-    (previewData?.providers.total ?? 0) + (previewData?.costs.total ?? 0);
-  const error = preview.error || runRepair.error;
+    (previewData?.providers.total ?? 0) +
+    (previewData?.efforts?.total ?? 0) +
+    (previewData?.costs.total ?? 0);
 
   const providerBreakdown = previewData
     ? [
@@ -79,8 +85,29 @@ export function HistoryRepairDialog({
       ]
     : [];
 
+  const effortBreakdown = previewData?.efforts
+    ? [
+        ["Claude", previewData.efforts.claude],
+        ["Codex", previewData.efforts.codex],
+        ["OpenCode", previewData.efforts.opencode],
+        ["Pi", previewData.efforts.pi],
+        ...(previewData.efforts.agy != null
+          ? [["Antigravity/Gemini", previewData.efforts.agy]]
+          : []),
+      ]
+    : [];
+
+  const isBusy = runRepair.isPending;
+
+  const changeOption = (updater: () => void) => {
+    if (isBusy) return;
+    updater();
+    setLastResult(null);
+    runRepair.reset();
+  };
+
   return (
-    <UsageDialog title="一键修复历史数据" close={close} wide>
+    <UsageDialog title="一键修复历史数据" close={close} wide canClose={!isBusy}>
       <div className="usage-note">
         升级版本或配置完各平台独立单价后，可在每台电脑点击一次本功能，自动补回历史记录的真实平台（
         <code>provider_id</code>
@@ -100,10 +127,10 @@ export function HistoryRepairDialog({
           <input
             type="checkbox"
             checked={repairProviders}
-            onChange={(e) => {
-              setRepairProviders(e.target.checked);
-              setLastResult(null);
-            }}
+            disabled={isBusy || IS_ANDROID}
+            onChange={(e) =>
+              changeOption(() => setRepairProviders(e.target.checked))
+            }
           />
           <span>
             <strong>回刷历史平台（provider_id）</strong>
@@ -119,11 +146,31 @@ export function HistoryRepairDialog({
         <label className="repair-option-row">
           <input
             type="checkbox"
+            checked={repairEfforts}
+            disabled={isBusy || IS_ANDROID}
+            onChange={(e) =>
+              changeOption(() => setRepairEfforts(e.target.checked))
+            }
+          />
+          <span>
+            <strong>补齐历史模型等级（reasoning_effort）</strong>
+            <small>
+              扫描本机 Claude Code / Codex / OpenCode / Pi / Antigravity /
+              Gemini 原始日志与旧记录，统一拆分并补全思考/推理档位（如{" "}
+              <code>medium</code>、<code>high</code>、<code>xhigh</code>
+              ），用于精细统计和模型榜单按档位对照。
+            </small>
+          </span>
+        </label>
+
+        <label className="repair-option-row">
+          <input
+            type="checkbox"
             checked={recalculateCosts}
-            onChange={(e) => {
-              setRecalculateCosts(e.target.checked);
-              setLastResult(null);
-            }}
+            disabled={isBusy}
+            onChange={(e) =>
+              changeOption(() => setRecalculateCosts(e.target.checked))
+            }
           />
           <span>
             <strong>重算历史费用（明细 + 30 天前日汇总）</strong>
@@ -144,11 +191,11 @@ export function HistoryRepairDialog({
               <input
                 type="radio"
                 name="repair-cost-mode"
+                disabled={isBusy}
                 checked={!overwriteExistingCosts}
-                onChange={() => {
-                  setOverwriteExistingCosts(false);
-                  setLastResult(null);
-                }}
+                onChange={() =>
+                  changeOption(() => setOverwriteExistingCosts(false))
+                }
               />
               <span>
                 <strong>仅补算未计价记录（费用为 0）</strong>
@@ -161,11 +208,11 @@ export function HistoryRepairDialog({
               <input
                 type="radio"
                 name="repair-cost-mode"
+                disabled={isBusy}
                 checked={overwriteExistingCosts}
-                onChange={() => {
-                  setOverwriteExistingCosts(true);
-                  setLastResult(null);
-                }}
+                onChange={() =>
+                  changeOption(() => setOverwriteExistingCosts(true))
+                }
               />
               <span>
                 <strong>按当前价格覆盖重算全部历史费用</strong>
@@ -184,10 +231,11 @@ export function HistoryRepairDialog({
           <button
             type="button"
             className="text-button"
-            disabled={
-              nothingSelected || preview.isFetching || runRepair.isPending
-            }
-            onClick={() => void preview.refetch()}
+            disabled={nothingSelected || preview.isFetching || isBusy}
+            onClick={() => {
+              runRepair.reset();
+              void preview.refetch();
+            }}
           >
             <RefreshCw
               size={12}
@@ -201,6 +249,10 @@ export function HistoryRepairDialog({
           <p className="hint">请至少勾选一项修复内容。</p>
         ) : preview.isPending || preview.isFetching ? (
           <p className="hint">正在扫描本机数据库与原始日志，请稍候…</p>
+        ) : preview.isError ? (
+          <p className="usage-error" role="alert">
+            检测失败：{friendlyError(preview.error)}
+          </p>
         ) : previewData ? (
           <>
             <div className="repair-summary-grid">
@@ -211,6 +263,22 @@ export function HistoryRepairDialog({
                 </strong>
                 <div className="repair-pill-row">
                   {providerBreakdown.map(([name, count]) => (
+                    <span
+                      key={String(name)}
+                      className={`repair-pill ${Number(count) > 0 ? "is-active" : ""}`}
+                    >
+                      {name}: {Number(count).toLocaleString()}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div className="repair-metric">
+                <span>待补齐等级</span>
+                <strong>
+                  {(previewData.efforts?.total ?? 0).toLocaleString()} 条
+                </strong>
+                <div className="repair-pill-row">
+                  {effortBreakdown.map(([name, count]) => (
                     <span
                       key={String(name)}
                       className={`repair-pill ${Number(count) > 0 ? "is-active" : ""}`}
@@ -260,7 +328,16 @@ export function HistoryRepairDialog({
             <strong>{lastResult.providers.total.toLocaleString()}</strong>{" "}
             条（OpenCode {lastResult.providers.opencode} · Codex{" "}
             {lastResult.providers.codex} · Kimi {lastResult.providers.kimi} ·
-            MCode {lastResult.providers.mcode}），重算费用{" "}
+            MCode {lastResult.providers.mcode}），补齐等级{" "}
+            <strong>{(lastResult.efforts?.total ?? 0).toLocaleString()}</strong>{" "}
+            条（Claude {lastResult.efforts?.claude ?? 0} · Codex{" "}
+            {lastResult.efforts?.codex ?? 0} · OpenCode{" "}
+            {lastResult.efforts?.opencode ?? 0} · Pi{" "}
+            {lastResult.efforts?.pi ?? 0}
+            {(lastResult.efforts?.agy ?? 0) > 0
+              ? ` · Antigravity/Gemini ${lastResult.efforts?.agy}`
+              : ""}
+            ），重算费用{" "}
             <strong>{lastResult.costs.total.toLocaleString()}</strong> 条（明细{" "}
             {lastResult.costs.detailRows} · 日汇总 {lastResult.costs.rollupRows}
             ）。已配对设备会在下次同步时自动更新。
@@ -268,29 +345,51 @@ export function HistoryRepairDialog({
         </div>
       )}
 
-      {error && (
+      {lastResult && lastResult.warnings.length > 0 && (
+        <div className="usage-note">
+          <TriangleAlert size={13} /> 执行期间部分数据源跳过：
+          {lastResult.warnings.join("；")}
+        </div>
+      )}
+
+      {runRepair.error && (
         <p className="usage-error" role="alert">
-          {friendlyError(error)}
+          {friendlyError(runRepair.error)}
         </p>
       )}
 
       <div className="dialog-actions repair-footer-actions">
         <div className="inline">
           {openPricing && (
-            <button type="button" className="button" onClick={openPricing}>
+            <button
+              type="button"
+              className="button"
+              disabled={isBusy}
+              onClick={openPricing}
+            >
               <Tags size={13} />
               去配置价格
             </button>
           )}
           {openGuide && (
-            <button type="button" className="button" onClick={openGuide}>
+            <button
+              type="button"
+              className="button"
+              disabled={isBusy}
+              onClick={openGuide}
+            >
               <BookOpen size={13} />
               配置说明
             </button>
           )}
         </div>
         <div className="inline">
-          <button type="button" className="button" onClick={close}>
+          <button
+            type="button"
+            className="button"
+            disabled={isBusy}
+            onClick={close}
+          >
             关闭
           </button>
           <button
@@ -298,18 +397,24 @@ export function HistoryRepairDialog({
             className="button primary"
             disabled={
               nothingSelected ||
+              preview.isPending ||
               preview.isFetching ||
-              runRepair.isPending ||
+              preview.isError ||
+              isBusy ||
               totalChanges === 0
             }
             onClick={() => runRepair.mutate()}
           >
             <Wrench size={13} />
-            {runRepair.isPending
+            {isBusy
               ? "正在修复…"
-              : totalChanges > 0
-                ? `一键修复（共 ${totalChanges.toLocaleString()} 条）`
-                : "无需修复"}
+              : preview.isPending || preview.isFetching
+                ? "检测中…"
+                : preview.isError
+                  ? "检测失败"
+                  : totalChanges > 0
+                    ? `一键修复（共 ${totalChanges.toLocaleString()} 条）`
+                    : "无需修复"}
           </button>
         </div>
       </div>

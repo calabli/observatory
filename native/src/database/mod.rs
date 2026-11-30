@@ -201,6 +201,7 @@ impl Database {
             )));
         }
         conn.execute_batch(include_str!("schema.sql"))?;
+        Self::ensure_proxy_request_logs_columns(&conn)?;
         Self::migrate_model_pricing_case_insensitive(&conn)?;
         Self::create_lan_usage_tables(&conn)?;
         let db = Self::detached(conn);
@@ -213,6 +214,22 @@ impl Database {
         db.ensure_model_pricing_seeded()?;
         lock_conn!(db.conn).execute_batch("PRAGMA user_version=1;")?;
         Ok(db)
+    }
+
+    fn ensure_proxy_request_logs_columns(conn: &Connection) -> Result<(), AppError> {
+        let mut stmt = conn.prepare("PRAGMA table_info(proxy_request_logs)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|c| c == "reasoning_effort") {
+            conn.execute_batch("ALTER TABLE proxy_request_logs ADD COLUMN reasoning_effort TEXT;")?;
+        }
+        // Always ensure the index after column migration so both fresh and legacy DBs have it.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_request_logs_effort ON proxy_request_logs(reasoning_effort);",
+        )?;
+        Ok(())
     }
 
     /// The model pricing table treats the model id case-insensitively.
@@ -622,5 +639,82 @@ mod tests {
                 .expect("count rows");
             assert_eq!(count, 1);
         }
+    }
+
+    #[test]
+    fn migrating_legacy_proxy_request_logs_adds_reasoning_effort_and_index() {
+        let conn = Connection::open_in_memory().expect("open memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (
+                request_id TEXT PRIMARY KEY,
+                provider_id TEXT NOT NULL,
+                app_type TEXT NOT NULL,
+                model TEXT NOT NULL,
+                request_model TEXT,
+                pricing_model TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                input_token_semantics INTEGER NOT NULL DEFAULT 0,
+                input_cost_usd TEXT NOT NULL DEFAULT '0',
+                output_cost_usd TEXT NOT NULL DEFAULT '0',
+                cache_read_cost_usd TEXT NOT NULL DEFAULT '0',
+                cache_creation_cost_usd TEXT NOT NULL DEFAULT '0',
+                total_cost_usd TEXT NOT NULL DEFAULT '0',
+                latency_ms INTEGER NOT NULL,
+                first_token_ms INTEGER,
+                duration_ms INTEGER,
+                status_code INTEGER NOT NULL,
+                error_message TEXT,
+                session_id TEXT,
+                provider_type TEXT,
+                is_streaming INTEGER NOT NULL DEFAULT 0,
+                cost_multiplier TEXT NOT NULL DEFAULT '1.0',
+                created_at INTEGER NOT NULL,
+                data_source TEXT NOT NULL DEFAULT 'proxy'
+            );
+            INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model,
+                input_tokens, output_tokens, latency_ms, status_code, created_at
+            ) VALUES ('legacy-1', 'openai', 'codex', 'gpt-6.2-astra', 100, 50, 200, 200, 1700000000);
+            PRAGMA user_version=1;",
+        )
+        .expect("seed legacy table");
+
+        let db = Database::from_connection(conn).expect("migrate legacy database");
+        let conn = db.conn.lock().expect("lock migrated db");
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(proxy_request_logs)")
+            .expect("prepare table_info")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query table_info")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect columns");
+        assert!(
+            cols.iter().any(|c| c == "reasoning_effort"),
+            "migrated table should have reasoning_effort column"
+        );
+
+        let index_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_request_logs_effort')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check effort index");
+        assert!(
+            index_exists,
+            "migrated db should have idx_request_logs_effort index"
+        );
+
+        let existing_effort: Option<String> = conn
+            .query_row(
+                "SELECT reasoning_effort FROM proxy_request_logs WHERE request_id = 'legacy-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read existing row");
+        assert_eq!(existing_effort, None);
     }
 }

@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS proxy_request_logs (
             duration_ms INTEGER, status_code INTEGER NOT NULL, error_message TEXT, session_id TEXT,
             provider_type TEXT, is_streaming INTEGER NOT NULL DEFAULT 0,
             cost_multiplier TEXT NOT NULL DEFAULT '1.0', created_at INTEGER NOT NULL,
-            data_source TEXT NOT NULL DEFAULT 'proxy'
+            data_source TEXT NOT NULL DEFAULT 'proxy',
+            reasoning_effort TEXT
         );
 
 CREATE TABLE IF NOT EXISTS usage_daily_rollups (

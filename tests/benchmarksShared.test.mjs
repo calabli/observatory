@@ -269,4 +269,82 @@ test("multi-select helpers support toggling, multi-creator/tier filtering, and c
       .size,
     0,
   );
+  // Unanimous tie across all valid values yields no winner highlight
+  assert.equal(findBestCompareModelIds(models, () => 10, "min").size, 0);
+  // Partial tie (2 of 3 tied for best) highlights the tied winners
+  assert.deepEqual(
+    [
+      ...findBestCompareModelIds(
+        models,
+        (m) => (m.id === "m-low" ? 5 : 10),
+        "max",
+      ),
+    ],
+    ["m-max", "m-high"],
+  );
+});
+
+test("matchLocalUsage matches local reasoningEffort to exact benchmark tier variants", () => {
+  const benchmarks = [
+    {
+      id: "astra-high",
+      name: "GPT-6.2 Astra (High)",
+      slug: "gpt-6.2-astra-high",
+      creatorName: "OpenAI",
+      intelligenceIndex: 74.0,
+    },
+    {
+      id: "astra-med",
+      name: "GPT-6.2 Astra (Medium)",
+      slug: "gpt-6.2-astra-medium",
+      creatorName: "OpenAI",
+      intelligenceIndex: 71.0,
+    },
+    {
+      id: "opus-max",
+      name: "Claude Opus 5.5 (Max)",
+      slug: "claude-opus-5-5-max",
+      creatorName: "Anthropic",
+      intelligenceIndex: 69.0,
+    },
+  ];
+  const matched = matchLocalUsage(benchmarks, [
+    {
+      model: "gpt-6.2-astra",
+      reasoningEffort: "high",
+      requestCount: 12,
+      totalTokens: 50000,
+      totalCost: "3.20",
+      avgCostPerRequest: "0.26",
+      successRate: 100,
+    },
+    {
+      model: "gpt-6.2-astra",
+      reasoningEffort: "medium",
+      requestCount: 8,
+      totalTokens: 20000,
+      totalCost: "1.10",
+      avgCostPerRequest: "0.14",
+      successRate: 100,
+    },
+    {
+      model: "claude-opus-5-5",
+      reasoningEffort: null,
+      requestCount: 5,
+      totalTokens: 12000,
+      totalCost: "0.90",
+      avgCostPerRequest: "0.18",
+      successRate: 100,
+    },
+  ]);
+
+  assert.equal(matched.get("astra-high")?.requests, 12);
+  assert.deepEqual(matched.get("astra-high")?.matchedLocalNames, [
+    "gpt-6.2-astra (high)",
+  ]);
+  assert.equal(matched.get("astra-med")?.requests, 8);
+  assert.deepEqual(matched.get("astra-med")?.matchedLocalNames, [
+    "gpt-6.2-astra (medium)",
+  ]);
+  assert.equal(matched.get("opus-max")?.requests, 5);
 });

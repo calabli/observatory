@@ -5,6 +5,7 @@ import type {
   ProviderStats,
   ModelStats,
   ModelProviderStats,
+  ModelEffortStats,
   PaginatedLogs,
   LogFilters,
 } from "../types/usage";
@@ -43,9 +44,10 @@ export interface Dashboard {
   providers: ProviderStats[];
   models: ModelStats[];
   modelProviders?: ModelProviderStats[];
+  modelEfforts?: ModelEffortStats[];
   logs: PaginatedLogs;
   firstDate: string | null;
-  options: { models: string[]; providers: string[] };
+  options: { models: string[]; providers: string[]; efforts?: string[] };
 }
 export interface UsageFilters extends LogFilters {
   multiDevice: boolean;

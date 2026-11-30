@@ -1,4 +1,4 @@
-import { useDeferredValue, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
@@ -75,9 +75,12 @@ export function PricingManager({
   // key: keep the input responsive and filter with a low-priority value.
   const deferredCatalogSearch = useDeferredValue(catalogSearch);
   const [editing, setEditing] = useState<ModelPricing | null>(null);
+  const [formError, setFormError] = useState("");
   const [catalog, setCatalog] = useState(false);
   const [includePricedBackfill, setIncludePricedBackfill] = useState(false);
   const [message, setMessage] = useState("");
+  const editorRef = useRef<HTMLElement>(null);
+  const backfillRef = useRef<HTMLDivElement>(null);
 
   const prices = useQuery({
     queryKey: ["usage", "prices"],
@@ -319,6 +322,24 @@ export function PricingManager({
     });
   }, [prices.data, scopeFilter, search, providerLabelMap]);
 
+  useEffect(() => {
+    if (editing) {
+      editorRef.current?.scrollIntoView({
+        block: "nearest",
+        behavior: "smooth",
+      });
+    }
+  }, [editing]);
+
+  useEffect(() => {
+    if (backfillScope) {
+      backfillRef.current?.scrollIntoView({
+        block: "nearest",
+        behavior: "smooth",
+      });
+    }
+  }, [backfillScope]);
+
   const overrideCount = useMemo(
     () => (prices.data ?? []).filter((p) => Boolean(p.providerId)).length,
     [prices.data],
@@ -395,7 +416,7 @@ export function PricingManager({
       </div>
 
       {backfillScope !== null && (
-        <div className="usage-note">
+        <div className="usage-note" ref={backfillRef}>
           <strong>{backfillScope.label}</strong>：将按当前（含平台专属）定价重算{" "}
           {backfillScope.count} 条历史记录
           {backfillScope.includePriced
@@ -525,20 +546,31 @@ export function PricingManager({
               );
             })}
           </select>
-          <button className="button" onClick={() => setCatalog(!catalog)}>
+          <button
+            type="button"
+            className="button"
+            onClick={() => {
+              setEditing(null);
+              setFormError("");
+              setCatalog((c) => !c);
+            }}
+          >
             <Download size={13} />从 models.dev 导入
           </button>
           <button
+            type="button"
             className="button primary"
-            onClick={() =>
+            onClick={() => {
+              setCatalog(false);
+              setFormError("");
               setEditing({
                 ...blank,
                 providerId:
                   scopeFilter !== "__all__" && scopeFilter !== "__global__"
                     ? scopeFilter
                     : "",
-              })
-            }
+              });
+            }}
           >
             <Plus size={13} />
             新增价格
@@ -601,83 +633,104 @@ export function PricingManager({
       )}
 
       {editing && (
-        <section className="usage-editor">
+        <section className="usage-editor" ref={editorRef}>
           <h3>
             {editing.providerId?.trim()
               ? `编辑平台专属价格（${editing.providerId.trim()}）`
               : "编辑全局默认价格"}
           </h3>
-          <div className="usage-price-fields">
-            <label>
-              平台 / 供应商（可选，留空 = 全局默认）
-              <input
-                list="observatory-provider-options"
-                aria-label="平台价格字段"
-                placeholder="例如 deepseek / openrouter / minimax-cn"
-                value={editing.providerId ?? ""}
-                onChange={(e) =>
-                  setEditing({ ...editing, providerId: e.target.value })
-                }
-              />
-              <datalist id="observatory-provider-options">
-                {providerSuggestions.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </datalist>
-            </label>
-            {(
-              [
-                ["modelId", "模型 ID"],
-                ["displayName", "显示名称"],
-                ["inputCostPerMillion", "输入"],
-                ["outputCostPerMillion", "输出"],
-                ["cacheReadCostPerMillion", "缓存读取"],
-                ["cacheCreationCostPerMillion", "缓存写入"],
-              ] as [keyof ModelPricing, string][]
-            ).map(([key, label]) => (
-              <label key={key}>
-                {label}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setFormError("");
+              if (!editing.modelId.trim() || !editing.displayName.trim()) {
+                setFormError("请填写模型 ID 和显示名称。");
+                return;
+              }
+              if (
+                ![
+                  editing.inputCostPerMillion,
+                  editing.outputCostPerMillion,
+                  editing.cacheReadCostPerMillion,
+                  editing.cacheCreationCostPerMillion,
+                ].every(isNonNegativeDecimalString)
+              ) {
+                setFormError("价格必须是非负十进制数。");
+                return;
+              }
+              save.reset();
+              save.mutate(editing);
+            }}
+          >
+            <div className="usage-price-fields">
+              <label>
+                平台 / 供应商（可选，留空 = 全局默认）
                 <input
-                  aria-label={label + "价格字段"}
-                  value={editing[key] ?? ""}
-                  onChange={(e) =>
-                    setEditing({ ...editing, [key]: e.target.value })
-                  }
+                  list="observatory-provider-options"
+                  aria-label="平台价格字段"
+                  placeholder="例如 deepseek / openrouter / minimax-cn"
+                  value={editing.providerId ?? ""}
+                  onChange={(e) => {
+                    setFormError("");
+                    setEditing({ ...editing, providerId: e.target.value });
+                  }}
                 />
+                <datalist id="observatory-provider-options">
+                  {providerSuggestions.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </datalist>
               </label>
-            ))}
-          </div>
-          <div className="dialog-actions">
-            <button className="button" onClick={() => setEditing(null)}>
-              取消编辑
-            </button>
-            <button
-              className="button primary"
-              disabled={save.isPending}
-              onClick={() => {
-                if (!editing.modelId.trim() || !editing.displayName.trim()) {
-                  setMessage("请填写模型 ID 和显示名称。");
-                  return;
-                }
-                if (
-                  ![
-                    editing.inputCostPerMillion,
-                    editing.outputCostPerMillion,
-                    editing.cacheReadCostPerMillion,
-                    editing.cacheCreationCostPerMillion,
-                  ].every(isNonNegativeDecimalString)
-                ) {
-                  setMessage("价格必须是非负十进制数。");
-                  return;
-                }
-                save.mutate(editing);
-              }}
-            >
-              保存价格
-            </button>
-          </div>
+              {(
+                [
+                  ["modelId", "模型 ID"],
+                  ["displayName", "显示名称"],
+                  ["inputCostPerMillion", "输入"],
+                  ["outputCostPerMillion", "输出"],
+                  ["cacheReadCostPerMillion", "缓存读取"],
+                  ["cacheCreationCostPerMillion", "缓存写入"],
+                ] as [keyof ModelPricing, string][]
+              ).map(([key, label]) => (
+                <label key={key}>
+                  {label}
+                  <input
+                    aria-label={label + "价格字段"}
+                    value={editing[key] ?? ""}
+                    onChange={(e) => {
+                      setFormError("");
+                      setEditing({ ...editing, [key]: e.target.value });
+                    }}
+                  />
+                </label>
+              ))}
+            </div>
+            {formError && (
+              <p className="usage-error" role="alert">
+                {formError}
+              </p>
+            )}
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  setFormError("");
+                  setEditing(null);
+                }}
+              >
+                取消编辑
+              </button>
+              <button
+                type="submit"
+                className="button primary"
+                disabled={save.isPending}
+              >
+                {save.isPending ? "保存中…" : "保存价格"}
+              </button>
+            </div>
+          </form>
         </section>
       )}
 
@@ -746,15 +799,18 @@ export function PricingManager({
                       <button
                         className="icon-button"
                         aria-label={"编辑 " + p.modelId}
-                        onClick={() =>
-                          setEditing({ ...p, providerId: p.providerId ?? "" })
-                        }
+                        onClick={() => {
+                          setCatalog(false);
+                          setFormError("");
+                          setEditing({ ...p, providerId: p.providerId ?? "" });
+                        }}
                       >
                         <Pencil size={12} />
                       </button>
                       <button
                         className="icon-button"
                         aria-label={"删除 " + p.modelId}
+                        disabled={remove.isPending}
                         onClick={() => {
                           const targetDesc = p.providerId
                             ? `平台 ${p.providerId} 下 ${p.modelId}`

@@ -8,7 +8,8 @@ use crate::error::AppError;
 use crate::proxy::usage::calculator::CostCalculator;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
-    estimated_latency_ms, metadata_modified_nanos, update_sync_state_on_conn, SessionSyncResult,
+    estimated_latency_ms, metadata_modified_nanos, normalize_reasoning_effort,
+    update_sync_state_on_conn, SessionSyncResult,
 };
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH;
 use rust_decimal::Decimal;
@@ -86,6 +87,7 @@ struct PiUsageRecord {
     provider_id: String,
     model: String,
     request_model: String,
+    reasoning_effort: Option<String>,
     input_tokens: u32,
     output_tokens: u32,
     cache_read_tokens: u32,
@@ -167,7 +169,95 @@ impl ChildScope {
 pub fn sync_pi_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     let files = crate::session_manager::providers::pi::session_files()
         .map_err(|error| AppError::Config(format!("无法发现 Pi 会话: {error}")))?;
-    Ok(sync_pi_files(db, &files))
+    let mut backfilled = 0u32;
+    if db.get_setting("pi_effort_backfill_v1")?.is_none() {
+        backfilled = backfill_pi_efforts_from_files(db, &files, false)? as u32;
+        db.set_setting("pi_effort_backfill_v1", "1")?;
+    }
+    let mut res = sync_pi_files(db, &files);
+    res.imported = res.imported.saturating_add(backfilled);
+    Ok(res)
+}
+
+pub(crate) fn backfill_pi_efforts(db: &Database, preview: bool) -> Result<usize, AppError> {
+    let files = match crate::session_manager::providers::pi::session_files() {
+        Ok(files) => files,
+        Err(_) => return Ok(0),
+    };
+    let updated = backfill_pi_efforts_from_files(db, &files, preview)?;
+    if !preview {
+        db.set_setting("pi_effort_backfill_v1", "1")?;
+    }
+    Ok(updated)
+}
+
+fn backfill_pi_efforts_from_files(
+    db: &Database,
+    files: &[PathBuf],
+    preview: bool,
+) -> Result<usize, AppError> {
+    let pending: HashSet<String> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT request_id FROM proxy_request_logs
+             WHERE app_type = 'pi' AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if pending.is_empty() || files.is_empty() {
+        return Ok(0);
+    }
+
+    let cutoff = chrono::Utc::now().timestamp();
+    let scope = ChildScope::new(files, cutoff);
+    let mut updates = std::collections::HashMap::<String, String>::new();
+
+    for file_path in files {
+        let Ok(meta) = fs::symlink_metadata(file_path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(parsed) = parse_pi_file(
+            file_path,
+            0,
+            None,
+            meta.len(),
+            metadata_modified_nanos(&meta),
+            &scope,
+        ) else {
+            continue;
+        };
+        for rec in parsed.records {
+            if let Some(effort) = rec.reasoning_effort {
+                if pending.contains(&rec.request_id) {
+                    updates.entry(rec.request_id).or_insert(effort);
+                }
+            }
+        }
+    }
+
+    if updates.is_empty() || preview {
+        return Ok(updates.len());
+    }
+
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE proxy_request_logs SET reasoning_effort = ?1
+             WHERE request_id = ?2 AND app_type = 'pi'
+               AND (reasoning_effort IS NULL OR reasoning_effort = '')",
+        )?;
+        for (request_id, effort) in &updates {
+            changed += stmt.execute(rusqlite::params![effort, request_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 fn sync_pi_files(db: &Database, files: &[PathBuf]) -> SessionSyncResult {
@@ -403,6 +493,40 @@ fn pi_tail_fingerprint(tail: &[u8]) -> u32 {
     u32::from_be_bytes(digest[..4].try_into().unwrap_or_default())
 }
 
+fn extract_pi_thinking_level(entry: &Value) -> Option<String> {
+    if entry.get("type").and_then(Value::as_str) != Some("thinking_level_change") {
+        return None;
+    }
+    entry
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .and_then(normalize_reasoning_effort)
+}
+
+fn scan_pi_thinking_level_prefix(file_path: &Path, byte_limit: u64) -> Option<String> {
+    let file = File::open(file_path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut read_total = 0u64;
+    let mut buf = String::new();
+    let mut latest = None;
+    while read_total < byte_limit {
+        buf.clear();
+        let n = reader.read_line(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        if buf.contains("\"thinking_level_change\"") {
+            if let Ok(val) = serde_json::from_str::<Value>(buf.trim()) {
+                if let Some(level) = extract_pi_thinking_level(&val) {
+                    latest = Some(level);
+                }
+            }
+        }
+    }
+    latest
+}
+
 fn parse_pi_file(
     file_path: &Path,
     start_after_line: i64,
@@ -419,6 +543,7 @@ fn parse_pi_file(
     let mut bytes_read = 0u64;
     let mut session_id = None;
     let mut session_timestamp = None;
+    let mut current_effort: Option<String> = None;
     let mut records = Vec::new();
     let mut incomplete_tail = false;
     let nested = scope.is_nested(file_path);
@@ -464,6 +589,9 @@ fn parse_pi_file(
             )));
         }
         if session_id.is_some() && line_number <= start_after_line {
+            if let Some(level) = value.as_ref().and_then(extract_pi_thinking_level) {
+                current_effort = Some(level);
+            }
             continue;
         }
         let Some(value) = value else {
@@ -491,6 +619,9 @@ fn parse_pi_file(
             let header_timestamp_millis = value.get("timestamp").and_then(parse_timestamp_millis);
             session_timestamp = header_timestamp_millis.map(|timestamp| timestamp / 1000);
             if let Some(byte_offset) = start_at_byte.filter(|offset| *offset >= bytes_read) {
+                if let Some(level) = scan_pi_thinking_level_prefix(file_path, byte_offset) {
+                    current_effort = Some(level);
+                }
                 reader.seek(SeekFrom::Start(byte_offset)).map_err(|error| {
                     AppError::Config(format!("无法定位 Pi 会话增量边界: {error}"))
                 })?;
@@ -499,11 +630,16 @@ fn parse_pi_file(
             }
             continue;
         }
+        if let Some(level) = extract_pi_thinking_level(&value) {
+            current_effort = Some(level);
+            continue;
+        }
         let Some(record) = parse_usage_record(
             &value,
             session_id.as_deref().unwrap_or_default(),
             session_timestamp,
             file_modified_nanos / 1_000_000_000,
+            current_effort.as_deref(),
         ) else {
             continue;
         };
@@ -573,6 +709,7 @@ fn parse_usage_record(
     session_id: &str,
     session_timestamp: Option<i64>,
     file_timestamp: i64,
+    current_effort: Option<&str>,
 ) -> Option<PiUsageRecord> {
     let entry_type = entry.get("type").and_then(Value::as_str)?;
     let (kind, usage_value, message) = match entry_type {
@@ -690,6 +827,7 @@ fn parse_usage_record(
         provider_id,
         model,
         request_model,
+        reasoning_effort: current_effort.map(str::to_string),
         input_tokens,
         output_tokens,
         cache_read_tokens,
@@ -975,10 +1113,10 @@ fn insert_pi_record(
             input_cost_usd, output_cost_usd, cache_read_cost_usd,
             cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
+            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
         )",
         rusqlite::params![
             record.request_id,
@@ -1007,6 +1145,7 @@ fn insert_pi_record(
             "1.0",
             record.created_at,
             DATA_SOURCE,
+            record.reasoning_effort,
         ],
     )
     .map(|changed| changed > 0)
@@ -1312,7 +1451,7 @@ mod tests {
         message.insert("model".to_string(), Value::String(oversized.clone()));
         message.insert("responseModel".to_string(), Value::String(oversized));
 
-        let record = parse_usage_record(&entry, "session", None, 0).expect("usage record");
+        let record = parse_usage_record(&entry, "session", None, 0, None).expect("usage record");
         for label in [record.provider_id, record.model, record.request_model] {
             assert!(label.len() <= MAX_USAGE_LABEL_BYTES);
             assert!(std::str::from_utf8(label.as_bytes()).is_ok());
@@ -1327,8 +1466,8 @@ mod tests {
         entry["timestamp"] = Value::from(i64::MIN);
         entry["message"]["timestamp"] = Value::from(i64::MAX);
 
-        let record =
-            parse_usage_record(&entry, "session", Some(1_700_000_000), 0).expect("usage record");
+        let record = parse_usage_record(&entry, "session", Some(1_700_000_000), 0, None)
+            .expect("usage record");
         assert_eq!(record.created_at, 1_700_000_000);
     }
 
@@ -1348,7 +1487,8 @@ mod tests {
                 Value::from(1_700_000_002_250i64),
             ] {
                 entry["timestamp"] = end;
-                let record = parse_usage_record(&entry, "session", None, 0).expect("usage record");
+                let record =
+                    parse_usage_record(&entry, "session", None, 0, None).expect("usage record");
                 assert_eq!(record.latency_ms, 2_250);
                 assert_eq!(record.created_at, 1_700_000_002);
             }
@@ -1375,8 +1515,9 @@ mod tests {
             entry["message"]["timestamp"] = start;
             entry["timestamp"] = end;
             // Header/mtime fallbacks are for created_at only, never latency.
-            let record = parse_usage_record(&entry, "session", Some(1_700_000_000), 1_700_000_000)
-                .expect("usage record");
+            let record =
+                parse_usage_record(&entry, "session", Some(1_700_000_000), 1_700_000_000, None)
+                    .expect("usage record");
             assert_eq!(record.latency_ms, 0, "{entry}");
         }
     }
@@ -1387,13 +1528,14 @@ mod tests {
             serde_json::from_str(&assistant_line("tool", "2023-11-14T22:13:22Z", 1))
                 .expect("assistant entry");
         entry["message"]["role"] = Value::from("toolResult");
-        let record = parse_usage_record(&entry, "session", None, 0).expect("tool usage");
+        let record = parse_usage_record(&entry, "session", None, 0, None).expect("tool usage");
         assert_eq!(record.latency_ms, 0);
 
         entry["usage"] = entry["message"]["usage"].clone();
         for kind in ["compaction", "branch_summary"] {
             entry["type"] = Value::from(kind);
-            let record = parse_usage_record(&entry, "session", None, 0).expect("summary usage");
+            let record =
+                parse_usage_record(&entry, "session", None, 0, None).expect("summary usage");
             assert_eq!(record.latency_ms, 0);
         }
     }
@@ -2236,6 +2378,79 @@ mod tests {
         let second = sync_pi_files(&db, &[]);
         assert!(second.errors.is_empty(), "{:?}", second.errors);
         assert_eq!(recorded(&db)?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn pi_extracts_and_backfills_thinking_level() -> Result<(), AppError> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pi-effort.jsonl");
+        let assistant_line = serde_json::json!({
+            "type": "message",
+            "id": "pi_m1",
+            "timestamp": "2026-11-30T06:00:05Z",
+            "message": {
+                "role": "assistant",
+                "provider": "openai",
+                "model": "gpt-6.2-astra",
+                "usage": {
+                    "input": 100,
+                    "output": 40,
+                    "cacheRead": 0,
+                    "cacheWrite": 0
+                }
+            }
+        })
+        .to_string();
+        write_lines(
+            &file,
+            &[
+                &session_header("session-pi-eff", None),
+                r#"{"type":"thinking_level_change","thinkingLevel":"high"}"#,
+                &assistant_line,
+            ],
+        );
+
+        let db = Database::memory()?;
+        let synced = sync_pi_files(&db, std::slice::from_ref(&file));
+        assert_eq!(synced.imported, 1);
+
+        {
+            let conn = lock_conn!(db.conn);
+            let synced_effort: Option<String> = conn.query_row(
+                "SELECT reasoning_effort FROM proxy_request_logs WHERE app_type = 'pi' AND session_id = 'session-pi-eff'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(synced_effort.as_deref(), Some("high"));
+            conn.execute(
+                "UPDATE proxy_request_logs SET reasoning_effort = NULL WHERE app_type = 'pi'",
+                [],
+            )?;
+        }
+
+        assert_eq!(
+            backfill_pi_efforts_from_files(&db, std::slice::from_ref(&file), true)?,
+            1
+        );
+        {
+            let conn = lock_conn!(db.conn);
+            let before: Option<String> = conn.query_row(
+                "SELECT reasoning_effort FROM proxy_request_logs WHERE app_type = 'pi' AND session_id = 'session-pi-eff'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(before, None);
+        }
+
+        assert_eq!(backfill_pi_efforts_from_files(&db, &[file], false)?, 1);
+        let conn = lock_conn!(db.conn);
+        let eff: Option<String> = conn.query_row(
+            "SELECT reasoning_effort FROM proxy_request_logs WHERE app_type = 'pi' AND session_id = 'session-pi-eff'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(eff.as_deref(), Some("high"));
         Ok(())
     }
 }

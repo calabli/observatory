@@ -31,6 +31,7 @@ import type { UsageSummary } from "../types/usage";
 import { useLocalDayKey } from "./useLocalDayKey";
 import { formatMoney, formatTokens, friendlyError, UsageDialog } from "./ui";
 import { syncModelsDevPricingOnStartup } from "../lib/modelsDevAutoSync";
+import { effortLabel } from "./effortDisplay";
 import { modelDisplayName } from "./modelDisplay";
 import {
   computeCycleWindow,
@@ -127,8 +128,9 @@ function UsageWorkspaceImpl({
   const saved = useMemo(loadView, []);
   const qc = useQueryClient();
   const [scope, setScope] = useState<UsageScope>(() => {
+    if (isMobilePlatform()) return "multi";
     if (saved.scope === "multi" || saved.scope === "local") return saved.scope;
-    return isMobilePlatform() ? "multi" : "local";
+    return "local";
   });
   const [selectedDevices, setSelectedDevices] = useState<string[] | null>(null);
   const [range, setRange] = useState<Range>(() =>
@@ -148,6 +150,7 @@ function UsageWorkspaceImpl({
   const [app, setApp] = useState(saved.app ?? "");
   const [model, setModel] = useState(saved.model ?? "");
   const [provider, setProvider] = useState(saved.provider ?? "");
+  const [effort, setEffort] = useState(saved.effort ?? "");
   const [customStart, setCustomStart] = useState(dateInput() + "T00:00:00");
   const [customEnd, setCustomEnd] = useState(dateInput() + "T23:59:59");
   const [page, setPage] = useState(1);
@@ -288,6 +291,7 @@ function UsageWorkspaceImpl({
     appType: app || undefined,
     model: model || undefined,
     providerName: provider || undefined,
+    reasoningEffort: effort || undefined,
     statusCode: statusCode ? Number(statusCode) : undefined,
     multiDevice: scope === "multi",
     deviceIds: scope === "multi" ? (activeDevices ?? undefined) : undefined,
@@ -335,6 +339,7 @@ function UsageWorkspaceImpl({
       app,
       provider,
       model,
+      effort,
       historyKey,
     ],
     queryFn: () =>
@@ -346,6 +351,7 @@ function UsageWorkspaceImpl({
         appType: app || undefined,
         providerName: provider || undefined,
         model: model || undefined,
+        reasoningEffort: effort || undefined,
         multiDevice: scope === "multi",
         deviceIds: scope === "multi" ? (activeDevices ?? undefined) : undefined,
       }),
@@ -628,9 +634,10 @@ function UsageWorkspaceImpl({
         app,
         provider,
         model,
+        effort,
         cyclePlanId: activeCyclePlan.id,
       }),
-    [scope, range, app, provider, model, activeCyclePlan.id],
+    [scope, range, app, provider, model, effort, activeCyclePlan.id],
   );
   const change = (fn: () => void) => {
     setPage(1);
@@ -738,13 +745,30 @@ function UsageWorkspaceImpl({
     () =>
       (dashboard.data?.options.models ?? []).map((m) => {
         const display = modelDisplayName(m);
-        return display === m ? m : `${display} (${m})`;
+        return {
+          value: m,
+          label: display === m ? m : `${display} (${m})`,
+        };
       }),
     [dashboard.data?.options.models],
   );
+  const providerOptions = dashboard.data?.options.providers ?? [];
+  const effortOptions = dashboard.data?.options.efforts ?? [];
+  const hasProviderOption = !provider || providerOptions.includes(provider);
+  const hasModelOption =
+    !model || modelOptions.some((opt) => opt.value === model);
+  const hasEffortOption = !effort || effortOptions.includes(effort);
+  const selectApp = (nextApp: string) =>
+    change(() => {
+      if (range === "cycle") setManualAppOverride(true);
+      setApp(nextApp);
+      setProvider("");
+      setModel("");
+      setEffort("");
+    });
   return (
     <div className="native-usage" data-native-usage>
-      <div className="tabs">
+      <div className="tabs usage-scope-bar">
         <button
           aria-pressed={scope === "local"}
           onClick={() => change(() => setScope("local"))}
@@ -930,25 +954,17 @@ function UsageWorkspaceImpl({
               </div>
             </details>
           )}
-          <AppSelect
-            sources={sources}
-            value={app}
-            onChange={(value) =>
-              change(() => {
-                if (range === "cycle") setManualAppOverride(true);
-                setApp(value);
-                setProvider("");
-                setModel("");
-              })
-            }
-          />
+          <AppSelect sources={sources} value={app} onChange={selectApp} />
           <select
             aria-label="统计供应商"
             value={provider}
             onChange={(e) => change(() => setProvider(e.target.value))}
           >
             <option value="">全部供应商</option>
-            {dashboard.data?.options.providers.map((p) => (
+            {!hasProviderOption && (
+              <option value={provider}>{provider}（当前范围无记录）</option>
+            )}
+            {providerOptions.map((p) => (
               <option key={p} value={p}>
                 {p}
               </option>
@@ -960,12 +976,36 @@ function UsageWorkspaceImpl({
             onChange={(e) => change(() => setModel(e.target.value))}
           >
             <option value="">全部模型</option>
-            {modelOptions.map((m) => (
-              <option key={m} value={m}>
-                {m}
+            {!hasModelOption && (
+              <option value={model}>
+                {modelDisplayName(model)}（当前范围无记录）
+              </option>
+            )}
+            {modelOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
               </option>
             ))}
           </select>
+          {(effortOptions.length > 0 || effort) && (
+            <select
+              aria-label="统计等级"
+              value={effort}
+              onChange={(e) => change(() => setEffort(e.target.value))}
+            >
+              <option value="">全部等级</option>
+              {!hasEffortOption && (
+                <option value={effort}>
+                  {effortLabel(effort)}（当前范围无记录）
+                </option>
+              )}
+              {effortOptions.map((eff) => (
+                <option key={eff} value={eff}>
+                  {effortLabel(eff)}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
         <div className="filters usage-desktop-actions">
           <button className="button" onClick={() => setModal("pricing")}>
@@ -1037,6 +1077,7 @@ function UsageWorkspaceImpl({
               setApp("");
               setProvider("");
               setModel("");
+              setEffort("");
             })
           }
         />
@@ -1273,6 +1314,7 @@ function UsageWorkspaceImpl({
                   setApp("");
                   setProvider("");
                   setModel("");
+                  setEffort("");
                 })
               }
             >
@@ -1361,7 +1403,8 @@ function UsageWorkspaceImpl({
               <button
                 key={a.appType}
                 className="usage-app-cost"
-                onClick={() => change(() => setApp(a.appType))}
+                aria-pressed={app === a.appType}
+                onClick={() => selectApp(app === a.appType ? "" : a.appType)}
               >
                 <span>
                   <span className="usage-app-label">
@@ -1432,6 +1475,7 @@ function UsageWorkspaceImpl({
               ["logs", "请求明细"],
               ["providers", "供应商"],
               ["models", "模型"],
+              ["modelEfforts", "模型 × 等级"],
               ["modelProviders", "模型 × 平台"],
             ].map(([key, label]) => (
               <button
@@ -1445,9 +1489,11 @@ function UsageWorkspaceImpl({
                     ? (logs?.total ?? 0)
                     : key === "providers"
                       ? (dashboard.data?.providers.length ?? 0)
-                      : key === "modelProviders"
-                        ? (dashboard.data?.modelProviders?.length ?? 0)
-                        : (dashboard.data?.models.length ?? 0)}
+                      : key === "modelEfforts"
+                        ? (dashboard.data?.modelEfforts?.length ?? 0)
+                        : key === "modelProviders"
+                          ? (dashboard.data?.modelProviders?.length ?? 0)
+                          : (dashboard.data?.models.length ?? 0)}
                 </span>
               </button>
             ))}
@@ -1556,18 +1602,22 @@ function UsageWorkspaceImpl({
         ) : (
           <StatsTable
             rows={
-              tab === "modelProviders"
-                ? (dashboard.data?.modelProviders ?? [])
-                : tab === "models"
-                  ? (dashboard.data?.models ?? [])
-                  : (dashboard.data?.providers ?? [])
+              tab === "modelEfforts"
+                ? (dashboard.data?.modelEfforts ?? [])
+                : tab === "modelProviders"
+                  ? (dashboard.data?.modelProviders ?? [])
+                  : tab === "models"
+                    ? (dashboard.data?.models ?? [])
+                    : (dashboard.data?.providers ?? [])
             }
             mode={
-              tab === "modelProviders"
-                ? "modelProviders"
-                : tab === "models"
-                  ? "models"
-                  : "providers"
+              tab === "modelEfforts"
+                ? "modelEfforts"
+                : tab === "modelProviders"
+                  ? "modelProviders"
+                  : tab === "models"
+                    ? "models"
+                    : "providers"
             }
           />
         )}

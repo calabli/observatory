@@ -29,7 +29,11 @@ export function ReportExportModal({
   const html = useMemo(() => buildHtmlReport(reportOpts), [reportOpts]);
 
   useEffect(() => {
-    dialogRef.current?.showModal();
+    const el = dialogRef.current;
+    if (el && !el.open) el.showModal();
+    return () => {
+      if (el?.open) el.close();
+    };
   }, []);
 
   const copyCurrent = () => {

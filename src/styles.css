@@ -801,11 +801,11 @@ html {
   width: 100%;
 }
 #observatory-root .toast {
-  position: absolute;
-  bottom: 30px;
+  position: fixed;
+  bottom: 28px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 12;
+  z-index: 70;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -821,6 +821,12 @@ html {
   color: var(--good);
   flex-shrink: 0;
 }
+#observatory-root .toast.is-error {
+  border-color: color-mix(in srgb, var(--bad, #e5484d) 45%, var(--line));
+}
+#observatory-root .toast.is-error svg {
+  color: var(--bad, #e5484d);
+}
 #observatory-root .dialog {
   background: var(--surface);
   color: var(--text);
@@ -829,6 +835,8 @@ html {
   padding: 21px 24px;
   width: 560px;
   max-width: calc(100vw - 35px);
+  max-height: 88dvh;
+  overflow-y: auto;
   box-shadow: 0 20px 80px #0003;
 }
 #observatory-root .dialog::backdrop {

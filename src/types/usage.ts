@@ -28,6 +28,7 @@ export interface RequestLog {
   errorMessage?: string;
   createdAt: number;
   dataSource?: string;
+  reasoningEffort?: string | null;
   /** The model has no public price (internal or included in a subscription), so its cost is zero by design and not a missing price */
   notBillable?: boolean;
 }
@@ -155,10 +156,27 @@ export interface ModelProviderStats {
   estFirstTokenMedianMs?: number | null;
 }
 
+export interface ModelEffortStats {
+  model: string;
+  reasoningEffort?: string | null;
+  requestCount: number;
+  totalTokens: number;
+  totalCost: string;
+  avgCostPerRequest: string;
+  successRate: number;
+  speedOutputTokens?: number;
+  speedGenerationMs?: number;
+  estSpeedOutputTokens?: number;
+  estSpeedDurationMs?: number;
+  firstTokenMedianMs?: number | null;
+  estFirstTokenMedianMs?: number | null;
+}
+
 export interface LogFilters {
   appType?: string;
   providerName?: string;
   model?: string;
+  reasoningEffort?: string;
   statusCode?: number;
   startDate?: number;
   endDate?: number;
@@ -270,6 +288,14 @@ export interface HistoryRepairResult {
     codex: number;
     kimi: number;
     mcode: number;
+  };
+  efforts?: {
+    total: number;
+    claude: number;
+    codex: number;
+    opencode: number;
+    pi: number;
+    agy?: number;
   };
   costs: {
     detailRows: number;

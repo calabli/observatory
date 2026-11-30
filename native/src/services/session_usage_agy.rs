@@ -17,9 +17,15 @@ use serde_json::Value;
 
 // Reserved session_log_sync row; triggers one rescan of existing agy files to backfill latency_ms.
 const LATENCY_BACKFILL_KEY: &str = "agy:latency-backfill-v1";
+const EFFORT_BACKFILL_SETTING: &str = "agy_effort_backfill_v1";
 
 pub fn sync_agy_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     let mut result = SessionSyncResult::default();
+    if db.get_setting(EFFORT_BACKFILL_SETTING)?.is_none() {
+        let backfilled = backfill_agy_and_gemini_efforts(db, false)?;
+        result.imported += backfilled as u32;
+        db.set_setting(EFFORT_BACKFILL_SETTING, "1")?;
+    }
     let mut cursors = super::session_usage::load_sync_cursors(db)?;
     let needs_latency_backfill = !cursors.contains_key(LATENCY_BACKFILL_KEY);
     if needs_latency_backfill {
@@ -113,10 +119,8 @@ fn model_from_settings_change(content: &str) -> Option<String> {
     }
 }
 
-/// What agy records is the display name (`Gemini 3.8 Flash (High)`); it only matches the pricing
-/// table after being converted into an ID like the first column of `agy models`
-/// (`gemini-3.8-flash-high`). The tier suffix is stripped during the price lookup. An ID is
-/// returned unchanged.
+/// What agy records is the display name (`Gemini 3.8 Flash (High)`) or tier-suffixed ID
+/// (`gemini-4-neon-xhigh`); `model_id_of` converts display names into canonical slug form.
 fn model_id_of(display: &str) -> String {
     if !display.contains(' ') {
         return display.to_string();
@@ -128,6 +132,150 @@ fn model_id_of(display: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join("-")
+}
+
+/// Separate trailing reasoning/effort tier from an Antigravity or Gemini model string so `model`
+/// holds the clean base model ID (`gemini-4-neon`) and `reasoning_effort` stores the tier (`xhigh`).
+pub(crate) fn split_model_and_effort(display: &str) -> (String, Option<String>) {
+    let trimmed = display.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') {
+            let inner = &trimmed[open + 1..trimmed.len() - 1];
+            if let Some(effort) = super::session_usage::normalize_reasoning_effort(inner) {
+                let base_raw = trimmed[..open].trim();
+                let base = model_id_of(base_raw);
+                if !base.is_empty() {
+                    return (base, Some(effort));
+                }
+            }
+        }
+    }
+
+    let id = model_id_of(trimmed);
+    let lower = id.to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "-extra-high",
+        "-xhigh",
+        "-ultra",
+        "-minimal",
+        "-high",
+        "-medium",
+        "-low",
+        "-max",
+    ];
+    for suffix in SUFFIXES {
+        if *suffix == "-max" && !(lower.starts_with("gemini-") || lower.starts_with("claude-")) {
+            continue;
+        }
+        if *suffix == "-medium"
+            && (lower.starts_with("mistral-")
+                || lower.starts_with("devstral-")
+                || lower.starts_with("magistral-"))
+        {
+            continue;
+        }
+        if lower.ends_with(suffix) && id.len() > suffix.len() {
+            let base = id[..id.len() - suffix.len()].to_string();
+            let raw_effort = &suffix[1..];
+            if let Some(effort) = super::session_usage::normalize_reasoning_effort(raw_effort) {
+                return (base, Some(effort));
+            }
+        }
+    }
+
+    (id, None)
+}
+
+/// Backfill historical `agy` and `gemini` rows whose effort tier was baked into `model`
+/// (e.g. `gemini-4-neon-xhigh` -> `model = "gemini-4-neon"`, `reasoning_effort = "xhigh"`).
+pub(crate) fn backfill_agy_and_gemini_efforts(
+    db: &Database,
+    preview: bool,
+) -> Result<usize, AppError> {
+    struct UpdateRow {
+        request_id: String,
+        base_model: String,
+        old_model: String,
+        next_effort: Option<String>,
+    }
+
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT request_id, model, request_model, reasoning_effort
+             FROM proxy_request_logs
+             WHERE app_type IN ('agy', 'gemini')",
+        )?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        mapped.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut updates = Vec::new();
+    for (request_id, model, request_model, reasoning_effort) in rows {
+        let (base_model, extracted_from_model) = split_model_and_effort(&model);
+        let existing_effort = reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let next_effort = existing_effort
+            .clone()
+            .or(extracted_from_model)
+            .or_else(|| {
+                request_model
+                    .as_deref()
+                    .and_then(|rm| split_model_and_effort(rm).1)
+            });
+
+        if base_model != model || next_effort != existing_effort {
+            updates.push(UpdateRow {
+                request_id,
+                base_model,
+                old_model: model,
+                next_effort,
+            });
+        }
+    }
+
+    if !preview && !updates.is_empty() {
+        let mut conn = lock_conn!(db.conn);
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE proxy_request_logs
+                 SET model = ?1,
+                     request_model = COALESCE(NULLIF(request_model, ''), ?2),
+                     reasoning_effort = ?3
+                 WHERE request_id = ?4",
+            )?;
+            for item in &updates {
+                stmt.execute(params![
+                    item.base_model,
+                    item.old_model,
+                    item.next_effort,
+                    item.request_id,
+                ])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    if !preview {
+        db.set_setting(EFFORT_BACKFILL_SETTING, "1")?;
+    }
+
+    Ok(updates.len())
 }
 
 /// The five amounts (input, output, cache read, cache write, total); a model without a price
@@ -247,21 +395,34 @@ fn import_steps(
         let id = format!("agy:{session}:{step}");
         // Persist a tombstone with the row so retention never imports pruned history again.
         let fresh = tx.execute("INSERT OR IGNORE INTO session_usage_dedup(data_source,request_id,semantic_id,has_entry_id) VALUES ('agy_session',?1,?1,1)", [&id])?;
-        // `model` stores the ID (it matches the pricing and the statistics of the other apps), `request_model` keeps the display name.
+        // `model` stores the clean base ID so Google/Antigravity tiers unify with other tools,
+        // `request_model` keeps the raw model string, and `reasoning_effort` stores the tier.
         let display = row
             .model
             .clone()
             .or_else(|| model_by_step.get(&step).cloned())
             .unwrap_or_else(|| "unknown".to_string());
-        let model = model_id_of(&display);
+        let raw_id = model_id_of(&display);
+        let (model, reasoning_effort) = split_model_and_effort(&display);
         let pricing = pricing_cache
-            .entry(model.clone())
+            .entry(raw_id.clone())
             .or_insert_with(|| {
                 crate::services::usage_stats::find_model_pricing_for_provider(
                     &tx,
                     Some("_agy_session"),
-                    &model,
+                    &raw_id,
                 )
+                .or_else(|| {
+                    (raw_id != model)
+                        .then(|| {
+                            crate::services::usage_stats::find_model_pricing_for_provider(
+                                &tx,
+                                Some("_agy_session"),
+                                &model,
+                            )
+                        })
+                        .flatten()
+                })
             })
             .as_ref();
         let [input_cost, output_cost, cache_cost, write_cost, total_cost] =
@@ -271,7 +432,7 @@ fn import_steps(
             // A rewritten completed step may correct counters; update retained detail only.
             // If retention already removed it, its tombstone still forbids resurrection.
             // Never overwrite a positive latency_ms back to 0 on a partial/truncated read.
-            let changed = tx.execute("UPDATE proxy_request_logs SET model=?2,request_model=?7,input_tokens=?3,output_tokens=?4,cache_read_tokens=?5,cache_creation_tokens=?6,input_cost_usd=?8,output_cost_usd=?9,cache_read_cost_usd=?10,cache_creation_cost_usd=?11,total_cost_usd=?12,latency_ms=CASE WHEN ?13>0 THEN ?13 ELSE latency_ms END WHERE request_id=?1 AND (model!=?2 OR request_model!=?7 OR input_tokens!=?3 OR output_tokens!=?4 OR cache_read_tokens!=?5 OR cache_creation_tokens!=?6 OR total_cost_usd!=?12 OR (?13>0 AND latency_ms!=?13))", params![id,model,input,output,cache,write,display,input_cost,output_cost,cache_cost,write_cost,total_cost,latency_ms])?;
+            let changed = tx.execute("UPDATE proxy_request_logs SET model=?2,request_model=?7,reasoning_effort=?14,input_tokens=?3,output_tokens=?4,cache_read_tokens=?5,cache_creation_tokens=?6,input_cost_usd=?8,output_cost_usd=?9,cache_read_cost_usd=?10,cache_creation_cost_usd=?11,total_cost_usd=?12,latency_ms=CASE WHEN ?13>0 THEN ?13 ELSE latency_ms END WHERE request_id=?1 AND (model!=?2 OR request_model!=?7 OR COALESCE(reasoning_effort,'')!=COALESCE(?14,'') OR input_tokens!=?3 OR output_tokens!=?4 OR cache_read_tokens!=?5 OR cache_creation_tokens!=?6 OR total_cost_usd!=?12 OR (?13>0 AND latency_ms!=?13))", params![id,model,input,output,cache,write,display,input_cost,output_cost,cache_cost,write_cost,total_cost,latency_ms,reasoning_effort])?;
             imported += changed as u32;
             skipped += u32::from(changed == 0);
             continue;
@@ -280,12 +441,12 @@ fn import_steps(
         // thinking. Never subtract cache or add thinking a second time. Missing historical
         // models remain unknown and unpriced; never fall back to the active provider.
         tx.execute("INSERT INTO proxy_request_logs (
-            request_id,provider_id,app_type,model,request_model,input_tokens,output_tokens,
+            request_id,provider_id,app_type,model,request_model,reasoning_effort,input_tokens,output_tokens,
             cache_read_tokens,cache_creation_tokens,input_cost_usd,output_cost_usd,
             cache_read_cost_usd,cache_creation_cost_usd,total_cost_usd,latency_ms,status_code,
             session_id,provider_type,is_streaming,cost_multiplier,created_at,data_source,input_token_semantics
-        ) VALUES (?1,'_agy_session','agy',?2,?10,?3,?4,?5,?6,?11,?12,?13,?14,?15,?16,200,?7,'agy_session',1,'1',?8,'agy_session',?9)",
-        params![id, model, input, output, cache, write, session, row.created_at_ms.unwrap_or(0)/1000, INPUT_TOKEN_SEMANTICS_FRESH, display, input_cost, output_cost, cache_cost, write_cost, total_cost, latency_ms])?;
+        ) VALUES (?1,'_agy_session','agy',?2,?10,?17,?3,?4,?5,?6,?11,?12,?13,?14,?15,?16,200,?7,'agy_session',1,'1',?8,'agy_session',?9)",
+        params![id, model, input, output, cache, write, session, row.created_at_ms.unwrap_or(0)/1000, INPUT_TOKEN_SEMANTICS_FRESH, display, input_cost, output_cost, cache_cost, write_cost, total_cost, latency_ms, reasoning_effort])?;
         imported += 1;
     }
     tx.commit()?;
@@ -402,25 +563,39 @@ mod tests {
         ];
         assert_eq!(import_records(&db, "models", &rows).unwrap(), (1, 0));
         let conn = db.conn.lock().unwrap();
-        let model: String = conn
+        let (model, effort): (String, Option<String>) = conn
             .query_row(
-                "SELECT model FROM proxy_request_logs WHERE app_type='agy'",
+                "SELECT model, reasoning_effort FROM proxy_request_logs WHERE app_type='agy'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(model, "gemini-3.8-flash-high");
+        assert_eq!(model, "gemini-3.8-flash");
+        assert_eq!(effort.as_deref(), Some("high"));
     }
 
     #[test]
     fn display_names_map_to_priced_model_ids() {
         assert_eq!(
-            model_id_of("Gemini 3.8 Flash (High)"),
-            "gemini-3.8-flash-high"
+            split_model_and_effort("Gemini 3.8 Flash (High)"),
+            ("gemini-3.8-flash".to_string(), Some("high".to_string()))
         );
-        assert_eq!(model_id_of("Gemini 4 Argon (Low)"), "gemini-4-argon-low");
-        assert_eq!(model_id_of("gemini-3.8-flash"), "gemini-3.8-flash");
-        assert_eq!(model_id_of("unknown"), "unknown");
+        assert_eq!(
+            split_model_and_effort("Gemini 4 Argon (Low)"),
+            ("gemini-4-argon".to_string(), Some("low".to_string()))
+        );
+        assert_eq!(
+            split_model_and_effort("gemini-4-neon-xhigh"),
+            ("gemini-4-neon".to_string(), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            split_model_and_effort("gemini-3.8-flash"),
+            ("gemini-3.8-flash".to_string(), None)
+        );
+        assert_eq!(
+            split_model_and_effort("unknown"),
+            ("unknown".to_string(), None)
+        );
 
         let db = Database::memory().unwrap();
         let rows = [
@@ -431,20 +606,22 @@ mod tests {
         ];
         assert_eq!(import_records(&db, "priced", &rows).unwrap(), (3, 0));
         let conn = db.conn.lock().unwrap();
-        let price = |model: &str| -> (String, String) {
+        let price = |model: &str| -> (String, Option<String>, String) {
             conn.query_row(
-                "SELECT request_model, total_cost_usd FROM proxy_request_logs WHERE model=?1",
+                "SELECT request_model, reasoning_effort, total_cost_usd FROM proxy_request_logs WHERE model=?1",
                 [model],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap()
         };
-        let (display, flash) = price("gemini-3.8-flash-high");
+        let (display, flash_eff, flash) = price("gemini-3.8-flash");
         assert_eq!(display, "Gemini 3.8 Flash (High)");
+        assert_eq!(flash_eff.as_deref(), Some("high"));
         assert!(flash.parse::<f64>().unwrap() > 0.0, "{flash}");
-        let (_, pro) = price("gemini-3.1-pro-high");
+        let (_, pro_eff, pro) = price("gemini-3.1-pro");
+        assert_eq!(pro_eff.as_deref(), Some("high"));
         assert!(pro.parse::<f64>().unwrap() > 0.0, "{pro}");
-        assert_eq!(price("mystery-model").1, "0");
+        assert_eq!(price("mystery-model").2, "0");
     }
 
     #[test]
@@ -548,5 +725,96 @@ mod tests {
             )
             .unwrap();
         assert_eq!(latency, 5_000);
+    }
+
+    #[test]
+    fn agy_splits_and_backfills_gemini_effort_tiers() {
+        assert_eq!(
+            split_model_and_effort("gemini-4-neon-xhigh"),
+            ("gemini-4-neon".to_string(), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            split_model_and_effort("gemini-4-neon-high"),
+            ("gemini-4-neon".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            split_model_and_effort("gemini-4-neon-medium"),
+            ("gemini-4-neon".to_string(), Some("medium".to_string()))
+        );
+        assert_eq!(
+            split_model_and_effort("gemini-4-hydrogen-tiered-high"),
+            (
+                "gemini-4-hydrogen-tiered".to_string(),
+                Some("high".to_string())
+            )
+        );
+        assert_eq!(
+            split_model_and_effort("gemini-3.5-flash-lite"),
+            ("gemini-3.5-flash-lite".to_string(), None)
+        );
+        assert_eq!(
+            split_model_and_effort("mistral-medium"),
+            ("mistral-medium".to_string(), None)
+        );
+
+        let db = Database::memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, total_cost_usd, latency_ms, status_code, created_at, data_source
+                 ) VALUES
+                 ('agy:old:1', '_agy_session', 'agy', 'gemini-4-neon-xhigh', 'gemini-4-neon-xhigh',
+                  100, 50, '0.01', 100, 200, 1700000000, 'agy_session'),
+                 ('gemini_session:old:2', '_gemini_session', 'gemini', 'gemini-3.8-flash-high', 'gemini-3.8-flash-high',
+                  100, 50, '0.01', 100, 200, 1700000001, 'gemini_session'),
+                 ('agy:old:3', '_agy_session', 'agy', 'gemini-3.5-flash-lite', 'gemini-3.5-flash-lite',
+                  100, 50, '0.01', 100, 200, 1700000002, 'agy_session');",
+            )
+            .unwrap();
+        }
+
+        assert_eq!(backfill_agy_and_gemini_efforts(&db, true).unwrap(), 2);
+        {
+            let conn = db.conn.lock().unwrap();
+            let before: (String, Option<String>) = conn
+                .query_row(
+                    "SELECT model, reasoning_effort FROM proxy_request_logs WHERE request_id = 'agy:old:1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(before, ("gemini-4-neon-xhigh".to_string(), None));
+        }
+
+        assert_eq!(backfill_agy_and_gemini_efforts(&db, false).unwrap(), 2);
+        let conn = db.conn.lock().unwrap();
+        let after_agy: (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT model, request_model, reasoning_effort FROM proxy_request_logs WHERE request_id = 'agy:old:1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            after_agy,
+            (
+                "gemini-4-neon".to_string(),
+                Some("gemini-4-neon-xhigh".to_string()),
+                Some("xhigh".to_string())
+            )
+        );
+        let after_gem: (String, Option<String>) = conn
+            .query_row(
+                "SELECT model, reasoning_effort FROM proxy_request_logs WHERE request_id = 'gemini_session:old:2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            after_gem,
+            ("gemini-3.8-flash".to_string(), Some("high".to_string()))
+        );
     }
 }

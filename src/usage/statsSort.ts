@@ -1,4 +1,5 @@
 import type {
+  ModelEffortStats,
   ModelProviderStats,
   ModelStats,
   ProviderStats,
@@ -10,7 +11,7 @@ export type StatsSortKey =
   | "avgCost"
   | "firstToken"
   | "successRate";
-type Row = ModelStats | ProviderStats | ModelProviderStats;
+type Row = ModelStats | ProviderStats | ModelProviderStats | ModelEffortStats;
 export function statsSortValue(row: Row, key: StatsSortKey): number | null {
   let value: number | null;
   if (key === "avgCost")

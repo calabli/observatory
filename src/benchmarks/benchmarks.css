@@ -266,6 +266,25 @@
   flex-wrap: wrap;
 }
 
+.bm-filter-right.is-bypassed,
+.bm-creator-row.is-bypassed {
+  opacity: 0.55;
+}
+
+.bm-filter-bypass-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 .bm-toggle {
   display: inline-flex;
   align-items: center;

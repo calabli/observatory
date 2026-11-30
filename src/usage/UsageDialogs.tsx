@@ -6,6 +6,7 @@ import {
   type RequestLog,
 } from "../types/usage";
 import { formatMoney, friendlyError, UsageDialog } from "./ui";
+import { effortLabel } from "./effortDisplay";
 import { modelDisplayName } from "./modelDisplay";
 import { metricValue, timeText } from "./usageShared";
 import { formatRequestSpeed } from "./requestSpeed";
@@ -53,6 +54,10 @@ export function RequestDetail({
                 modelDisplayName(r.model) === r.model
                   ? r.model
                   : `${modelDisplayName(r.model)} (${r.model})`,
+              ],
+              [
+                "推理等级",
+                r.reasoningEffort ? effortLabel(r.reasoningEffort) : "未记录",
               ],
               ["请求模型", r.requestModel ?? "—"],
               ["计价模型", r.pricingModel ?? "未记录"],

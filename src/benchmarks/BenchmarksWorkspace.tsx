@@ -179,8 +179,12 @@ export function BenchmarksWorkspace() {
   }, [statusMessage]);
 
   const localMatches = useMemo(
-    () => matchLocalUsage(allModels, localDashQuery.data?.models ?? []),
-    [allModels, localDashQuery.data?.models],
+    () =>
+      matchLocalUsage(
+        allModels,
+        localDashQuery.data?.modelEfforts ?? localDashQuery.data?.models ?? [],
+      ),
+    [allModels, localDashQuery.data?.modelEfforts, localDashQuery.data?.models],
   );
 
   // Dimensions that actually have non-null data in this snapshot
@@ -267,17 +271,35 @@ export function BenchmarksWorkspace() {
 
   const onlyComparedActive = onlyCompared && comparedModels.length > 0;
 
-  const toggleCompare = (id: string) => {
+  // Prune stale IDs if a refreshed snapshot removes older models, and exit compare-only mode if empty.
+  useEffect(() => {
+    if (allModels.length === 0) return;
     setComparedIds((cur) => {
-      const next = toggleMultiSelection(cur, id);
-      if (next.length >= 2 && cur.length < 2) {
-        setCompareExpanded(true);
-      } else if (next.length === 0) {
-        setOnlyCompared(false);
-        setCompareExpanded(false);
-      }
-      return next;
+      const next = cur.filter((id) => modelById.has(id));
+      return next.length === cur.length ? cur : next;
     });
+  }, [allModels.length, modelById]);
+
+  useEffect(() => {
+    if (comparedModels.length === 0) {
+      setOnlyCompared(false);
+      setCompareExpanded(false);
+    }
+  }, [comparedModels.length]);
+
+  const applyComparedIds = (next: string[]) => {
+    const prevLen = comparedIds.length;
+    setComparedIds(next);
+    if (next.length >= 2 && prevLen < 2) {
+      setCompareExpanded(true);
+    } else if (next.length === 0) {
+      setOnlyCompared(false);
+      setCompareExpanded(false);
+    }
+  };
+
+  const toggleCompare = (id: string) => {
+    applyComparedIds(toggleMultiSelection(comparedIds, id));
   };
 
   const toggleFamilyCompare = (
@@ -287,19 +309,11 @@ export function BenchmarksWorkspace() {
     const familyComparedIds = family.variants
       .map((v) => v.model.id)
       .filter((id) => comparedIdSet.has(id));
-    setComparedIds((cur) => {
-      const next =
-        familyComparedIds.length > 0
-          ? cur.filter((id) => !familyComparedIds.includes(id))
-          : [...cur, rep.model.id];
-      if (next.length >= 2 && cur.length < 2) {
-        setCompareExpanded(true);
-      } else if (next.length === 0) {
-        setOnlyCompared(false);
-        setCompareExpanded(false);
-      }
-      return next;
-    });
+    const next =
+      familyComparedIds.length > 0
+        ? comparedIds.filter((id) => !familyComparedIds.includes(id))
+        : [...comparedIds, rep.model.id];
+    applyComparedIds(next);
   };
 
   const clearCompared = () => {
@@ -593,23 +607,12 @@ export function BenchmarksWorkspace() {
       const visibleIds = new Set(
         filteredFamilies.flatMap((f) => f.variants.map((v) => v.model.id)),
       );
-      setComparedIds((cur) => {
-        const next = cur.filter((id) => !visibleIds.has(id));
-        if (next.length === 0) {
-          setOnlyCompared(false);
-          setCompareExpanded(false);
-        }
-        return next;
-      });
+      applyComparedIds(comparedIds.filter((id) => !visibleIds.has(id)));
     } else {
       const toAdd = filteredFamilies
         .filter((f) => !f.variants.some((v) => comparedIdSet.has(v.model.id)))
         .map((f) => representativeOfFamily(f).model.id);
-      setComparedIds((cur) => {
-        const next = [...new Set([...cur, ...toAdd])];
-        if (next.length >= 2) setCompareExpanded(true);
-        return next;
-      });
+      applyComparedIds([...new Set([...comparedIds, ...toAdd])]);
     }
   };
 
@@ -620,26 +623,16 @@ export function BenchmarksWorkspace() {
   const toggleSelectAllFlat = () => {
     if (allVisibleFlatChecked) {
       const visibleIds = new Set(filteredModels.map((m) => m.id));
-      setComparedIds((cur) => {
-        const next = cur.filter((id) => !visibleIds.has(id));
-        if (next.length === 0) {
-          setOnlyCompared(false);
-          setCompareExpanded(false);
-        }
-        return next;
-      });
+      applyComparedIds(comparedIds.filter((id) => !visibleIds.has(id)));
     } else {
       const toAdd = filteredModels.map((m) => m.id);
-      setComparedIds((cur) => {
-        const next = [...new Set([...cur, ...toAdd])];
-        if (next.length >= 2) setCompareExpanded(true);
-        return next;
-      });
+      applyComparedIds([...new Set([...comparedIds, ...toAdd])]);
     }
   };
 
-  const scoreColumnTitle =
-    selectedTiers.length === 0
+  const scoreColumnTitle = onlyComparedActive
+    ? `已选对比 ${activeDimDef.shortLabel}`
+    : selectedTiers.length === 0
       ? `最高${activeDimDef.shortLabel}`
       : selectedTiers.length === 1
         ? `${MODEL_TIER_DEFS.find((d) => d.key === selectedTiers[0])?.label} ${activeDimDef.shortLabel}`
@@ -930,7 +923,9 @@ export function BenchmarksWorkspace() {
                 ))}
               </div>
 
-              <div className="bm-filter-right">
+              <div
+                className={`bm-filter-right${onlyComparedActive ? " is-bypassed" : ""}`}
+              >
                 <label className="bm-toggle">
                   <input
                     type="checkbox"
@@ -968,9 +963,24 @@ export function BenchmarksWorkspace() {
               </div>
             </div>
 
+            {onlyComparedActive && (
+              <div className="bm-filter-bypass-note" role="status">
+                <span>
+                  当前处于「仅看已选」聚焦模式，厂商、等级与搜索筛选已暂停生效。
+                </span>
+                <button
+                  type="button"
+                  className="bm-chip-toggle"
+                  onClick={() => setOnlyCompared(false)}
+                >
+                  恢复筛选
+                </button>
+              </div>
+            )}
+
             {/* Creator Filter Row (Multi-Select) */}
             <div
-              className="bm-creator-row"
+              className={`bm-creator-row${onlyComparedActive ? " is-bypassed" : ""}`}
               role="group"
               aria-label="厂商多选筛选"
             >
@@ -1021,7 +1031,7 @@ export function BenchmarksWorkspace() {
 
             {/* Effort / Reasoning Tier Filter Row (Multi-Select) */}
             <div
-              className="bm-creator-row"
+              className={`bm-creator-row${onlyComparedActive ? " is-bypassed" : ""}`}
               role="group"
               aria-label="等级多选筛选"
             >

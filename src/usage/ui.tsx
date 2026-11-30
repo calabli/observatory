@@ -16,35 +16,73 @@ const moneyFormatter = (digits: number) => {
   }
   return fmt;
 };
-const TIME_LABEL_FORMAT = new Intl.DateTimeFormat("zh-CN", { hour12: false });
+const TIME_LABEL_FORMAT = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
 
 export function UsageDialog({
   title,
   children,
   close,
   wide = false,
+  canClose = true,
 }: {
   title: string;
   children: ReactNode;
   close: () => void;
   wide?: boolean;
+  canClose?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdrop = useRef(false);
   useEffect(() => {
-    ref.current?.showModal();
+    const el = ref.current;
+    if (el && !el.open) {
+      el.showModal();
+      el.focus();
+    }
+    return () => {
+      if (el?.open) el.close();
+    };
   }, []);
   return (
     <dialog
       ref={ref}
+      tabIndex={-1}
+      aria-label={title}
       className={"dialog usage-dialog " + (wide ? "wide" : "")}
       onCancel={(e) => {
         e.preventDefault();
-        close();
+        if (canClose) close();
+      }}
+      onPointerDown={(e) => {
+        pointerDownOnBackdrop.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (
+          canClose &&
+          pointerDownOnBackdrop.current &&
+          e.target === e.currentTarget
+        ) {
+          close();
+        }
+        pointerDownOnBackdrop.current = false;
       }}
     >
       <div className="dialog-head">
         <h2>{title}</h2>
-        <button className="icon-button" aria-label="关闭" onClick={close}>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="关闭"
+          disabled={!canClose}
+          onClick={close}
+        >
           <X size={17} />
         </button>
       </div>

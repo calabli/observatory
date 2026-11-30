@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.26] - 2026-11-30
+
+- Model reasoning/effort tiers (`reasoning_effort`): added `proxy_request_logs.reasoning_effort` with safe SQLite auto-migration and backward-compatible LAN sync; extracted reasoning/thinking tiers across Claude Code (`perTurnEffort`/`effort`), Codex/GPT (`turn_context`/`thread_settings_applied`), OpenCode (`model.variant`), Pi (`thinking_level_change`), and Antigravity/Gemini (splitting tier-suffixed models such as `gemini-4-neon-xhigh` and `Gemini 3.8 Flash (High)` into base model ID + `reasoning_effort` while preserving raw `request_model` and pricing compatibility), backed by automatic first-sync backfill and one-click **补齐历史模型等级** in **修复历史** (`history_repair`).
+- AI Usage & Benchmarks UI: added effort filtering (`全部等级`), log-row effort badges (fixing inline wrapping under app names), **模型 × 等级** stats grouping, a `推理等级` CSV column, and exact per-tier local usage correlation in Model Benchmarks (`matchLocalUsage` via `modelEfforts`).
+- Interaction & UX polish: hardened modal busy-close and unsaved-edit guards, filter/date/pagination state handling, keyboard accessibility, mobile responsive layouts, and UI test coverage across Usage, Pricing, Subscriptions, Markets, Insights, and Benchmarks.
+
 ## [0.1.25] - 2026-11-29
 
 - Insights: wait for the selected range before enabling export, keep report data and filters together while previewing, and return keyboard focus to the export button when the report closes.

@@ -290,7 +290,7 @@ pub struct ModelStats {
     pub est_first_token_median_ms: Option<u64>,
 }
 
-/// Model statistics broken down by `(model, provider_id)`.
+/// Model statistics broken down by `(model, provider_id)` so multi-cloud usage of the same model is comparable side by side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelProviderStats {
@@ -302,6 +302,26 @@ pub struct ModelProviderStats {
     pub total_cost: String,
     pub avg_cost_per_request: String,
     pub success_rate: f32,
+    pub first_token_median_ms: Option<u64>,
+    pub est_first_token_median_ms: Option<u64>,
+}
+
+/// Model statistics broken down by `(model, reasoning_effort)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelEffortStats {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    pub request_count: u64,
+    pub total_tokens: u64,
+    pub total_cost: String,
+    pub avg_cost_per_request: String,
+    pub success_rate: f32,
+    pub speed_output_tokens: u64,
+    pub speed_generation_ms: u64,
+    pub est_speed_output_tokens: u64,
+    pub est_speed_duration_ms: u64,
     pub first_token_median_ms: Option<u64>,
     pub est_first_token_median_ms: Option<u64>,
 }
@@ -327,11 +347,12 @@ pub struct RecalculateCostBreakdown {
 
 /// The filter of the request logs
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct LogFilters {
     pub app_type: Option<String>,
     pub provider_name: Option<String>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub status_code: Option<u16>,
     pub start_date: Option<i64>,
     pub end_date: Option<i64>,
@@ -384,20 +405,22 @@ pub struct RequestLogDetail {
     /// The model name that was actually used for the pricing at write time. None = the historical rows before v11, "" = an error row that was not priced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pricing_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// The model has no public price, so its cost is zero by design and not a missing price.
     #[serde(default)]
     pub not_billable: bool,
 }
 
-/// Map the result of the 26 column query to a `RequestLogDetail`.
+/// Map the result of the 27 column query to a `RequestLogDetail`.
 ///
-/// The SELECT of the caller **must** return the 26 columns in this order:
+/// The SELECT of the caller **must** return the 27 columns in this order:
 /// `request_id, provider_id, provider_name, app_type, model, request_model,
 ///  cost_multiplier, input_tokens, output_tokens, cache_read_tokens,
 ///  cache_creation_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd,
 ///  cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
 ///  first_token_ms, duration_ms, status_code, error_message, created_at,
-///  data_source, pricing_model, input_token_semantics`
+///  data_source, pricing_model, input_token_semantics, reasoning_effort`
 ///
 /// When the provider_name is not needed (for example the backfill) it is enough to select
 /// `NULL AS provider_name` as a placeholder.
@@ -433,6 +456,10 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         data_source: row.get(23)?,
         pricing_model: row.get(24)?,
         input_token_semantics: row.get::<_, i64>(25)?,
+        reasoning_effort: row
+            .get::<_, Option<String>>(26)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         not_billable,
     })
 }
@@ -560,6 +587,24 @@ fn push_provider_model_filters(
     if let Some(m) = model {
         conditions.push(format!("{} = ?", effective_model_sql(log_alias)));
         params.push(Box::new(m.to_string()));
+    }
+}
+
+fn push_effort_filter(
+    detail_conditions: &mut Vec<String>,
+    detail_params: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    rollup_conditions: Option<&mut Vec<String>>,
+    log_alias: &str,
+    effort: Option<&str>,
+) {
+    let Some(raw) = effort.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    detail_conditions.push(format!("LOWER(TRIM({log_alias}.reasoning_effort)) = ?"));
+    detail_params.push(Box::new(raw.to_ascii_lowercase()));
+    if let Some(rc) = rollup_conditions {
+        // Daily rollups aggregate pre-30d totals without per-tier columns.
+        rc.push("1 = 0".to_string());
     }
 }
 
@@ -745,10 +790,11 @@ const LOG_COUNT_CACHE_CAPACITY: usize = 4;
 
 fn log_count_cache_key(filters: &LogFilters) -> String {
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         filters.app_type,
         filters.provider_name,
         filters.model,
+        filters.reasoning_effort,
         filters.status_code,
         filters.start_date
     )
@@ -1111,6 +1157,28 @@ impl Database {
         model: Option<&str>,
         exact_app: bool,
     ) -> Result<UsageSummary, AppError> {
+        Self::usage_summary_with_effort_impl(
+            conn,
+            start_date,
+            end_date,
+            app_type,
+            provider_name,
+            model,
+            None,
+            exact_app,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn usage_summary_with_effort_impl(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        exact_app: bool,
+    ) -> Result<UsageSummary, AppError> {
         // Build detail WHERE clause
         let mut conditions = vec![effective_usage_log_filter_for_range(
             conn, "l", start_date, end_date,
@@ -1140,6 +1208,14 @@ impl Database {
             provider_name,
             model,
         );
+        let mut rollup_conditions: Vec<String> = Vec::new();
+        push_effort_filter(
+            &mut conditions,
+            &mut params_vec,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
+        );
 
         let where_clause = if conditions.is_empty() {
             String::new()
@@ -1153,7 +1229,6 @@ impl Database {
         };
 
         // Only include rolled-up rows for full local days that are fully covered by the range.
-        let mut rollup_conditions: Vec<String> = Vec::new();
         let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let rollup_bounds = compute_rollup_date_bounds(start_date, end_date)?;
 
@@ -1307,6 +1382,24 @@ impl Database {
         provider_name: Option<&str>,
         model: Option<&str>,
     ) -> Result<Vec<UsageSummaryByApp>, AppError> {
+        Self::usage_summary_by_app_with_effort_on_conn(
+            conn,
+            start_date,
+            end_date,
+            provider_name,
+            model,
+            None,
+        )
+    }
+
+    pub(crate) fn usage_summary_by_app_with_effort_on_conn(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<Vec<UsageSummaryByApp>, AppError> {
         let mut detail_conditions = vec![effective_usage_log_filter_for_range(
             conn, "l", start_date, end_date,
         )?];
@@ -1327,6 +1420,14 @@ impl Database {
             provider_name,
             model,
         );
+        let mut rollup_conditions: Vec<String> = Vec::new();
+        push_effort_filter(
+            &mut detail_conditions,
+            &mut detail_params,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
+        );
         let detail_where = format!("WHERE {}", detail_conditions.join(" AND "));
         let detail_join = if provider_name.is_some() {
             providers_join("l", "p")
@@ -1335,7 +1436,6 @@ impl Database {
         };
 
         let rollup_bounds = compute_rollup_date_bounds(start_date, end_date)?;
-        let mut rollup_conditions: Vec<String> = Vec::new();
         let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         push_rollup_date_filters(
             &mut rollup_conditions,
@@ -1491,6 +1591,29 @@ impl Database {
         model: Option<&str>,
         exact_app: bool,
     ) -> Result<Vec<DailyStats>, AppError> {
+        Self::daily_trends_with_effort_impl(
+            conn,
+            start_date,
+            end_date,
+            app_type,
+            provider_name,
+            model,
+            None,
+            exact_app,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn daily_trends_with_effort_impl(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        exact_app: bool,
+    ) -> Result<Vec<DailyStats>, AppError> {
         let end_ts = end_date.unwrap_or_else(|| Local::now().timestamp());
         let mut start_ts = start_date.unwrap_or_else(|| end_ts - 24 * 60 * 60);
 
@@ -1527,6 +1650,13 @@ impl Database {
                 "p",
                 provider_name,
                 model,
+            );
+            push_effort_filter(
+                &mut extra_conditions,
+                &mut extra_params,
+                None,
+                "l",
+                reasoning_effort,
             );
             let extra_filter = extra_conditions
                 .iter()
@@ -1645,6 +1775,14 @@ impl Database {
             provider_name,
             model,
         );
+        let mut rollup_conditions = Vec::new();
+        push_effort_filter(
+            &mut extra_conditions,
+            &mut extra_params,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
+        );
         let extra_filter = extra_conditions
             .iter()
             .map(|c| format!("AND {c}"))
@@ -1709,7 +1847,6 @@ impl Database {
         }
 
         let rollup_bounds = compute_rollup_date_bounds(Some(start_ts), Some(end_ts))?;
-        let mut rollup_conditions = Vec::new();
         let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         push_rollup_date_filters(
             &mut rollup_conditions,
@@ -1853,6 +1990,16 @@ impl Database {
         provider_name: Option<&str>,
         model: Option<&str>,
     ) -> Result<Option<String>, AppError> {
+        Self::first_usage_date_with_effort_on_conn(conn, app_type, provider_name, model, None)
+    }
+
+    pub(crate) fn first_usage_date_with_effort_on_conn(
+        conn: &Connection,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
         let mut detail_conditions = Vec::new();
         let mut detail_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(at) = app_type {
@@ -1866,6 +2013,14 @@ impl Database {
             "p",
             provider_name,
             model,
+        );
+        let mut rollup_conditions = Vec::new();
+        push_effort_filter(
+            &mut detail_conditions,
+            &mut detail_params,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
         );
         let detail_where = if detail_conditions.is_empty() {
             String::new()
@@ -1890,7 +2045,6 @@ impl Database {
             .map(|ts| local_datetime_from_timestamp(ts).map(|dt| dt.date_naive()))
             .transpose()?;
 
-        let mut rollup_conditions = Vec::new();
         let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(at) = app_type {
             rollup_conditions.push(format!("{} = ?", folded_app_type_sql("r.app_type")));
@@ -1989,6 +2143,29 @@ impl Database {
         model: Option<&str>,
         with_medians: bool,
     ) -> Result<Vec<ProviderStats>, AppError> {
+        Self::provider_stats_with_effort_impl(
+            conn,
+            start_date,
+            end_date,
+            app_type,
+            provider_name,
+            model,
+            None,
+            with_medians,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn provider_stats_with_effort_impl(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        with_medians: bool,
+    ) -> Result<Vec<ProviderStats>, AppError> {
         let mut detail_conditions = vec![effective_usage_log_filter_for_range(
             conn, "l", start_date, end_date,
         )?];
@@ -2013,13 +2190,20 @@ impl Database {
             provider_name,
             model,
         );
+        let mut rollup_conditions = Vec::new();
+        push_effort_filter(
+            &mut detail_conditions,
+            &mut detail_params,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
+        );
         let detail_where = if detail_conditions.is_empty() {
             String::new()
         } else {
             format!("WHERE {}", detail_conditions.join(" AND "))
         };
 
-        let mut rollup_conditions = Vec::new();
         let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let rollup_bounds = compute_rollup_date_bounds(start_date, end_date)?;
         push_rollup_date_filters(
@@ -2224,6 +2408,29 @@ impl Database {
         model: Option<&str>,
         with_medians: bool,
     ) -> Result<Vec<ModelStats>, AppError> {
+        Self::model_stats_with_effort_impl(
+            conn,
+            start_date,
+            end_date,
+            app_type,
+            provider_name,
+            model,
+            None,
+            with_medians,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn model_stats_with_effort_impl(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        with_medians: bool,
+    ) -> Result<Vec<ModelStats>, AppError> {
         let mut detail_conditions = vec![effective_usage_log_filter_for_range(
             conn, "l", start_date, end_date,
         )?];
@@ -2248,6 +2455,14 @@ impl Database {
             provider_name,
             model,
         );
+        let mut rollup_conditions = Vec::new();
+        push_effort_filter(
+            &mut detail_conditions,
+            &mut detail_params,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
+        );
         let detail_where = if detail_conditions.is_empty() {
             String::new()
         } else {
@@ -2259,7 +2474,6 @@ impl Database {
             String::new()
         };
 
-        let mut rollup_conditions = Vec::new();
         let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let rollup_bounds = compute_rollup_date_bounds(start_date, end_date)?;
         push_rollup_date_filters(
@@ -2421,13 +2635,15 @@ impl Database {
     }
 
     /// Model statistics broken down by `(model, provider_id)` so multi-cloud usage of the same model is comparable side by side.
-    pub(crate) fn model_provider_stats_impl(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn model_provider_stats_with_effort_impl(
         conn: &Connection,
         start_date: Option<i64>,
         end_date: Option<i64>,
         app_type: Option<&str>,
         provider_name: Option<&str>,
         model: Option<&str>,
+        reasoning_effort: Option<&str>,
         with_medians: bool,
     ) -> Result<Vec<ModelProviderStats>, AppError> {
         let mut detail_conditions = vec![effective_usage_log_filter_for_range(
@@ -2454,6 +2670,14 @@ impl Database {
             provider_name,
             model,
         );
+        let mut rollup_conditions = Vec::new();
+        push_effort_filter(
+            &mut detail_conditions,
+            &mut detail_params,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
+        );
         let detail_where = if detail_conditions.is_empty() {
             String::new()
         } else {
@@ -2462,7 +2686,6 @@ impl Database {
         let detail_join = providers_join("l", "p");
         let detail_provider_name = provider_name_coalesce("l", "p");
 
-        let mut rollup_conditions = Vec::new();
         let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let rollup_bounds = compute_rollup_date_bounds(start_date, end_date)?;
         push_rollup_date_filters(
@@ -2600,6 +2823,268 @@ impl Database {
         Ok(out)
     }
 
+    /// Model statistics broken down by `(model, reasoning_effort)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn model_effort_stats_impl(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        with_medians: bool,
+    ) -> Result<Vec<ModelEffortStats>, AppError> {
+        let mut detail_conditions = vec![effective_usage_log_filter_for_range(
+            conn, "l", start_date, end_date,
+        )?];
+        let mut detail_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(start) = start_date {
+            detail_conditions.push("l.created_at >= ?".to_string());
+            detail_params.push(Box::new(start));
+        }
+        if let Some(end) = end_date {
+            detail_conditions.push("l.created_at <= ?".to_string());
+            detail_params.push(Box::new(end));
+        }
+        if let Some(at) = app_type {
+            detail_conditions.push(format!("{} = ?", folded_app_type_sql("l.app_type")));
+            detail_params.push(Box::new(at.to_string()));
+        }
+        push_provider_model_filters(
+            &mut detail_conditions,
+            &mut detail_params,
+            "l",
+            "p",
+            provider_name,
+            model,
+        );
+        let mut rollup_conditions = Vec::new();
+        push_effort_filter(
+            &mut detail_conditions,
+            &mut detail_params,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
+        );
+        let detail_where = if detail_conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", detail_conditions.join(" AND "))
+        };
+        let detail_join = if provider_name.is_some() {
+            providers_join("l", "p")
+        } else {
+            String::new()
+        };
+
+        let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let rollup_bounds = compute_rollup_date_bounds(start_date, end_date)?;
+        push_rollup_date_filters(
+            &mut rollup_conditions,
+            &mut rollup_params,
+            "r.date",
+            &rollup_bounds,
+        );
+        if let Some(at) = app_type {
+            rollup_conditions.push(format!("{} = ?", folded_app_type_sql("r.app_type")));
+            rollup_params.push(Box::new(at.to_string()));
+        }
+        push_provider_model_filters(
+            &mut rollup_conditions,
+            &mut rollup_params,
+            "r",
+            "p2",
+            provider_name,
+            model,
+        );
+        let rollup_where = if rollup_conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", rollup_conditions.join(" AND "))
+        };
+        let rollup_join = if provider_name.is_some() {
+            providers_join("r", "p2")
+        } else {
+            String::new()
+        };
+
+        let real_total_detail = real_total_tokens_sql("l");
+        let real_total_rollup = real_total_tokens_sql("r");
+        let detail_model = effective_model_sql("l");
+        let rollup_model = effective_model_sql("r");
+        let detail_effort = "COALESCE(NULLIF(LOWER(TRIM(l.reasoning_effort)), ''), '')";
+        let speed_ok = speed_eligible_sql("l");
+        let est_ok = speed_estimate_eligible_sql("l");
+        let sql = format!(
+            "SELECT
+                model,
+                effort,
+                SUM(request_count) as request_count,
+                SUM(total_tokens) as total_tokens,
+                SUM(total_cost) as total_cost,
+                SUM(success_count) as success_count,
+                SUM(speed_output) as speed_output,
+                SUM(speed_gen_ms) as speed_gen_ms,
+                SUM(est_output) as est_output,
+                SUM(est_ms) as est_ms
+            FROM (
+                SELECT {detail_model} as model,
+                    {detail_effort} as effort,
+                    COUNT(*) as request_count,
+                    COALESCE(SUM({real_total_detail}), 0) as total_tokens,
+                    COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost,
+                    COALESCE(SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0) as success_count,
+                    COALESCE(SUM(CASE WHEN {speed_ok} THEN l.output_tokens ELSE 0 END), 0) as speed_output,
+                    COALESCE(SUM(CASE WHEN {speed_ok} THEN l.latency_ms - l.first_token_ms ELSE 0 END), 0) as speed_gen_ms,
+                    COALESCE(SUM(CASE WHEN {est_ok} THEN l.output_tokens ELSE 0 END), 0) as est_output,
+                    COALESCE(SUM(CASE WHEN {est_ok} THEN l.latency_ms ELSE 0 END), 0) as est_ms
+                FROM proxy_request_logs l
+                {detail_join}
+                {detail_where}
+                GROUP BY {detail_model}, {detail_effort}
+                UNION ALL
+                SELECT {rollup_model} as model,
+                    '' as effort,
+                    COALESCE(SUM(r.request_count), 0),
+                    COALESCE(SUM({real_total_rollup}), 0),
+                    COALESCE(SUM(CAST(r.total_cost_usd AS REAL)), 0),
+                    COALESCE(SUM(r.success_count), 0),
+                    0,
+                    0,
+                    0,
+                    0
+                FROM usage_daily_rollups r
+                {rollup_join}
+                {rollup_where}
+                GROUP BY {rollup_model}
+            )
+            GROUP BY model, effort
+            ORDER BY total_cost DESC, total_tokens DESC"
+        );
+
+        let key_expr = format!("({detail_model}) || CHAR(31) || ({detail_effort})");
+        let (first_token_ms, est_first_token_ms) = if with_medians {
+            let detail_refs: Vec<&dyn rusqlite::ToSql> =
+                detail_params.iter().map(|p| p.as_ref()).collect();
+            let from_sql = format!("FROM proxy_request_logs l {detail_join}");
+            let medians = |eligible_sql: String| {
+                first_token_medians(
+                    conn,
+                    &key_expr,
+                    &from_sql,
+                    &detail_where,
+                    &eligible_sql,
+                    &detail_refs,
+                )
+            };
+            (
+                medians(first_token_eligible_sql("l"))?,
+                medians(est_first_token_eligible_sql("l"))?,
+            )
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = detail_params;
+        params.extend(rollup_params);
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+            let model: String = row.get(0)?;
+            let effort_raw: String = row.get(1)?;
+            let request_count: i64 = row.get(2)?;
+            let total_tokens: i64 = row.get(3)?;
+            let total_cost: f64 = row.get(4)?;
+            let success_count: i64 = row.get(5)?;
+            let composite = format!("{model}\x1f{effort_raw}");
+            let avg_cost = if request_count > 0 {
+                total_cost / request_count as f64
+            } else {
+                0.0
+            };
+            let success_rate = if request_count > 0 {
+                (success_count as f32 / request_count as f32) * 100.0
+            } else {
+                0.0
+            };
+            let reasoning_effort = (!effort_raw.is_empty()).then_some(effort_raw);
+            Ok(ModelEffortStats {
+                model,
+                reasoning_effort,
+                request_count: request_count.max(0) as u64,
+                total_tokens: total_tokens.max(0) as u64,
+                total_cost: format!("{total_cost:.6}"),
+                avg_cost_per_request: format!("{avg_cost:.6}"),
+                success_rate,
+                speed_output_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+                speed_generation_ms: row.get::<_, i64>(7)?.max(0) as u64,
+                est_speed_output_tokens: row.get::<_, i64>(8)?.max(0) as u64,
+                est_speed_duration_ms: row.get::<_, i64>(9)?.max(0) as u64,
+                first_token_median_ms: first_token_ms.get(&composite).copied(),
+                est_first_token_median_ms: est_first_token_ms.get(&composite).copied(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Distinct normalized reasoning efforts present in detail logs for the current scope.
+    pub(crate) fn effort_options_on_conn(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+    ) -> Result<Vec<String>, AppError> {
+        let mut conditions = vec![
+            effective_usage_log_filter_for_range(conn, "l", start_date, end_date)?,
+            "l.reasoning_effort IS NOT NULL".to_string(),
+            "TRIM(l.reasoning_effort) <> ''".to_string(),
+        ];
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(start) = start_date {
+            conditions.push("l.created_at >= ?".to_string());
+            params_vec.push(Box::new(start));
+        }
+        if let Some(end) = end_date {
+            conditions.push("l.created_at <= ?".to_string());
+            params_vec.push(Box::new(end));
+        }
+        if let Some(at) = app_type {
+            conditions.push(format!("{} = ?", folded_app_type_sql("l.app_type")));
+            params_vec.push(Box::new(at.to_string()));
+        }
+        let sql = format!(
+            "SELECT DISTINCT LOWER(TRIM(l.reasoning_effort)) FROM proxy_request_logs l WHERE {}",
+            conditions.join(" AND ")
+        );
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |row| row.get::<_, String>(0))?;
+        let mut efforts: Vec<String> = rows.collect::<Result<Vec<_>, _>>()?;
+        const ORDER: &[&str] = &[
+            "max",
+            "ultra",
+            "xhigh",
+            "high",
+            "medium",
+            "low",
+            "minimal",
+            "adaptive",
+            "reasoning",
+            "none",
+        ];
+        efforts.sort_by(|a, b| {
+            let ra = ORDER.iter().position(|x| x == a).unwrap_or(usize::MAX);
+            let rb = ORDER.iter().position(|x| x == b).unwrap_or(usize::MAX);
+            ra.cmp(&rb).then_with(|| a.cmp(b))
+        });
+        Ok(efforts)
+    }
+
     /// Distinct providers seen in logs, daily rollups, or provider pricing overrides.
     pub(crate) fn known_providers_impl(conn: &Connection) -> Result<Vec<KnownProvider>, AppError> {
         let detail_join = providers_join("l", "p");
@@ -2711,6 +3196,13 @@ impl Database {
             filters.provider_name.as_deref(),
             filters.model.as_deref(),
         );
+        push_effort_filter(
+            &mut conditions,
+            &mut params,
+            None,
+            "l",
+            filters.reasoning_effort.as_deref(),
+        );
         if let Some(status) = filters.status_code {
             conditions.push("l.status_code = ?".to_string());
             params.push(Box::new(status as i64));
@@ -2762,7 +3254,7 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics
+                    l.input_token_semantics, l.reasoning_effort
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
@@ -2804,7 +3296,7 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics
+                    l.input_token_semantics, l.reasoning_effort
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              WHERE l.request_id = ?"
@@ -3205,7 +3697,7 @@ impl Database {
                         input_cost_usd, output_cost_usd, cache_read_cost_usd,
                         cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
                         first_token_ms, duration_ms, status_code, error_message, created_at,
-                        data_source, pricing_model, input_token_semantics
+                        data_source, pricing_model, input_token_semantics, reasoning_effort
              FROM proxy_request_logs
              WHERE (input_tokens > 0 OR output_tokens > 0
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)",
@@ -7623,6 +8115,82 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(rollup_cost, "10.000000");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_model_effort_stats_and_effort_filter() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute_batch(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source, reasoning_effort
+                 ) VALUES
+                 ('eff-1', 'openai', 'codex', 'gpt-6.2-astra', 'gpt-6.2-astra',
+                  1000, 500, 0, 0, '0.200000', 1500, 200, 1700000000, 'codex_session', 'xhigh'),
+                 ('eff-2', 'openai', 'codex', 'gpt-6.2-astra', 'gpt-6.2-astra',
+                  500, 250, 0, 0, '0.050000', 1200, 200, 1700000010, 'codex_session', 'medium');
+                 INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, request_model, pricing_model,
+                    request_count, success_count, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                    total_cost_usd, avg_latency_ms
+                 ) VALUES (
+                    '2023-01-01', 'codex', 'openai', 'gpt-6.2-astra', 'gpt-6.2-astra', '',
+                    3, 3, 1500, 500, 0, 0, 1, '0.100000', 100
+                 );",
+            )?;
+        }
+
+        let conn = lock_conn!(db.conn);
+        let options = Database::effort_options_on_conn(&conn, None, None, Some("codex"))?;
+        assert_eq!(options, vec!["xhigh".to_string(), "medium".to_string()]);
+
+        let all_efforts = Database::model_effort_stats_impl(
+            &conn,
+            None,
+            None,
+            Some("codex"),
+            None,
+            None,
+            None,
+            false,
+        )?;
+        assert_eq!(all_efforts.len(), 3);
+        assert_eq!(all_efforts[0].reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(all_efforts[1].reasoning_effort, None);
+        assert_eq!(all_efforts[1].request_count, 3);
+        assert_eq!(all_efforts[2].reasoning_effort.as_deref(), Some("medium"));
+
+        let filtered = Database::model_effort_stats_impl(
+            &conn,
+            None,
+            None,
+            Some("codex"),
+            None,
+            None,
+            Some("xhigh"),
+            false,
+        )?;
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].request_count, 1);
+
+        let summary_filtered = Database::usage_summary_with_effort_impl(
+            &conn,
+            None,
+            None,
+            Some("codex"),
+            None,
+            None,
+            Some("xhigh"),
+            false,
+        )?;
+        assert_eq!(summary_filtered.total_requests, 1);
+        assert_eq!(summary_filtered.total_cost, "0.200000");
 
         Ok(())
     }

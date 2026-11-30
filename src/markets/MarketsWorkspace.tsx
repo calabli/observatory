@@ -1,4 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useMutation,
+  useMutationState,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addCompanyToPoolEdit,
@@ -82,6 +87,8 @@ import { PoolEditorModal } from "./PoolEditorModal";
 const EXTREMES_BATCH = 8;
 const EXTREMES_ROUND_PAUSE_MS = 1500;
 const EXTREMES_MAX_ROUNDS = 40;
+const CONFIG_QUERY_KEY = ["markets", "config"] as const;
+const CONFIG_SAVE_KEY = ["markets", "save-config"] as const;
 
 export function MarketsWorkspace() {
   const qc = useQueryClient();
@@ -204,7 +211,11 @@ export function MarketsWorkspace() {
         !e.metaKey &&
         !e.ctrlKey &&
         !e.altKey &&
-        viewMode === "heatmap"
+        viewMode === "heatmap" &&
+        !isMobile &&
+        !mobileDetailOpen &&
+        !editorMode &&
+        !chartModalOpen
       ) {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -220,7 +231,10 @@ export function MarketsWorkspace() {
     return () => window.removeEventListener("keydown", onKey);
   }, [
     chartModalOpen,
+    editorMode,
     isFullscreen,
+    isMobile,
+    mobileDetailOpen,
     fsDrawerOpen,
     viewMode,
     enterFullscreen,
@@ -253,6 +267,7 @@ export function MarketsWorkspace() {
 
   const changeViewMode = (next: WatchViewMode) => {
     setViewMode(next);
+    if (next === "list") setPoolQuery("");
     try {
       localStorage.setItem(VIEW_MODE_KEY, next);
     } catch {
@@ -279,41 +294,51 @@ export function MarketsWorkspace() {
   }, []);
 
   const cfgQuery = useQuery({
-    queryKey: ["markets", "config"],
+    queryKey: CONFIG_QUERY_KEY,
     queryFn: () => usageCall<MarketsConfig>("markets_config_get"),
     staleTime: 60_000,
   });
 
   const saveCfg = useMutation({
-    mutationKey: ["markets", "save-config"],
+    mutationKey: CONFIG_SAVE_KEY,
     scope: { id: "markets-config" },
     mutationFn: (next: MarketsConfig) =>
       usageCall<MarketsConfig>("markets_config_save", next),
-    // Apply the edit right away so a second quick edit builds on this one
-    // instead of the config from before the first save returned.
-    onMutate: async (next) => {
-      await qc.cancelQueries({ queryKey: ["markets", "config"] });
-      qc.setQueryData(["markets", "config"], next);
+    onSuccess: async (saved) => {
+      await qc.cancelQueries({ queryKey: CONFIG_QUERY_KEY });
+      qc.setQueryData(CONFIG_QUERY_KEY, saved);
     },
-    onError: async () => {
-      // A queued save already includes the optimistic edit. Only recover
-      // from the persisted configuration when the last save fails.
-      if (qc.isMutating({ mutationKey: ["markets", "save-config"] }) === 1) {
-        await qc.invalidateQueries({ queryKey: ["markets", "config"] });
+    onError: () => {
+      if (qc.isMutating({ mutationKey: CONFIG_SAVE_KEY }) === 1) {
+        void qc.invalidateQueries({ queryKey: CONFIG_QUERY_KEY });
       }
     },
   });
-  const saveFeedback = saveCfg.isError ? (
-    <div className="usage-error" role="alert">
-      行情配置保存失败：{String(saveCfg.error)}
-    </div>
-  ) : saveCfg.isPending ? (
-    <div className="muted" role="status">
-      正在保存行情配置…
-    </div>
-  ) : null;
+  // Only confirmed configurations live in the query cache. The newest queued
+  // edit overlays it until the save settles, including across page changes.
+  const configSaves = useMutationState({
+    filters: { mutationKey: CONFIG_SAVE_KEY, exact: true },
+    select: ({ state }) => ({
+      status: state.status,
+      error: state.error,
+      draft: state.variables as MarketsConfig | undefined,
+    }),
+  });
+  const lastSave = configSaves.at(-1);
+  const saveFeedback =
+    lastSave?.status === "error" ? (
+      <div className="usage-error" role="alert">
+        行情配置保存失败：{String(lastSave.error)}
+      </div>
+    ) : lastSave?.status === "pending" ? (
+      <div className="muted" role="status">
+        正在保存行情配置…
+      </div>
+    ) : null;
 
-  const config = cfgQuery.data;
+  const config =
+    (lastSave?.status === "pending" ? lastSave.draft : undefined) ??
+    cfgQuery.data;
   const colorScheme: "cn" | "us" = config?.colorScheme === "us" ? "us" : "cn";
   const refreshSec = config?.refreshSec ?? 15;
 
@@ -457,30 +482,46 @@ export function MarketsWorkspace() {
   // The pool's stocks and their quotes are shown as one snapshot: after a pool or
   // view switch the previous complete picture stays on screen until every quote
   // of the new one has arrived, then both swap at once (no half-filled map).
-  const viewKey = `${poolId}|${poolKey}|${viewMode}`;
+  const poolBaseKey = `${poolId}|${poolKey}`;
+  const viewKey = `${poolBaseKey}|${viewMode}`;
   const [shown, setShown] = useState<{
     key: string;
+    baseKey: string;
     items: WatchItem[];
     quotes: StockQuote[];
   } | null>(null);
   useEffect(() => {
+    if (!config) return;
     if (activePoolItems.length === 0) {
-      setShown({ key: viewKey, items: [], quotes: [] });
+      setShown({ key: viewKey, baseKey: poolBaseKey, items: [], quotes: [] });
     } else if (quotesQuery.data && !quotesQuery.isPlaceholderData) {
       setShown({
         key: viewKey,
+        baseKey: poolBaseKey,
         items: activePoolItems,
         quotes: quotesQuery.data,
       });
+    } else if (viewMode === "heatmap") {
+      // List quotes already contain everything the heatmap needs: reuse them immediately
+      // without dimming or locking the heatmap while a background refresh runs.
+      setShown((prev) =>
+        prev && prev.baseKey === poolBaseKey && prev.key !== viewKey
+          ? { ...prev, key: viewKey }
+          : prev,
+      );
     }
   }, [
+    config,
     quotesQuery.data,
     quotesQuery.isPlaceholderData,
+    poolBaseKey,
     viewKey,
+    viewMode,
     activePoolItems,
   ]);
   const shownItems = shown?.items ?? activePoolItems;
-  const poolPending = shown !== null && shown.key !== viewKey;
+  const poolPending =
+    shown !== null && shown.key !== viewKey && quotesQuery.isFetching;
 
   const quoteBySymbol = useMemo(() => {
     const map = new Map<string, StockQuote>();
@@ -562,6 +603,36 @@ export function MarketsWorkspace() {
     placeholderData: (prev) => prev,
     retry: false,
   });
+
+  const validChart = useMemo(() => {
+    const d = chartQuery.data;
+    if (!d || chartQuery.isPlaceholderData) return null;
+    if (
+      d.symbol.trim().toUpperCase() !== activeSymbol.trim().toUpperCase() ||
+      d.range !== chartRange
+    ) {
+      return null;
+    }
+    return d;
+  }, [chartQuery.data, chartQuery.isPlaceholderData, activeSymbol, chartRange]);
+
+  const validBenchChart = useMemo(() => {
+    const d = benchChartQuery.data;
+    if (!d || benchChartQuery.isPlaceholderData) return null;
+    if (
+      d.symbol.trim().toUpperCase() !==
+        benchmarkInfo.symbol.trim().toUpperCase() ||
+      d.range !== chartRange
+    ) {
+      return null;
+    }
+    return d;
+  }, [
+    benchChartQuery.data,
+    benchChartQuery.isPlaceholderData,
+    benchmarkInfo.symbol,
+    chartRange,
+  ]);
 
   // Progressive SQLite-cached ATH/ATL hydration for the visible pool + active symbol.
   const extremesTargetKey = useMemo(() => {
@@ -718,18 +789,19 @@ export function MarketsWorkspace() {
   const sparkRowsKey = useMemo(
     () =>
       viewMode === "list"
-        ? sortedWatchlist
+        ? `${isMobile ? "m" : "d"}:` +
+          sortedWatchlist
             .filter(
               (w) => (quoteBySymbol.get(w.symbol)?.sparkline?.length ?? 0) < 2,
             )
             .map((w) => w.symbol)
             .join(",")
         : "",
-    [viewMode, sortedWatchlist, quoteBySymbol],
+    [viewMode, isMobile, sortedWatchlist, quoteBySymbol],
   );
   const lazySparks = useLazySparklines(
     listRef,
-    sparkRowsKey !== "",
+    sparkRowsKey !== "" && !sparkRowsKey.endsWith(":"),
     sparkRowsKey,
   );
 
@@ -741,8 +813,12 @@ export function MarketsWorkspace() {
         // For "fromAth" (drawdown, negative), asc puts deepest drawdown (-80%) first by default!
         return { col, dir: col === "fromAth" ? "asc" : "desc" };
       }
+      if (col === "fromAth") {
+        return cur.dir === "asc"
+          ? { col, dir: "desc" }
+          : { col: "none", dir: "desc" };
+      }
       if (cur.dir === "desc") return { col, dir: "asc" };
-      if (cur.dir === "asc" && col === "fromAth") return { col, dir: "desc" };
       return { col: "none", dir: "desc" };
     });
   };
@@ -1288,6 +1364,24 @@ export function MarketsWorkspace() {
             </div>
           </div>
 
+          {quotesQuery.isError && (
+            <div
+              className="usage-error"
+              role="alert"
+              style={{ marginBottom: 8 }}
+            >
+              <span>行情拉取失败：{String(quotesQuery.error)}</span>
+              <button
+                type="button"
+                className="text-button"
+                style={{ marginLeft: 8 }}
+                onClick={() => void quotesQuery.refetch()}
+              >
+                重试
+              </button>
+            </div>
+          )}
+
           {viewMode === "heatmap" ? (
             <MarketHeatmap
               items={filteredWatchlist}
@@ -1328,7 +1422,9 @@ export function MarketsWorkspace() {
               }
               poolQuery={poolQuery}
               onPoolQueryChange={
-                activePoolItems.length > 25 ? setPoolQuery : undefined
+                activePoolItems.length > 25 || poolQuery.trim().length > 0
+                  ? setPoolQuery
+                  : undefined
               }
               sizeMode={sizeMode}
               onSizeModeChange={setSizeMode}
@@ -1694,6 +1790,9 @@ export function MarketsWorkspace() {
                     <button
                       key={`m-${w.symbol}`}
                       type="button"
+                      data-spark-symbol={
+                        (q?.sparkline?.length ?? 0) < 2 ? w.symbol : undefined
+                      }
                       className={`markets-mobile-card${active ? " active" : ""}`}
                       onClick={() => {
                         setSelectedSymbol(w.symbol);
@@ -2148,19 +2247,17 @@ export function MarketsWorkspace() {
                 <InteractivePriceChart
                   symbol={activeSymbol}
                   points={
-                    chartQuery.data?.points?.length
-                      ? chartQuery.data.points
-                      : (selectedQuote?.sparkline ?? [])
+                    validChart?.points?.length
+                      ? validChart.points
+                      : chartRange === "1d"
+                        ? (selectedQuote?.sparkline ?? [])
+                        : []
                   }
                   prevClose={
-                    chartQuery.data?.prevClose ??
-                    selectedQuote?.prevClose ??
-                    null
+                    validChart?.prevClose ?? selectedQuote?.prevClose ?? null
                   }
                   currency={
-                    chartQuery.data?.currency ??
-                    selectedQuote?.currency ??
-                    "USD"
+                    validChart?.currency ?? selectedQuote?.currency ?? "USD"
                   }
                   range={chartRange}
                   color={toneColor(
@@ -2168,7 +2265,9 @@ export function MarketsWorkspace() {
                   )}
                   colorScheme={colorScheme}
                   loading={
-                    chartQuery.isPending && !selectedQuote?.sparkline?.length
+                    chartQuery.isFetching &&
+                    !validChart &&
+                    !(chartRange === "1d" && selectedQuote?.sparkline?.length)
                   }
                   error={
                     chartQuery.isError
@@ -2180,12 +2279,12 @@ export function MarketsWorkspace() {
                       activeSymbol.trim().toUpperCase(),
                     ) ?? null
                   }
-                  fiftyTwoWeekHigh={chartQuery.data?.fiftyTwoWeekHigh ?? null}
-                  fiftyTwoWeekLow={chartQuery.data?.fiftyTwoWeekLow ?? null}
+                  fiftyTwoWeekHigh={validChart?.fiftyTwoWeekHigh ?? null}
+                  fiftyTwoWeekLow={validChart?.fiftyTwoWeekLow ?? null}
                   benchmarkName={
                     canOverlayBench ? benchmarkInfo.name : undefined
                   }
-                  benchmarkPoints={benchChartQuery.data?.points}
+                  benchmarkPoints={validBenchChart?.points}
                   benchmarkLoading={showBenchmark && benchChartQuery.isFetching}
                   showBenchmark={showBenchmark && canOverlayBench}
                   onToggleBenchmark={
@@ -2352,21 +2451,25 @@ export function MarketsWorkspace() {
               <InteractivePriceChart
                 symbol={activeSymbol}
                 points={
-                  chartQuery.data?.points?.length
-                    ? chartQuery.data.points
-                    : (selectedQuote?.sparkline ?? [])
+                  validChart?.points?.length
+                    ? validChart.points
+                    : chartRange === "1d"
+                      ? (selectedQuote?.sparkline ?? [])
+                      : []
                 }
                 prevClose={
-                  chartQuery.data?.prevClose ?? selectedQuote?.prevClose ?? null
+                  validChart?.prevClose ?? selectedQuote?.prevClose ?? null
                 }
                 currency={
-                  chartQuery.data?.currency ?? selectedQuote?.currency ?? "USD"
+                  validChart?.currency ?? selectedQuote?.currency ?? "USD"
                 }
                 range={chartRange}
                 color={toneColor(trendTone(selectedQuote?.change, colorScheme))}
                 colorScheme={colorScheme}
                 loading={
-                  chartQuery.isPending && !selectedQuote?.sparkline?.length
+                  chartQuery.isFetching &&
+                  !validChart &&
+                  !(chartRange === "1d" && selectedQuote?.sparkline?.length)
                 }
                 error={
                   chartQuery.isError
@@ -2377,10 +2480,10 @@ export function MarketsWorkspace() {
                   liveExtremesBySymbol.get(activeSymbol.trim().toUpperCase()) ??
                   null
                 }
-                fiftyTwoWeekHigh={chartQuery.data?.fiftyTwoWeekHigh ?? null}
-                fiftyTwoWeekLow={chartQuery.data?.fiftyTwoWeekLow ?? null}
+                fiftyTwoWeekHigh={validChart?.fiftyTwoWeekHigh ?? null}
+                fiftyTwoWeekLow={validChart?.fiftyTwoWeekLow ?? null}
                 benchmarkName={canOverlayBench ? benchmarkInfo.name : undefined}
-                benchmarkPoints={benchChartQuery.data?.points}
+                benchmarkPoints={validBenchChart?.points}
                 benchmarkLoading={showBenchmark && benchChartQuery.isFetching}
                 showBenchmark={showBenchmark && canOverlayBench}
                 onToggleBenchmark={

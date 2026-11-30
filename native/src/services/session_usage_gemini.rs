@@ -41,6 +41,7 @@ struct GeminiTokens {
 }
 
 const LATENCY_BACKFILL_KEY: &str = "gemini:latency-backfill-v1";
+const EFFORT_BACKFILL_SETTING: &str = "gemini_effort_backfill_v1";
 
 /// Sync the Gemini usage data (from the JSON session logs)
 pub fn sync_gemini_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
@@ -56,6 +57,13 @@ pub fn sync_gemini_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
         deferred_files: 0,
         errors: vec![],
     };
+
+    if db.get_setting(EFFORT_BACKFILL_SETTING)?.is_none() {
+        let backfilled =
+            crate::services::session_usage_agy::backfill_agy_and_gemini_efforts(db, false)?;
+        result.imported += backfilled as u32;
+        db.set_setting(EFFORT_BACKFILL_SETTING, "1")?;
+    }
 
     if files.is_empty() {
         return Ok(result);
@@ -345,10 +353,17 @@ fn insert_gemini_session_entry_on_conn(
 
     // Merge the thoughts into the output (the thinking tokens are billed as output)
     let output_tokens = tokens.output + tokens.thoughts;
+    let (base_model, reasoning_effort) =
+        crate::services::session_usage_agy::split_model_and_effort(model);
+    let stored_model = if base_model.is_empty() {
+        model.to_string()
+    } else {
+        base_model
+    };
 
     let dedup_key = DedupKey {
         app_type: "gemini",
-        model,
+        model: &stored_model,
         input_tokens: tokens.input,
         output_tokens,
         cache_read_tokens: tokens.cached,
@@ -366,44 +381,57 @@ fn insert_gemini_session_entry_on_conn(
         cache_read_tokens: tokens.cached,
         cache_creation_tokens: 0,
         cache_creation_1h_tokens: 0,
-        model: Some(model.to_string()),
+        model: Some(stored_model.clone()),
         message_id: None,
     };
 
-    let pricing = pricing_cache.get_for_provider(conn, "_gemini_session", model);
+    let pricing = pricing_cache
+        .get_for_provider(conn, "_gemini_session", model)
+        .cloned()
+        .or_else(|| {
+            if stored_model != model {
+                pricing_cache
+                    .get_for_provider(conn, "_gemini_session", &stored_model)
+                    .cloned()
+            } else {
+                None
+            }
+        });
     let multiplier = Decimal::from(1);
-    let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) = match pricing
-    {
-        Some(p) => {
-            let cost = CostCalculator::calculate_for_app("gemini", &usage, p, multiplier);
-            (
-                cost.input_cost.to_string(),
-                cost.output_cost.to_string(),
-                cost.cache_read_cost.to_string(),
-                cost.cache_creation_cost.to_string(),
-                cost.total_cost.to_string(),
-            )
-        }
-        None => (
-            "0".to_string(),
-            "0".to_string(),
-            "0".to_string(),
-            "0".to_string(),
-            "0".to_string(),
-        ),
-    };
+    let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) =
+        match pricing.as_ref() {
+            Some(p) => {
+                let cost = CostCalculator::calculate_for_app("gemini", &usage, p, multiplier);
+                (
+                    cost.input_cost.to_string(),
+                    cost.output_cost.to_string(),
+                    cost.cache_read_cost.to_string(),
+                    cost.cache_creation_cost.to_string(),
+                    cost.total_cost.to_string(),
+                )
+            }
+            None => (
+                "0".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+            ),
+        };
 
     // Use an UPSERT: a new record is inserted, an existing one gets its tokens and cost updated (a full re-read of Gemini may carry updated values)
     conn.execute(
         "INSERT INTO proxy_request_logs (
-            request_id, provider_id, app_type, model, request_model,
+            request_id, provider_id, app_type, model, request_model, reasoning_effort,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
             provider_type, is_streaming, cost_multiplier, created_at, data_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
         ON CONFLICT(request_id) DO UPDATE SET
             model = excluded.model,
+            request_model = excluded.request_model,
+            reasoning_effort = excluded.reasoning_effort,
             input_tokens = excluded.input_tokens,
             output_tokens = excluded.output_tokens,
             cache_read_tokens = excluded.cache_read_tokens,
@@ -417,13 +445,15 @@ fn insert_gemini_session_entry_on_conn(
            OR output_tokens != excluded.output_tokens
            OR cache_read_tokens != excluded.cache_read_tokens
            OR model != excluded.model
+           OR COALESCE(reasoning_effort, '') != COALESCE(excluded.reasoning_effort, '')
            OR (excluded.latency_ms > 0 AND latency_ms != excluded.latency_ms)",
         rusqlite::params![
             request_id,
             "_gemini_session",   // provider_id
             "gemini",            // app_type
-            model,
-            model,               // request_model = model
+            stored_model,
+            model,               // request_model keeps raw requested model
+            reasoning_effort,
             tokens.input,
             output_tokens,
             tokens.cached,

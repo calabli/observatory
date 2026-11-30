@@ -42,6 +42,7 @@ export function loadView(): {
   app?: string;
   model?: string;
   provider?: string;
+  effort?: string;
   cyclePlanId?: string;
 } {
   try {
@@ -99,6 +100,7 @@ export function exportPage(rows: RequestLog[]) {
     "应用",
     "供应商",
     "模型",
+    "推理等级",
     "新增输入 Token",
     "输出 Token",
     "缓存读取 Token",
@@ -119,6 +121,7 @@ export function exportPage(rows: RequestLog[]) {
       r.appType,
       r.providerName,
       r.model,
+      r.reasoningEffort ?? "",
       getFreshInputTokens(r),
       r.outputTokens,
       r.cacheReadTokens,

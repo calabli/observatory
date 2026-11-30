@@ -227,7 +227,8 @@ function SubscriptionWorkspaceImpl() {
   const [sort, setSort] = useState<"start" | "name" | "price">("start");
   // Fall back to the full date range when precision is insufficient: count
   // the truncated dates as whole days.
-  const [dateOverride, setDateOverride] = useState<{
+  const [dateFallback, setDateFallback] = useState<{
+    scopeKey: string;
     startDate: string;
     endDate: string;
   } | null>(null);
@@ -286,14 +287,10 @@ function SubscriptionWorkspaceImpl() {
   // Keep the selected subscription as long as it is still in the list: not
   // yet active or disabled subscriptions can also show historical usage.
   useEffect(() => {
+    if (!records.isSuccess) return;
     if (selected && items.some((s) => s.id === selected)) return;
     setSelected(active[0]?.id ?? items[0]?.id ?? "");
-  }, [items, active, selected]);
-  // Switching subscription, cycle or stats mode invalidates the full date
-  // range override.
-  useEffect(() => {
-    setDateOverride(null);
-  }, [selected, offset, mode]);
+  }, [records.isSuccess, items, active, selected]);
   const computed = useMemo(() => {
     if (!item) return null;
     let period;
@@ -393,6 +390,24 @@ function SubscriptionWorkspaceImpl() {
     !!effectivePeriod &&
     effectivePeriod.start.getTime() >= Math.floor(now / 1000) * 1000;
   const queryPeriod = mode === "billing" ? billingPeriod : effectivePeriod;
+  const scopeKey = JSON.stringify([
+    item?.id,
+    item?.appType,
+    deviceScope,
+    mode,
+    mode === "days"
+      ? days
+      : [queryPeriod?.start.getTime(), queryPeriod?.end.getTime()],
+  ]);
+  // Check the owner before building any query, including the first render
+  // after a subscription switch or an automatic cycle rollover.
+  const dateOverride =
+    dateFallback?.scopeKey === scopeKey ? dateFallback : null;
+  useEffect(() => {
+    setDateFallback((current) =>
+      current?.scopeKey === scopeKey ? current : null,
+    );
+  }, [scopeKey]);
   const params = useMemo(() => {
     if (
       !item ||
@@ -441,19 +456,7 @@ function SubscriptionWorkspaceImpl() {
   // Ignore the moving "until now" bound when deciding whether a result is
   // safe to retain during a refresh. Changes to the actual scope clear it.
   const usageScopeKey = params
-    ? JSON.stringify([
-        item?.id,
-        item?.appType,
-        deviceScope,
-        mode,
-        mode === "days"
-          ? days
-          : [
-              queryPeriod?.start.getTime(),
-              queryPeriod?.end.getTime(),
-              dateOverride,
-            ],
-      ])
+    ? JSON.stringify([scopeKey, dateOverride?.startDate, dateOverride?.endDate])
     : null;
   const data = useQuery({
     queryKey: ["subscriptions", "usage", usageScopeKey, params],
@@ -560,15 +563,25 @@ function SubscriptionWorkspaceImpl() {
       .sort();
   }, [usageError]);
   function openNew() {
+    if (!records.isSuccess) return;
+    save.reset();
     setForm(blank());
     setFormError("");
   }
   function openEdit(s: Subscription) {
+    save.reset();
     setForm({ ...s, rule: { ...s.rule } });
     setFormError("");
   }
+  function closeForm() {
+    save.reset();
+    setFormError("");
+    setForm(null);
+  }
   function persist() {
-    if (!form) return;
+    if (!form || !records.isSuccess) return;
+    setFormError("");
+    save.reset();
     const f = { ...form, name: form.name.trim() };
     const interval = f.customIntervalDays ?? null;
     const wantsCustom = f.billing === "期";
@@ -586,8 +599,14 @@ function SubscriptionWorkspaceImpl() {
       );
       return;
     }
-    if (wantsCustom && (!interval || interval < 1 || interval > 366)) {
-      setFormError("自定义账期需要填写 1–366 之间的天数。");
+    if (
+      wantsCustom &&
+      (interval == null ||
+        !Number.isInteger(interval) ||
+        interval < 1 ||
+        interval > 366)
+    ) {
+      setFormError("自定义账期需要填写 1–366 之间的整数天数。");
       return;
     }
     // Omit the field when no custom billing period is selected, so the
@@ -606,6 +625,7 @@ function SubscriptionWorkspaceImpl() {
       : [...items, normalized];
     save.mutate(updated, {
       onSuccess: () => {
+        qc.setQueryData(["subscriptions"], updated);
         setSelected(f.id);
         setOffset(0);
         setForm(null);
@@ -613,19 +633,25 @@ function SubscriptionWorkspaceImpl() {
     });
   }
   function remove(s: Subscription) {
+    if (!records.isSuccess) return;
     if (window.confirm(`删除 ${s.name} 的订阅记录？本机用量不会被删除。`))
       save.mutate(items.filter((x) => x.id !== s.id));
   }
   /** Enable/disable straight from the list, without opening the form. */
   function toggleEnabled(s: Subscription) {
+    if (!records.isSuccess) return;
     save.mutate(
       items.map((x) => (x.id === s.id ? { ...x, enabled: !x.enabled } : x)),
     );
   }
-  const patch = (p: Partial<Subscription>) =>
+  const patch = (p: Partial<Subscription>) => {
+    setFormError("");
     setForm((v) => (v ? { ...v, ...p } : v));
-  const rule = (p: Partial<WeeklyRule>) =>
+  };
+  const rule = (p: Partial<WeeklyRule>) => {
+    setFormError("");
     setForm((v) => (v ? { ...v, rule: { ...v.rule, ...p } } : v));
+  };
   const shown = useMemo(
     () =>
       filterAndSort(items, new Set(active.map((s) => s.id)), {
@@ -669,7 +695,11 @@ function SubscriptionWorkspaceImpl() {
         >
           订阅管理 <span>{items.length}</span>
         </button>
-        <button className="button primary sp-add" onClick={openNew}>
+        <button
+          className="button primary sp-add"
+          disabled={!records.isSuccess}
+          onClick={openNew}
+        >
           <Plus size={14} />
           添加订阅
         </button>
@@ -678,21 +708,26 @@ function SubscriptionWorkspaceImpl() {
         <>
           {records.isLoading ? (
             <div className="empty">正在读取订阅…</div>
+          ) : records.isError ? (
+            <div className="empty">
+              <p>读取订阅失败，请重试后再添加或修改订阅。</p>
+              <button
+                className="button primary"
+                onClick={() => void records.refetch()}
+              >
+                重新读取
+              </button>
+            </div>
           ) : !selectable.length ? (
             <div className="empty">
               <CalendarClock size={24} />
-              <p>暂无生效中的订阅</p>
-              <button className="button primary" onClick={openNew}>
-                添加订阅
-              </button>
+              <p>暂无订阅记录</p>
               <button
-                className="text-button"
-                onClick={() => {
-                  setFilter("all");
-                  setTab("manage");
-                }}
+                className="button primary"
+                disabled={!records.isSuccess}
+                onClick={openNew}
               >
-                查看全部订阅
+                添加订阅
               </button>
             </div>
           ) : (
@@ -985,7 +1020,7 @@ function SubscriptionWorkspaceImpl() {
                     （含首尾两天）查询，结果可能包含原周期外的用量。{" "}
                     <button
                       className="text-button"
-                      onClick={() => setDateOverride(null)}
+                      onClick={() => setDateFallback(null)}
                     >
                       回到周期查询
                     </button>
@@ -1014,9 +1049,10 @@ function SubscriptionWorkspaceImpl() {
                                 Math.min(queryPeriod.end.getTime(), now) / 1000,
                               ) * 1000,
                             );
-                            setDateOverride(
-                              coveringLocalDates(queryPeriod.start, end),
-                            );
+                            setDateFallback({
+                              scopeKey,
+                              ...coveringLocalDates(queryPeriod.start, end),
+                            });
                           }}
                         >
                           改用完整日期范围查询
@@ -1309,7 +1345,11 @@ function SubscriptionWorkspaceImpl() {
               <h2>订阅管理</h2>
               <p>查看当前生效的订阅，维护计划、费用和有效期。</p>
             </div>
-            <button className="button" onClick={openNew}>
+            <button
+              className="button"
+              disabled={!records.isSuccess}
+              onClick={openNew}
+            >
               <Plus size={14} />
               添加订阅
             </button>
@@ -1417,187 +1457,202 @@ function SubscriptionWorkspaceImpl() {
       {form && (
         <UsageDialog
           title={items.some((s) => s.id === form.id) ? "编辑订阅" : "添加订阅"}
-          close={() => setForm(null)}
+          close={closeForm}
           wide
         >
-          <div className="sp-form">
-            <label>
-              订阅名称
-              <input
-                value={form.name}
-                maxLength={120}
-                onChange={(e) => patch({ name: e.target.value })}
-                placeholder="例如 Claude Max"
-              />
-            </label>
-            <label>
-              关联 Agent
-              <select
-                value={form.appType}
-                onChange={(e) => patch({ appType: e.target.value })}
-              >
-                {status.data?.sources.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              订阅金额
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={Number.isFinite(form.price) ? form.price : ""}
-                onChange={(e) => patch({ price: e.target.valueAsNumber })}
-              />
-            </label>
-            <label>
-              币种
-              <select
-                value={form.currency}
-                onChange={(e) => patch({ currency: e.target.value })}
-              >
-                {SUBSCRIPTION_CURRENCIES.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.code} · {c.label}
-                  </option>
-                ))}
-                {!SUBSCRIPTION_CURRENCIES.some(
-                  (c) => c.code === form.currency,
-                ) && <option value={form.currency}>{form.currency}</option>}
-              </select>
-            </label>
-            <label>
-              账期
-              <select
-                value={form.billing}
-                onChange={(e) =>
-                  patch({
-                    billing: e.target.value,
-                    // Clear the custom day count when switching back to a
-                    // fixed billing period, so no meaningless value is left.
-                    customIntervalDays:
-                      e.target.value === "期"
-                        ? (form.customIntervalDays ?? 30)
-                        : null,
-                  })
-                }
-              >
-                <option value="月">每月</option>
-                <option value="年">每年</option>
-                <option value="期">自定义</option>
-              </select>
-            </label>
-            {form.billing === "期" && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              persist();
+            }}
+          >
+            <div className="sp-form">
               <label>
-                账期天数
+                订阅名称
                 <input
-                  type="number"
-                  min={1}
-                  max={366}
-                  value={form.customIntervalDays ?? 30}
-                  onChange={(e) =>
-                    patch({ customIntervalDays: e.target.valueAsNumber })
-                  }
+                  value={form.name}
+                  maxLength={120}
+                  onChange={(e) => patch({ name: e.target.value })}
+                  placeholder="例如 Claude Max"
                 />
               </label>
+              <label>
+                关联 Agent
+                <select
+                  value={form.appType}
+                  onChange={(e) => patch({ appType: e.target.value })}
+                >
+                  {status.data?.sources.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                订阅金额
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={Number.isFinite(form.price) ? form.price : ""}
+                  onChange={(e) => patch({ price: e.target.valueAsNumber })}
+                />
+              </label>
+              <label>
+                币种
+                <select
+                  value={form.currency}
+                  onChange={(e) => patch({ currency: e.target.value })}
+                >
+                  {SUBSCRIPTION_CURRENCIES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.code} · {c.label}
+                    </option>
+                  ))}
+                  {!SUBSCRIPTION_CURRENCIES.some(
+                    (c) => c.code === form.currency,
+                  ) && <option value={form.currency}>{form.currency}</option>}
+                </select>
+              </label>
+              <label>
+                账期
+                <select
+                  value={form.billing}
+                  onChange={(e) =>
+                    patch({
+                      billing: e.target.value,
+                      // Clear the custom day count when switching back to a
+                      // fixed billing period, so no meaningless value is left.
+                      customIntervalDays:
+                        e.target.value === "期"
+                          ? (form.customIntervalDays ?? 30)
+                          : null,
+                    })
+                  }
+                >
+                  <option value="月">每月</option>
+                  <option value="年">每年</option>
+                  <option value="期">自定义</option>
+                </select>
+              </label>
+              {form.billing === "期" && (
+                <label>
+                  账期天数
+                  <input
+                    type="number"
+                    min={1}
+                    max={366}
+                    step={1}
+                    value={
+                      form.customIntervalDays != null &&
+                      Number.isFinite(form.customIntervalDays)
+                        ? form.customIntervalDays
+                        : ""
+                    }
+                    onChange={(e) =>
+                      patch({ customIntervalDays: e.target.valueAsNumber })
+                    }
+                  />
+                </label>
+              )}
+              <label>
+                状态
+                <select
+                  value={String(form.enabled)}
+                  onChange={(e) =>
+                    patch({ enabled: e.target.value === "true" })
+                  }
+                >
+                  <option value="true">启用</option>
+                  <option value="false">停用</option>
+                </select>
+              </label>
+              <label>
+                开始日期
+                <input
+                  type="date"
+                  value={form.startDate}
+                  onChange={(e) => patch({ startDate: e.target.value })}
+                />
+              </label>
+              <label>
+                结束日期（不含当日）
+                <input
+                  type="date"
+                  value={form.endDate}
+                  onChange={(e) => patch({ endDate: e.target.value })}
+                />
+              </label>
+              <label>
+                每周开始
+                <select
+                  value={form.rule.startDay}
+                  onChange={(e) => rule({ startDay: Number(e.target.value) })}
+                >
+                  {weekdays.map((day, i) => (
+                    <option key={day} value={i}>
+                      {day}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                开始时间
+                <ClockSelect
+                  label="开始时间"
+                  value={form.rule.startTime}
+                  onChange={(v) => rule({ startTime: v })}
+                />
+              </label>
+              <label>
+                每周结束
+                <select
+                  value={form.rule.endDay}
+                  onChange={(e) => rule({ endDay: Number(e.target.value) })}
+                >
+                  {weekdays.map((day, i) => (
+                    <option key={day} value={i}>
+                      {day}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                结束时间
+                <ClockSelect
+                  label="结束时间"
+                  value={form.rule.endTime}
+                  onChange={(v) => rule({ endTime: v })}
+                />
+              </label>
+            </div>
+            <p className="hint">
+              周期按本机时区计算。订阅日期和金额由你手动维护；不会自动查询账单或官方额度。
+            </p>
+            {formError && (
+              <p className="usage-error" role="alert">
+                {formError}
+              </p>
             )}
-            <label>
-              状态
-              <select
-                value={String(form.enabled)}
-                onChange={(e) => patch({ enabled: e.target.value === "true" })}
+            {save.error && (
+              <p className="usage-error" role="alert">
+                保存失败：{friendlyError(save.error)}
+              </p>
+            )}
+            <div className="sp-actions">
+              <button type="button" className="button" onClick={closeForm}>
+                取消
+              </button>
+              <button
+                type="submit"
+                className="button primary"
+                disabled={save.isPending || !status.data || !records.isSuccess}
               >
-                <option value="true">启用</option>
-                <option value="false">停用</option>
-              </select>
-            </label>
-            <label>
-              开始日期
-              <input
-                type="date"
-                value={form.startDate}
-                onChange={(e) => patch({ startDate: e.target.value })}
-              />
-            </label>
-            <label>
-              结束日期（不含当日）
-              <input
-                type="date"
-                value={form.endDate}
-                onChange={(e) => patch({ endDate: e.target.value })}
-              />
-            </label>
-            <label>
-              每周开始
-              <select
-                value={form.rule.startDay}
-                onChange={(e) => rule({ startDay: Number(e.target.value) })}
-              >
-                {weekdays.map((day, i) => (
-                  <option key={day} value={i}>
-                    {day}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              开始时间
-              <ClockSelect
-                label="开始时间"
-                value={form.rule.startTime}
-                onChange={(v) => rule({ startTime: v })}
-              />
-            </label>
-            <label>
-              每周结束
-              <select
-                value={form.rule.endDay}
-                onChange={(e) => rule({ endDay: Number(e.target.value) })}
-              >
-                {weekdays.map((day, i) => (
-                  <option key={day} value={i}>
-                    {day}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              结束时间
-              <ClockSelect
-                label="结束时间"
-                value={form.rule.endTime}
-                onChange={(v) => rule({ endTime: v })}
-              />
-            </label>
-          </div>
-          <p className="hint">
-            周期按本机时区计算。订阅日期和金额由你手动维护；不会自动查询账单或官方额度。
-          </p>
-          {formError && (
-            <p className="usage-error" role="alert">
-              {formError}
-            </p>
-          )}
-          {save.error && (
-            <p className="usage-error" role="alert">
-              保存失败：{friendlyError(save.error)}
-            </p>
-          )}
-          <div className="sp-actions">
-            <button className="button" onClick={() => setForm(null)}>
-              取消
-            </button>
-            <button
-              className="button primary"
-              disabled={save.isPending || !status.data}
-              onClick={persist}
-            >
-              保存
-            </button>
-          </div>
+                {save.isPending ? "保存中…" : "保存"}
+              </button>
+            </div>
+          </form>
         </UsageDialog>
       )}
     </div>

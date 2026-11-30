@@ -442,12 +442,16 @@ impl UsageBackend {
     fn dashboard_impl(db: &Arc<Database>, q: &Query, args: &Value) -> Result<Value, AppError> {
         let db = Self::query_selected_database(db, q)?;
         let f = &q.filters;
-        let (s, e, a, p, m) = (
+        let (s, e, a, p, m, ef) = (
             f.start_date,
             f.end_date,
             f.app_type.as_deref(),
             f.provider_name.as_deref(),
             f.model.as_deref(),
+            f.reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
         );
         // The epoch must be read before the read snapshot is opened, see `with_read_connection`.
         let epoch = db.write_epoch.load(std::sync::atomic::Ordering::Relaxed);
@@ -456,8 +460,10 @@ impl UsageBackend {
             return Ok(hit);
         }
         let value = db.with_read_connection(|conn| {
-            let summary = Database::usage_summary_impl(conn, s, e, a, p, m, false)?;
-            let first_date = Database::first_usage_date_on_conn(conn, a, p, m)?;
+            let summary =
+                Database::usage_summary_with_effort_impl(conn, s, e, a, p, m, ef, false)?;
+            let first_date =
+                Database::first_usage_date_with_effort_on_conn(conn, a, p, m, ef)?;
             let trend_start = s.or_else(|| {
                 first_date
                     .as_deref()
@@ -466,19 +472,23 @@ impl UsageBackend {
                     .and_then(|day| chrono::Local.from_local_datetime(&day).earliest())
                     .map(|time| time.timestamp())
             });
-            let trends = Database::daily_trends_impl(
+            let trends = Database::daily_trends_with_effort_impl(
                 conn,
                 trend_start,
                 Some(e.unwrap_or_else(|| chrono::Utc::now().timestamp())),
                 a,
                 p,
                 m,
+                ef,
                 false,
             )?;
-            let providers = Database::provider_stats_impl(conn, s, e, a, p, m, true)?;
-            let models = Database::model_stats_impl(conn, s, e, a, p, m, true)?;
+            let providers =
+                Database::provider_stats_with_effort_impl(conn, s, e, a, p, m, ef, true)?;
+            let models = Database::model_stats_with_effort_impl(conn, s, e, a, p, m, ef, true)?;
             let model_providers =
-                Database::model_provider_stats_impl(conn, s, e, a, p, m, true)?;
+                Database::model_provider_stats_with_effort_impl(conn, s, e, a, p, m, ef, true)?;
+            let model_efforts =
+                Database::model_effort_stats_impl(conn, s, e, a, p, m, ef, true)?;
             let mut count_cache = db
                 .log_count_cache
                 .lock()
@@ -493,13 +503,14 @@ impl UsageBackend {
             )?;
             drop(count_cache);
             logs.page = q.page.max(1);
-            let by_app = Database::usage_summary_by_app_on_conn(conn, s, e, p, m)?;
-            // The dropdown only needs the names and is not affected by the provider/model filters. Without those
-            // two filters the statistics above and the dropdown use the same conditions, so the names are taken
+            let by_app =
+                Database::usage_summary_by_app_with_effort_on_conn(conn, s, e, p, m, ef)?;
+            // The dropdown only needs the names and is not affected by the provider/model/effort filters. Without those
+            // filters the statistics above and the dropdown use the same conditions, so the names are taken
             // directly, saving two scans; only when a filter is present is a separate (lighter, without the
             // median) variant computed.
             let (option_models, option_providers): (Vec<String>, std::collections::BTreeSet<String>) =
-                if p.is_none() && m.is_none() {
+                if p.is_none() && m.is_none() && ef.is_none() {
                     (
                         models.iter().map(|row| row.model.clone()).collect(),
                         providers.iter().map(|row| row.provider_name.clone()).collect(),
@@ -516,8 +527,9 @@ impl UsageBackend {
                             .collect(),
                     )
                 };
+            let option_efforts = Database::effort_options_on_conn(conn, s, e, a)?;
             Ok::<_, AppError>(
-                json!({"summary":summary,"trends":trends,"providers":providers,"models":models,"modelProviders":model_providers,"logs":logs,"byApp":by_app,"firstDate":first_date,"options":{"models":option_models,"providers":option_providers}}),
+                json!({"summary":summary,"trends":trends,"providers":providers,"models":models,"modelProviders":model_providers,"modelEfforts":model_efforts,"logs":logs,"byApp":by_app,"firstDate":first_date,"options":{"models":option_models,"providers":option_providers,"efforts":option_efforts}}),
             )
         })?;
         store_result(key, &value);
@@ -710,16 +722,22 @@ impl UsageBackend {
                     let a = f.app_type.as_deref();
                     let p = f.provider_name.as_deref();
                     let m = f.model.as_deref();
+                    let ef = f
+                        .reasoning_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
                     let summaries = target_db.with_read_connection(|conn| {
                         let mut out = Vec::with_capacity(windows.len());
                         for w in &windows {
-                            let summary = Database::usage_summary_impl(
+                            let summary = Database::usage_summary_with_effort_impl(
                                 conn,
                                 Some(w.start_date),
                                 Some(w.end_date),
                                 a,
                                 p,
                                 m,
+                                ef,
                                 false,
                             )?;
                             out.push(summary);
@@ -1233,6 +1251,10 @@ impl UsageBackend {
                     .get("repairProviders")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
+                let repair_efforts = args
+                    .get("repairEfforts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let recalculate_costs = args
                     .get("recalculateCosts")
                     .and_then(Value::as_bool)
@@ -1248,6 +1270,11 @@ impl UsageBackend {
                     let mut codex_count = 0usize;
                     let mut kimi_count = 0usize;
                     let mut mcode_count = 0usize;
+                    let mut claude_efforts = 0usize;
+                    let mut codex_efforts = 0usize;
+                    let mut opencode_efforts = 0usize;
+                    let mut pi_efforts = 0usize;
+                    let mut agy_efforts = 0usize;
 
                     if repair_providers {
                         match crate::services::session_usage_opencode::backfill_opencode_providers(
@@ -1296,6 +1323,35 @@ impl UsageBackend {
                         }
                     }
 
+                    if repair_efforts {
+                        match session_usage::backfill_claude_efforts(db, preview) {
+                            Ok(count) => claude_efforts = count,
+                            Err(e) => warnings.push(format!("Claude 等级: {e}")),
+                        }
+                        match crate::services::session_usage_codex::backfill_codex_efforts(
+                            db, preview,
+                        ) {
+                            Ok(count) => codex_efforts = count,
+                            Err(e) => warnings.push(format!("Codex 等级: {e}")),
+                        }
+                        match crate::services::session_usage_opencode::backfill_opencode_efforts(
+                            db, preview,
+                        ) {
+                            Ok(count) => opencode_efforts = count,
+                            Err(e) => warnings.push(format!("OpenCode 等级: {e}")),
+                        }
+                        match crate::services::session_usage_pi::backfill_pi_efforts(db, preview) {
+                            Ok(count) => pi_efforts = count,
+                            Err(e) => warnings.push(format!("Pi 等级: {e}")),
+                        }
+                        match crate::services::session_usage_agy::backfill_agy_and_gemini_efforts(
+                            db, preview,
+                        ) {
+                            Ok(count) => agy_efforts = count,
+                            Err(e) => warnings.push(format!("Antigravity/Gemini 等级: {e}")),
+                        }
+                    }
+
                     let costs = if recalculate_costs {
                         db.recalculate_usage_costs_detailed(
                             None,
@@ -1309,14 +1365,22 @@ impl UsageBackend {
                     };
 
                     let provider_total = opencode_count + codex_count + kimi_count + mcode_count;
-                    if !preview && (provider_total > 0 || costs.total > 0) {
+                    let effort_total =
+                        claude_efforts + codex_efforts + opencode_efforts + pi_efforts + agy_efforts;
+                    if !preview && (provider_total > 0 || effort_total > 0 || costs.total > 0) {
                         log::info!(
-                            "[HISTORY-REPAIR] 已修复历史数据: 回刷平台 {} 条 (opencode={}, codex={}, kimi={}, mcode={}), 重算费用 {} 条 (明细={}, 日汇总={})",
+                            "[HISTORY-REPAIR] 已修复历史数据: 回刷平台 {} 条 (opencode={}, codex={}, kimi={}, mcode={}), 补齐等级 {} 条 (claude={}, codex={}, opencode={}, pi={}, agy={}), 重算费用 {} 条 (明细={}, 日汇总={})",
                             provider_total,
                             opencode_count,
                             codex_count,
                             kimi_count,
                             mcode_count,
+                            effort_total,
+                            claude_efforts,
+                            codex_efforts,
+                            opencode_efforts,
+                            pi_efforts,
+                            agy_efforts,
                             costs.total,
                             costs.detail_rows,
                             costs.rollup_rows
@@ -1331,6 +1395,14 @@ impl UsageBackend {
                             "codex": codex_count,
                             "kimi": kimi_count,
                             "mcode": mcode_count,
+                        },
+                        "efforts": {
+                            "total": effort_total,
+                            "claude": claude_efforts,
+                            "codex": codex_efforts,
+                            "opencode": opencode_efforts,
+                            "pi": pi_efforts,
+                            "agy": agy_efforts,
                         },
                         "costs": costs,
                         "warnings": warnings,

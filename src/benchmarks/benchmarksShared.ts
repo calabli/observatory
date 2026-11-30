@@ -503,13 +503,47 @@ export function baseModelSlug(slug: string): string {
   return parts.join("-");
 }
 
+export type LocalUsageSource = ModelStats & {
+  reasoningEffort?: string | null;
+};
+
+export function mapLocalEffortToTier(
+  effort?: string | null,
+): ModelTierKey | null {
+  const key = effort?.trim().toLowerCase();
+  if (!key) return null;
+  switch (key) {
+    case "max":
+    case "ultra":
+      return "max";
+    case "xhigh":
+      return "xhigh";
+    case "high":
+      return "high";
+    case "medium":
+      return "medium";
+    case "low":
+      return "low";
+    case "minimal":
+      return "minimal";
+    case "adaptive":
+      return "adaptive";
+    case "reasoning":
+      return "reasoning";
+    case "none":
+      return "non-reasoning";
+    default:
+      return null;
+  }
+}
+
 /**
- * Match local usage `ModelStats` rows to the best corresponding `BenchmarkModel`
- * so users can compare benchmark scores/speeds against their real local measurements.
+ * Match local usage `ModelStats` or `ModelEffortStats` rows to the best corresponding
+ * `BenchmarkModel` so users can compare benchmark scores/speeds against their real local measurements.
  */
 export function matchLocalUsage(
   benchmarks: BenchmarkModel[],
-  localModels: ModelStats[],
+  localModels: LocalUsageSource[],
 ): Map<string, LocalModelMatch> {
   const result = new Map<string, LocalModelMatch>();
   if (benchmarks.length === 0 || localModels.length === 0) return result;
@@ -547,6 +581,29 @@ export function matchLocalUsage(
     })[0];
   };
 
+  const pickForEffort = (
+    candidates: BenchmarkModel[],
+    effort?: string | null,
+  ): BenchmarkModel => {
+    const rawEffort = effort?.trim().toLowerCase();
+    const mappedTier = mapLocalEffortToTier(effort);
+    if (rawEffort) {
+      const exactRawHits = candidates.filter(
+        (bm) =>
+          bm.name.toLowerCase().includes(`(${rawEffort}`) ||
+          bm.slug.toLowerCase().endsWith(`-${rawEffort}`),
+      );
+      if (exactRawHits.length > 0) return pickBest(exactRawHits);
+    }
+    if (mappedTier) {
+      const tierHits = candidates.filter(
+        (bm) => parseModelVariant(bm).tierKey === mappedTier,
+      );
+      if (tierHits.length > 0) return pickBest(tierHits);
+    }
+    return pickBest(candidates);
+  };
+
   for (const local of localModels) {
     if (!local.model || local.requestCount <= 0) continue;
     const norm = normalizeModelSlug(local.model);
@@ -555,10 +612,13 @@ export function matchLocalUsage(
 
     let matched: BenchmarkModel | undefined;
     const exactHit = exactSlug.get(norm);
-    if (exactHit && exactHit.length > 0) {
+    const hasExplicitEffort = Boolean(local.reasoningEffort?.trim());
+    if (!hasExplicitEffort && exactHit && exactHit.length > 0) {
       matched = pickBest(exactHit);
     } else if (base && baseSlug.has(base)) {
-      matched = pickBest(baseSlug.get(base)!);
+      matched = pickForEffort(baseSlug.get(base)!, local.reasoningEffort);
+    } else if (exactHit && exactHit.length > 0) {
+      matched = pickForEffort(exactHit, local.reasoningEffort);
     } else if (base && base.length >= 6) {
       // Prefix fallback for minor variant suffixes (e.g. "claude-sonnet-4-5" vs "claude-sonnet-4-5-thinking")
       const prefixHits = benchmarks.filter((bm) => {
@@ -570,12 +630,15 @@ export function matchLocalUsage(
         );
       });
       if (prefixHits.length > 0) {
-        matched = pickBest(prefixHits);
+        matched = pickForEffort(prefixHits, local.reasoningEffort);
       }
     }
 
     if (!matched) continue;
 
+    const label = local.reasoningEffort?.trim()
+      ? `${local.model} (${local.reasoningEffort.trim()})`
+      : local.model;
     const cost = Number.parseFloat(local.totalCost) || 0;
     const speedInfo = localModelSpeed(local);
     const prev = result.get(matched.id);
@@ -588,7 +651,7 @@ export function matchLocalUsage(
         localSpeedEstimated: speedInfo.estimated,
         localTtftS:
           speedInfo.firstTokenMs != null ? speedInfo.firstTokenMs / 1000 : null,
-        matchedLocalNames: [local.model],
+        matchedLocalNames: [label],
       });
     } else {
       const totalReq = prev.requests + local.requestCount;
@@ -609,6 +672,9 @@ export function matchLocalUsage(
       const nextTtft =
         prev.localTtftS ??
         (speedInfo.firstTokenMs != null ? speedInfo.firstTokenMs / 1000 : null);
+      const nextNames = prev.matchedLocalNames.includes(label)
+        ? prev.matchedLocalNames
+        : [...prev.matchedLocalNames, label];
       result.set(matched.id, {
         requests: totalReq,
         totalTokens: prev.totalTokens + local.totalTokens,
@@ -616,7 +682,7 @@ export function matchLocalUsage(
         localSpeedTps: nextSpeed,
         localSpeedEstimated: nextEst,
         localTtftS: nextTtft,
-        matchedLocalNames: [...prev.matchedLocalNames, local.model],
+        matchedLocalNames: nextNames,
       });
     }
   }
@@ -750,7 +816,10 @@ export function findBestCompareModelIds(
     valid[0].value,
   );
   const eps = 1e-9;
-  return new Set(
-    valid.filter((x) => Math.abs(x.value - best) <= eps).map((x) => x.id),
-  );
+  const winners = valid
+    .filter((x) => Math.abs(x.value - best) <= eps)
+    .map((x) => x.id);
+  // Don't highlight every column when all compared models tie on the same value.
+  if (winners.length === valid.length) return new Set();
+  return new Set(winners);
 }

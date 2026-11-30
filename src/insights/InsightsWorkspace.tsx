@@ -1,4 +1,8 @@
-import { type LanStatus, type SourceStatus } from "../usage/types";
+import {
+  type LanStatus,
+  type NativeStatus,
+  type SourceStatus,
+} from "../usage/types";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -24,6 +28,7 @@ import {
   FileText,
   FolderGit2,
   Layers3,
+  RefreshCw,
   Search,
   X,
 } from "lucide-react";
@@ -53,8 +58,12 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
   const [budget, setBudget] = useState<number>(() =>
     readNumberStorage(BUDGET_KEY, 180),
   );
+  const [budgetDraft, setBudgetDraft] = useState<string>(() => String(budget));
   const [dailyBudget, setDailyBudget] = useState<number>(() =>
     readNumberStorage(DAILY_BUDGET_KEY, 10),
+  );
+  const [dailyBudgetDraft, setDailyBudgetDraft] = useState<string>(() =>
+    String(dailyBudget),
   );
   const [sessionQuery, setSessionQuery] = useState("");
   const [sessionSort, setSessionSort] = useState<SessionSort>("cost");
@@ -101,9 +110,20 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
     void qc.invalidateQueries({ queryKey: ["usage", "insights"] });
   }, [scanRevision.data?.epoch, qc, syncDayKey]);
 
+  const statusQuery = useQuery({
+    queryKey: ["usage", "status"],
+    queryFn: () => usageCall<NativeStatus>("status"),
+    enabled: sources.length === 0,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const resolvedSources = useMemo(
+    () => (sources.length > 0 ? sources : (statusQuery.data?.sources ?? [])),
+    [sources, statusQuery.data?.sources],
+  );
   const visibleSources = useMemo(
-    () => sources.filter((s) => s.id !== "claude-desktop"),
-    [sources],
+    () => resolvedSources.filter((s) => s.id !== "claude-desktop"),
+    [resolvedSources],
   );
   const sourceName = useMemo(
     () => new Map(visibleSources.map((s) => [s.id, s.name])),
@@ -134,6 +154,25 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
     }
   };
 
+  const handleBudgetChange = (raw: string) => {
+    setBudgetDraft(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) updateBudget(parsed);
+  };
+
+  const commitBudgetDraft = () => {
+    const trimmed = budgetDraft.trim();
+    const parsed = Number(trimmed);
+    if (trimmed && Number.isFinite(parsed) && parsed > 0) {
+      updateBudget(parsed);
+      setBudgetDraft(String(parsed));
+    } else {
+      setBudgetDraft(String(budget));
+    }
+  };
+
   const updateDailyBudget = (next: number) => {
     if (!Number.isFinite(next) || next <= 0) return;
     setDailyBudget(next);
@@ -141,6 +180,25 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
       localStorage.setItem(DAILY_BUDGET_KEY, String(next));
     } catch {
       // ignore storage errors
+    }
+  };
+
+  const handleDailyBudgetChange = (raw: string) => {
+    setDailyBudgetDraft(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) updateDailyBudget(parsed);
+  };
+
+  const commitDailyBudgetDraft = () => {
+    const trimmed = dailyBudgetDraft.trim();
+    const parsed = Number(trimmed);
+    if (trimmed && Number.isFinite(parsed) && parsed > 0) {
+      updateDailyBudget(parsed);
+      setDailyBudgetDraft(String(parsed));
+    } else {
+      setDailyBudgetDraft(String(dailyBudget));
     }
   };
 
@@ -343,7 +401,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
             type="button"
             className="insights-export-btn"
             onClick={() => {
-              if (!data) return;
+              if (!data || query.isFetching || query.isPlaceholderData) return;
               const appLabel = app ? (sourceName.get(app) ?? app) : "全部应用";
               const deviceLabel = effectiveMultiDevice
                 ? `多设备 (${enabledPeers.length + 1})`
@@ -357,7 +415,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
                 dailyBudget,
               });
             }}
-            disabled={!data}
+            disabled={!data || query.isFetching || query.isPlaceholderData}
           >
             <FileText size={13} />
             <span>导出报告</span>
@@ -365,7 +423,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
         </div>
       </div>
 
-      {query.isPending && (
+      {query.isPending && !data && (
         <p className="insights-empty" role="status">
           正在加载当前范围的洞察数据…
         </p>
@@ -379,668 +437,714 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
       )}
 
       {query.isError && (
-        <div className="insights-card">
+        <div className="insights-card" role="alert">
           <div className="insights-empty">
-            读取洞察数据失败：{String(query.error)}
+            <div>读取洞察数据失败：{String(query.error)}</div>
+            <button
+              type="button"
+              className="insights-copy-btn"
+              onClick={() => void query.refetch()}
+              style={{ marginTop: 10 }}
+            >
+              <RefreshCw size={13} />
+              <span>重试</span>
+            </button>
           </div>
         </div>
       )}
 
-      {/* Row 1: 3 Hero KPI Cards */}
-      <section className="insights-kpi-grid">
-        {/* 1. Cache Savings */}
-        <div className="insights-card">
-          <div className="insights-card-head">
-            <div>
-              <div className="insights-card-sub">缓存省钱金库</div>
-              <div className="insights-kpi-value">
-                <span
-                  className="insights-kpi-num"
-                  style={{ color: "var(--accent-green)" }}
-                >
-                  {fmtUsd(cs?.savedUsd ?? 0)}
+      {data && (
+        <>
+          {/* Row 1: 3 Hero KPI Cards */}
+          <section className="insights-kpi-grid">
+            {/* 1. Cache Savings */}
+            <div className="insights-card">
+              <div className="insights-card-head">
+                <div>
+                  <div className="insights-card-sub">缓存省钱金库</div>
+                  <div className="insights-kpi-value">
+                    <span
+                      className="insights-kpi-num"
+                      style={{ color: "var(--accent-green)" }}
+                    >
+                      {fmtUsd(cs?.savedUsd ?? 0)}
+                    </span>
+                    <span className="insights-badge neutral">-{savedPct}%</span>
+                  </div>
+                </div>
+                <span className="insights-badge good">
+                  命中率 {((cs?.cacheHitRate ?? 0) * 100).toFixed(1)}%
                 </span>
-                <span className="insights-badge neutral">-{savedPct}%</span>
               </div>
-            </div>
-            <span className="insights-badge good">
-              命中率 {((cs?.cacheHitRate ?? 0) * 100).toFixed(1)}%
-            </span>
-          </div>
-          <div className="insights-bar-track">
-            <div
-              style={{
-                width: `${fullCost > 0 ? ((cs?.actualCostUsd ?? 0) / fullCost) * 100 : 0}%`,
-                background: "var(--accent-violet)",
-              }}
-            />
-            <div
-              style={{
-                width: `${fullCost > 0 ? ((cs?.savedUsd ?? 0) / fullCost) * 100 : 0}%`,
-                background: "var(--accent-green)",
-              }}
-            />
-          </div>
-          <div className="insights-meta-row">
-            <span>
-              <span
-                className="insights-dot"
-                style={{ background: "var(--accent-violet)" }}
-              />
-              实付 <strong>{fmtUsd(cs?.actualCostUsd ?? 0)}</strong>
-            </span>
-            <span>
-              <span
-                className="insights-dot"
-                style={{ background: "var(--accent-green)" }}
-              />
-              若无缓存 <strong>{fmtUsd(fullCost)}</strong>
-            </span>
-          </div>
-        </div>
-
-        {/* 2. Context Size & Request Efficiency */}
-        <div className="insights-card">
-          <div className="insights-card-head">
-            <div>
-              <div className="insights-card-sub">平均单次上下文体积</div>
-              <div className="insights-kpi-value">
-                <span
-                  className="insights-kpi-num"
-                  style={{ color: "var(--accent-cyan)" }}
-                >
-                  {fmtTokens(cs?.avgContextTokens ?? 0)}
-                </span>
-                <span className="insights-card-sub">tokens / 次</span>
-              </div>
-            </div>
-            <span className="insights-badge neutral">
-              {(cs?.totalRequests ?? 0).toLocaleString()} 次请求
-            </span>
-          </div>
-          <div className="insights-bar-track">
-            <div
-              style={{
-                width: `${Math.min(100, ((cs?.avgContextTokens ?? 0) / 128_000) * 100)}%`,
-                background:
-                  (cs?.avgContextTokens ?? 0) > 80_000
-                    ? "var(--accent-orange)"
-                    : "var(--accent-cyan)",
-              }}
-            />
-          </div>
-          <div className="insights-meta-row">
-            <span>
-              单次均价{" "}
-              <strong>
-                {cs && cs.totalRequests > 0
-                  ? `$${(cs.actualCostUsd / cs.totalRequests).toFixed(4)}`
-                  : "—"}
-              </strong>
-            </span>
-            <span>
-              缓存读取费 <strong>{fmtUsd(cs?.cacheReadCostUsd ?? 0)}</strong>
-            </span>
-          </div>
-        </div>
-
-        {/* 3. Burn Rate & 30d Forecast */}
-        <div className="insights-card">
-          <div className="insights-card-head">
-            <div>
-              <div className="insights-card-sub">
-                30 天预测 · 月预算 $
-                <input
-                  type="number"
-                  min={10}
-                  step={10}
-                  className="insights-budget-input"
-                  value={budget}
-                  onChange={(e) => updateBudget(Number(e.target.value))}
-                  aria-label="月度预算美元"
-                />{" "}
-                · 日预算 $
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  className="insights-budget-input compact"
-                  value={dailyBudget}
-                  onChange={(e) => updateDailyBudget(Number(e.target.value))}
-                  aria-label="每日预算美元"
+              <div className="insights-bar-track">
+                <div
+                  style={{
+                    width: `${fullCost > 0 ? ((cs?.actualCostUsd ?? 0) / fullCost) * 100 : 0}%`,
+                    background: "var(--accent-violet)",
+                  }}
+                />
+                <div
+                  style={{
+                    width: `${fullCost > 0 ? ((cs?.savedUsd ?? 0) / fullCost) * 100 : 0}%`,
+                    background: "var(--accent-green)",
+                  }}
                 />
               </div>
-              <div className="insights-kpi-value">
-                <span className="insights-kpi-num">
-                  {fmtUsd(fc?.projected30dUsd ?? 0)}
-                </span>
-                {fc?.deltaPct != null && (
+              <div className="insights-meta-row">
+                <span>
                   <span
-                    className={`insights-badge ${fc.deltaPct > 15 ? "warn" : "good"}`}
-                  >
-                    较上期 {fc.deltaPct >= 0 ? "+" : ""}
-                    {fc.deltaPct.toFixed(1)}%
-                  </span>
-                )}
+                    className="insights-dot"
+                    style={{ background: "var(--accent-violet)" }}
+                  />
+                  实付 <strong>{fmtUsd(cs?.actualCostUsd ?? 0)}</strong>
+                </span>
+                <span>
+                  <span
+                    className="insights-dot"
+                    style={{ background: "var(--accent-green)" }}
+                  />
+                  若无缓存 <strong>{fmtUsd(fullCost)}</strong>
+                </span>
               </div>
             </div>
-            <span
-              className={`insights-badge ${overBudget ? "danger" : "good"}`}
-            >
-              {overBudget ? "预计超预算" : "预算内"}
-            </span>
-          </div>
-          <ForecastSparkline
-            dailyCosts={fc?.dailyCosts ?? []}
-            projected={fc?.projected30dUsd ?? 0}
-            budget={budget}
-            onHover={showTip}
-            onLeave={() => setTip(null)}
-          />
-          <div className="insights-meta-row">
-            <span>
-              有效 {Math.max(1, Math.round(fc?.elapsedDays ?? 1))} 天 · 日均{" "}
-              <strong>{fmtUsd(fc?.dailyAvgUsd ?? 0)}/天</strong>
-            </span>
-            <span>
-              {overBudget ? "预计超出 " : "距预算余 "}
-              <strong>
-                {fmtUsd(Math.abs(budget - (fc?.projected30dUsd ?? 0)))}
-              </strong>
-            </span>
-          </div>
-        </div>
-      </section>
 
-      {/* Active Subscription ROI (only shown when active subscriptions exist) */}
-      {(data?.subscriptions?.length ?? 0) > 0 && (
-        <section className="insights-card">
-          <div className="insights-card-head">
-            <div>
-              <h2 className="insights-card-title">订阅回本仪</h2>
-              <p className="insights-card-sub">
-                对比订阅账单价与等效 API
-                牌价（非美元币种保留原币种，不做估算汇率换算）
-              </p>
-            </div>
-            <span className="insights-badge neutral">
-              {data!.subscriptions.length} 个生效订阅
-            </span>
-          </div>
-          <div className="insights-roi-grid">
-            {data!.subscriptions.map((sub) => {
-              const roi = sub.usdRoiMultiple;
-              const pct =
-                roi != null
-                  ? Math.min(100, Math.max(4, (roi / Math.max(roi, 2)) * 100))
-                  : 0;
-              const markerPct =
-                roi != null ? Math.min(95, (1 / Math.max(roi, 2)) * 100) : 0;
-              return (
-                <div key={sub.id} className="insights-roi-item">
-                  <div className="insights-card-head">
-                    <span className="insights-roi-title">
-                      <AppGlyph app={sub.appType} />
-                      <span>{sub.name}</span>
+            {/* 2. Context Size & Request Efficiency */}
+            <div className="insights-card">
+              <div className="insights-card-head">
+                <div>
+                  <div className="insights-card-sub">平均单次上下文体积</div>
+                  <div className="insights-kpi-value">
+                    <span
+                      className="insights-kpi-num"
+                      style={{ color: "var(--accent-cyan)" }}
+                    >
+                      {fmtTokens(cs?.avgContextTokens ?? 0)}
                     </span>
-                    {roi != null ? (
+                    <span className="insights-card-sub">tokens / 次</span>
+                  </div>
+                </div>
+                <span className="insights-badge neutral">
+                  {(cs?.totalRequests ?? 0).toLocaleString()} 次请求
+                </span>
+              </div>
+              <div className="insights-bar-track">
+                <div
+                  style={{
+                    width: `${Math.min(100, ((cs?.avgContextTokens ?? 0) / 128_000) * 100)}%`,
+                    background:
+                      (cs?.avgContextTokens ?? 0) > 80_000
+                        ? "var(--accent-orange)"
+                        : "var(--accent-cyan)",
+                  }}
+                />
+              </div>
+              <div className="insights-meta-row">
+                <span>
+                  单次均价{" "}
+                  <strong>
+                    {cs && cs.totalRequests > 0
+                      ? `$${(cs.actualCostUsd / cs.totalRequests).toFixed(4)}`
+                      : "—"}
+                  </strong>
+                </span>
+                <span>
+                  缓存读取费{" "}
+                  <strong>{fmtUsd(cs?.cacheReadCostUsd ?? 0)}</strong>
+                </span>
+              </div>
+            </div>
+
+            {/* 3. Burn Rate & 30d Forecast */}
+            <div className="insights-card">
+              <div className="insights-card-head">
+                <div>
+                  <div className="insights-card-sub">
+                    30 天预测 · 月预算 $
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      className="insights-budget-input"
+                      value={budgetDraft}
+                      onChange={(e) => handleBudgetChange(e.target.value)}
+                      onBlur={commitBudgetDraft}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          commitBudgetDraft();
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      aria-label="月度预算美元"
+                    />{" "}
+                    · 日预算 $
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      className="insights-budget-input compact"
+                      value={dailyBudgetDraft}
+                      onChange={(e) => handleDailyBudgetChange(e.target.value)}
+                      onBlur={commitDailyBudgetDraft}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          commitDailyBudgetDraft();
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      aria-label="每日预算美元"
+                    />
+                  </div>
+                  <div className="insights-kpi-value">
+                    <span className="insights-kpi-num">
+                      {fmtUsd(fc?.projected30dUsd ?? 0)}
+                    </span>
+                    {fc?.deltaPct != null && (
                       <span
-                        className={`insights-badge ${roi >= 1 ? "good" : "warn"}`}
+                        className={`insights-badge ${fc.deltaPct > 15 ? "warn" : "good"}`}
                       >
-                        {roi.toFixed(1)}× {roi >= 1 ? "已回本" : "未回本"}
-                      </span>
-                    ) : (
-                      <span className="insights-badge neutral">
-                        {formatSubscriptionPrice(
-                          sub.price,
-                          sub.currency,
-                          sub.billing,
-                          sub.customIntervalDays,
-                        )}
+                        较上期 {fc.deltaPct >= 0 ? "+" : ""}
+                        {fc.deltaPct.toFixed(1)}%
                       </span>
                     )}
                   </div>
-                  {roi != null && (
-                    <div className="insights-roi-track">
-                      <div
-                        className="insights-roi-fill"
-                        style={{ width: `${pct}%` }}
-                      />
-                      <div
-                        className="insights-roi-marker"
-                        style={{ left: `${markerPct}%` }}
-                        title="回本线 (1.0×)"
-                      />
-                    </div>
-                  )}
-                  <div className="insights-meta-row">
-                    <span>
-                      本范围等效 <strong>{fmtUsd(sub.rangeApiCostUsd)}</strong>
-                    </span>
-                    <span>
-                      本周期 <strong>{fmtUsd(sub.cycleApiCostUsd)}</strong> (
-                      {sub.cycleRequests} 次)
-                    </span>
-                  </div>
                 </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* Row 2: 7x24 Coding Rhythm Matrix */}
-      <section className="insights-card">
-        <div className="insights-card-head">
-          <div>
-            <h2 className="insights-card-title">7×24 编程节律矩阵</h2>
-            <p className="insights-card-sub">
-              按本地星期与小时透视活跃高峰，切换到「输出速度」可对比不同时段的模型响应快慢
-            </p>
-          </div>
-          <div className="insights-pill-group subtle">
-            {(
-              [
-                ["cost", "费用"],
-                ["requests", "请求数"],
-                ["speed", "输出速度"],
-              ] as const
-            ).map(([m, label]) => (
-              <button
-                key={m}
-                type="button"
-                className={`insights-pill-btn${heatMode === m ? " active" : ""}`}
-                onClick={() => setHeatMode(m)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="insights-heat-scroll">
-          <div className="insights-heat-grid">
-            <div />
-            {Array.from({ length: 24 }, (_, h) => (
-              <div key={h} className="insights-heat-axis">
-                {h % 3 === 0 ? String(h).padStart(2, "0") : ""}
-              </div>
-            ))}
-            {WEEKDAYS.map((dayLabel, d) => (
-              <div key={dayLabel} style={{ display: "contents" }}>
-                <div className="insights-heat-day">{dayLabel}</div>
-                {Array.from({ length: 24 }, (_, h) => {
-                  const cell = heatLookup.map.get(`${d}-${h}`);
-                  const val = !cell
-                    ? 0
-                    : heatMode === "cost"
-                      ? cell.costUsd
-                      : heatMode === "requests"
-                        ? cell.requests
-                        : cell.speedDurationMs > 0
-                          ? (cell.speedOutputTokens * 1000) /
-                            cell.speedDurationMs
-                          : 0;
-                  const ratio =
-                    heatLookup.maxVal > 0 ? val / heatLookup.maxVal : 0;
-                  const pct =
-                    val > 0 ? Math.max(14, Math.round(ratio * 100)) : 0;
-                  const bg =
-                    val > 0
-                      ? `color-mix(in srgb, ${heatColor} ${pct}%, var(--soft))`
-                      : "var(--soft)";
-                  const metricLine =
-                    heatMode === "cost"
-                      ? `费用：${fmtUsd(val)}`
-                      : heatMode === "requests"
-                        ? `请求：${Math.round(val)} 次`
-                        : val > 0
-                          ? `速度：${val.toFixed(1)} Token/s`
-                          : "无合格速度样本";
-                  return (
-                    <div
-                      key={`${d}-${h}`}
-                      className="insights-heat-cell"
-                      style={{ background: bg }}
-                      onMouseMove={(e) =>
-                        showTip(
-                          e,
-                          `${dayLabel} ${String(h).padStart(2, "0")}:00–${String(h).padStart(2, "0")}:59`,
-                          cell
-                            ? [
-                                metricLine,
-                                `请求 ${cell.requests} 次 · 费用 ${fmtUsd(cell.costUsd)}`,
-                              ]
-                            : ["无调用记录"],
-                        )
-                      }
-                      onMouseLeave={() => setTip(null)}
-                    />
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="insights-heat-footer">
-          <div>
-            {heatLookup.peak
-              ? heatMode === "cost"
-                ? `最烧钱时段：${WEEKDAYS[heatLookup.peak.weekday]} ${String(heatLookup.peak.hour).padStart(2, "0")}:00（${fmtUsd(heatLookup.peak.val)}）`
-                : heatMode === "requests"
-                  ? `最密集时段：${WEEKDAYS[heatLookup.peak.weekday]} ${String(heatLookup.peak.hour).padStart(2, "0")}:00（${Math.round(heatLookup.peak.val)} 次）`
-                  : `最快响应时段：${WEEKDAYS[heatLookup.peak.weekday]} ${String(heatLookup.peak.hour).padStart(2, "0")}:00（${heatLookup.peak.val.toFixed(1)} Token/s）`
-              : "当前时间范围内暂无明细数据"}
-          </div>
-          <div className="insights-heat-legend">
-            <span>低</span>
-            {[16, 40, 68, 100].map((p) => (
-              <span
-                key={p}
-                className="insights-heat-swatch"
-                style={{
-                  background: `color-mix(in srgb, ${heatColor} ${p}%, var(--soft))`,
-                }}
-              />
-            ))}
-            <span>高</span>
-          </div>
-        </div>
-      </section>
-
-      {/* Row 3: Session Scatter + Stability Dumbbell */}
-      <section className="insights-split-grid">
-        <div className="insights-card">
-          <div className="insights-card-head">
-            <div>
-              <h2 className="insights-card-title">
-                会话健康度分布（轮次 × 费用 × 上下文体积）
-              </h2>
-              <p className="insights-card-sub">
-                气泡越大代表单次平均上下文越长；点击任意气泡可下钻查看逐轮明细
-              </p>
-            </div>
-            <span className="insights-badge neutral">
-              Top {data?.sessions.length ?? 0} 会话
-            </span>
-          </div>
-          <SessionScatter
-            sessions={data?.sessions ?? []}
-            sourceName={sourceName}
-            onHover={showTip}
-            onLeave={() => setTip(null)}
-            onSelect={(s) => {
-              setTip(null);
-              setSelectedSession({
-                sessionId: s.sessionId,
-                appType: s.appType,
-              });
-            }}
-          />
-        </div>
-
-        <div className="insights-card">
-          <div className="insights-card-head">
-            <div>
-              <h2 className="insights-card-title">模型稳定性区间</h2>
-              <p className="insights-card-sub">哑铃越短越稳定，暴露长尾抖动</p>
-            </div>
-            <div className="insights-pill-group subtle">
-              <button
-                type="button"
-                className={`insights-pill-btn${effectiveStabMode === "ttft" ? " active" : ""}`}
-                onClick={() => {
-                  setStabTouched(true);
-                  setStabMode("ttft");
-                }}
-              >
-                首字 P50–P95
-              </button>
-              <button
-                type="button"
-                className={`insights-pill-btn${effectiveStabMode === "speed" ? " active" : ""}`}
-                onClick={() => {
-                  setStabTouched(true);
-                  setStabMode("speed");
-                }}
-              >
-                速度 P10–P50
-              </button>
-            </div>
-          </div>
-          <StabilityDumbbell
-            items={data?.stability ?? []}
-            mode={effectiveStabMode}
-            onHover={showTip}
-            onLeave={() => setTip(null)}
-          />
-        </div>
-      </section>
-
-      {/* Row 4: Token Mix 100% Stacked Area + Status Health */}
-      <section className="insights-bottom-grid">
-        <div className="insights-card">
-          <div className="insights-card-head">
-            <div>
-              <h2 className="insights-card-title">
-                Token 结构演变（100% 堆叠流图）
-              </h2>
-              <p className="insights-card-sub">
-                观察缓存读取占比与新输入膨胀趋势
-              </p>
-            </div>
-            <div className="insights-meta-row" style={{ gap: 12 }}>
-              <span>
                 <span
-                  className="insights-dot"
-                  style={{ background: "var(--accent-cyan)" }}
-                />
-                缓存读取
-              </span>
-              <span>
-                <span
-                  className="insights-dot"
-                  style={{ background: "var(--accent-orange)" }}
-                />
-                缓存写入
-              </span>
-              <span>
-                <span
-                  className="insights-dot"
-                  style={{ background: "var(--accent-violet)" }}
-                />
-                新输入
-              </span>
-              <span>
-                <span
-                  className="insights-dot"
-                  style={{ background: "var(--accent-pink)" }}
-                />
-                输出
-              </span>
-            </div>
-          </div>
-          <TokenMixArea
-            points={data?.tokenMix ?? []}
-            onHover={showTip}
-            onLeave={() => setTip(null)}
-          />
-        </div>
-
-        <div
-          className="insights-card"
-          style={{ justifyContent: "space-between" }}
-        >
-          <div>
-            <h2 className="insights-card-title">状态码与限流健康度</h2>
-            <p className="insights-card-sub">快速定位 429 限流与 5xx 异常</p>
-          </div>
-          <StatusPanel
-            status={st}
-            onHover={showTip}
-            onLeave={() => setTip(null)}
-          />
-        </div>
-      </section>
-
-      {/* Row 5: Project / Repo Cost Ranking */}
-      {(data?.projects?.length ?? 0) > 0 && (
-        <section className="insights-card">
-          <div className="insights-card-head">
-            <div>
-              <h2 className="insights-card-title">项目 / 代码仓库费用排行</h2>
-              <p className="insights-card-sub">
-                按本地会话工作目录归因汇总；点击某个项目可筛选下方会话列表
-              </p>
-            </div>
-            <span className="insights-badge neutral">
-              {data!.projects.length} 个活跃项目
-            </span>
-          </div>
-          <ProjectRanking
-            projects={data!.projects}
-            selectedDir={projectFilter}
-            onSelect={(dir) =>
-              setProjectFilter((prev) => (prev === dir ? null : dir))
-            }
-            onHover={showTip}
-            onLeave={() => setTip(null)}
-          />
-        </section>
-      )}
-
-      {/* Row 6: Searchable Sessions Explorer */}
-      <section className="insights-card">
-        <div className="insights-card-head">
-          <div>
-            <h2 className="insights-card-title">会话排行与搜索</h2>
-            <p className="insights-card-sub">
-              按标题、项目路径或会话 ID 搜索，点击任意会话打开 Agent
-              单次任务调用链瀑布图与逐轮明细
-            </p>
-          </div>
-          <div className="insights-toolbar-right">
-            <label className="insights-search-box">
-              <Search size={13} />
-              <input
-                type="search"
-                value={sessionQuery}
-                onChange={(e) => setSessionQuery(e.target.value)}
-                placeholder="搜索标题 / 项目 / ID…"
-                aria-label="搜索会话"
-              />
-            </label>
-            <div className="insights-pill-group subtle">
-              {(
-                [
-                  ["cost", "费用"],
-                  ["turns", "轮次"],
-                  ["context", "上下文"],
-                  ["recent", "最近"],
-                ] as const
-              ).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`insights-pill-btn${sessionSort === k ? " active" : ""}`}
-                  onClick={() => setSessionSort(k)}
+                  className={`insights-badge ${overBudget ? "danger" : "good"}`}
                 >
-                  {label}
-                </button>
-              ))}
+                  {overBudget ? "预计超预算" : "预算内"}
+                </span>
+              </div>
+              <ForecastSparkline
+                dailyCosts={fc?.dailyCosts ?? []}
+                projected={fc?.projected30dUsd ?? 0}
+                budget={budget}
+                onHover={showTip}
+                onLeave={() => setTip(null)}
+              />
+              <div className="insights-meta-row">
+                <span>
+                  有效 {Math.max(1, Math.round(fc?.elapsedDays ?? 1))} 天 · 日均{" "}
+                  <strong>{fmtUsd(fc?.dailyAvgUsd ?? 0)}/天</strong>
+                </span>
+                <span>
+                  {overBudget ? "预计超出 " : "距预算余 "}
+                  <strong>
+                    {fmtUsd(Math.abs(budget - (fc?.projected30dUsd ?? 0)))}
+                  </strong>
+                </span>
+              </div>
             </div>
-          </div>
-        </div>
+          </section>
 
-        {projectFilter && (
-          <div className="insights-filter-chip-row">
-            <span className="insights-filter-chip">
-              <FolderGit2 size={12} />
-              <span>已筛选项目：{projectBase(projectFilter)}</span>
-              <button
-                type="button"
-                onClick={() => setProjectFilter(null)}
-                aria-label="清除项目筛选"
-              >
-                <X size={12} />
-              </button>
-            </span>
-          </div>
-        )}
-
-        {filteredSessions.length === 0 ? (
-          <div className="insights-empty">未找到匹配的会话记录</div>
-        ) : (
-          <div className="insights-turns-wrap" style={{ maxHeight: 340 }}>
-            <table className="insights-turns-table insights-session-table">
-              <thead>
-                <tr>
-                  <th>会话</th>
-                  <th>项目</th>
-                  <th className="num">轮次</th>
-                  <th className="num">平均上下文</th>
-                  <th className="num">总输出</th>
-                  <th className="num">费用</th>
-                  <th className="num">最近活跃</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredSessions.map((s) => {
-                  const appLabel = sourceName.get(s.appType) ?? s.appType;
-                  const shortId =
-                    s.sessionId.length > 16
-                      ? `${s.sessionId.slice(0, 8)}…${s.sessionId.slice(-4)}`
-                      : s.sessionId;
+          {/* Active Subscription ROI (only shown when active subscriptions exist) */}
+          {(data?.subscriptions?.length ?? 0) > 0 && (
+            <section className="insights-card">
+              <div className="insights-card-head">
+                <div>
+                  <h2 className="insights-card-title">订阅回本仪</h2>
+                  <p className="insights-card-sub">
+                    对比订阅账单价与等效 API
+                    牌价（非美元币种保留原币种，不做估算汇率换算）
+                  </p>
+                </div>
+                <span className="insights-badge neutral">
+                  {data!.subscriptions.length} 个生效订阅
+                </span>
+              </div>
+              <div className="insights-roi-grid">
+                {data!.subscriptions.map((sub) => {
+                  const roi = sub.usdRoiMultiple;
+                  const pct =
+                    roi != null
+                      ? Math.min(
+                          100,
+                          Math.max(4, (roi / Math.max(roi, 2)) * 100),
+                        )
+                      : 0;
+                  const markerPct =
+                    roi != null
+                      ? Math.min(95, (1 / Math.max(roi, 2)) * 100)
+                      : 0;
                   return (
-                    <tr
-                      key={`${s.appType}:${s.sessionId}`}
-                      className="insights-clickable-row"
-                      onClick={() =>
-                        setSelectedSession({
-                          sessionId: s.sessionId,
-                          appType: s.appType,
-                        })
-                      }
-                    >
-                      <td className="session-title-cell">
-                        <span className="insights-session-name">
-                          <AppGlyph app={s.appType} />
-                          <span title={s.title ?? s.sessionId}>
-                            {s.title ?? shortId}
+                    <div key={sub.id} className="insights-roi-item">
+                      <div className="insights-card-head">
+                        <span className="insights-roi-title">
+                          <AppGlyph app={sub.appType} />
+                          <span>{sub.name}</span>
+                        </span>
+                        {roi != null ? (
+                          <span
+                            className={`insights-badge ${roi >= 1 ? "good" : "warn"}`}
+                          >
+                            {roi.toFixed(1)}× {roi >= 1 ? "已回本" : "未回本"}
                           </span>
+                        ) : (
+                          <span className="insights-badge neutral">
+                            {formatSubscriptionPrice(
+                              sub.price,
+                              sub.currency,
+                              sub.billing,
+                              sub.customIntervalDays,
+                            )}
+                          </span>
+                        )}
+                      </div>
+                      {roi != null && (
+                        <div className="insights-roi-track">
+                          <div
+                            className="insights-roi-fill"
+                            style={{ width: `${pct}%` }}
+                          />
+                          <div
+                            className="insights-roi-marker"
+                            style={{ left: `${markerPct}%` }}
+                            title="回本线 (1.0×)"
+                          />
+                        </div>
+                      )}
+                      <div className="insights-meta-row">
+                        <span>
+                          本范围等效{" "}
+                          <strong>{fmtUsd(sub.rangeApiCostUsd)}</strong>
                         </span>
-                        <span className="insights-session-meta">
-                          {appLabel}
-                          {s.title ? ` · ${shortId}` : ""}
+                        <span>
+                          本周期 <strong>{fmtUsd(sub.cycleApiCostUsd)}</strong>{" "}
+                          ({sub.cycleRequests} 次)
                         </span>
-                      </td>
-                      <td className="project-cell" title={s.projectDir ?? ""}>
-                        {s.projectDir ? projectBase(s.projectDir) : "—"}
-                      </td>
-                      <td className="num">{s.turns}</td>
-                      <td className="num">{fmtTokens(s.avgContextTokens)}</td>
-                      <td className="num">{fmtTokens(s.outputTokens)}</td>
-                      <td className="num">
-                        <strong>{fmtUsd(s.costUsd)}</strong>
-                      </td>
-                      <td className="num">
-                        {new Date(s.lastAt * 1000).toLocaleDateString("zh-CN", {
-                          month: "2-digit",
-                          day: "2-digit",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                          hour12: false,
-                        })}
-                      </td>
-                    </tr>
+                      </div>
+                    </div>
                   );
                 })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+              </div>
+            </section>
+          )}
+
+          {/* Row 2: 7x24 Coding Rhythm Matrix */}
+          <section className="insights-card">
+            <div className="insights-card-head">
+              <div>
+                <h2 className="insights-card-title">7×24 编程节律矩阵</h2>
+                <p className="insights-card-sub">
+                  按本地星期与小时透视活跃高峰，切换到「输出速度」可对比不同时段的模型响应快慢
+                </p>
+              </div>
+              <div className="insights-pill-group subtle">
+                {(
+                  [
+                    ["cost", "费用"],
+                    ["requests", "请求数"],
+                    ["speed", "输出速度"],
+                  ] as const
+                ).map(([m, label]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`insights-pill-btn${heatMode === m ? " active" : ""}`}
+                    onClick={() => setHeatMode(m)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="insights-heat-scroll">
+              <div className="insights-heat-grid">
+                <div />
+                {Array.from({ length: 24 }, (_, h) => (
+                  <div key={h} className="insights-heat-axis">
+                    {h % 3 === 0 ? String(h).padStart(2, "0") : ""}
+                  </div>
+                ))}
+                {WEEKDAYS.map((dayLabel, d) => (
+                  <div key={dayLabel} style={{ display: "contents" }}>
+                    <div className="insights-heat-day">{dayLabel}</div>
+                    {Array.from({ length: 24 }, (_, h) => {
+                      const cell = heatLookup.map.get(`${d}-${h}`);
+                      const val = !cell
+                        ? 0
+                        : heatMode === "cost"
+                          ? cell.costUsd
+                          : heatMode === "requests"
+                            ? cell.requests
+                            : cell.speedDurationMs > 0
+                              ? (cell.speedOutputTokens * 1000) /
+                                cell.speedDurationMs
+                              : 0;
+                      const ratio =
+                        heatLookup.maxVal > 0 ? val / heatLookup.maxVal : 0;
+                      const pct =
+                        val > 0 ? Math.max(14, Math.round(ratio * 100)) : 0;
+                      const bg =
+                        val > 0
+                          ? `color-mix(in srgb, ${heatColor} ${pct}%, var(--soft))`
+                          : "var(--soft)";
+                      const metricLine =
+                        heatMode === "cost"
+                          ? `费用：${fmtUsd(val)}`
+                          : heatMode === "requests"
+                            ? `请求：${Math.round(val)} 次`
+                            : val > 0
+                              ? `速度：${val.toFixed(1)} Token/s`
+                              : "无合格速度样本";
+                      return (
+                        <div
+                          key={`${d}-${h}`}
+                          className="insights-heat-cell"
+                          style={{ background: bg }}
+                          onMouseMove={(e) =>
+                            showTip(
+                              e,
+                              `${dayLabel} ${String(h).padStart(2, "0")}:00–${String(h).padStart(2, "0")}:59`,
+                              cell
+                                ? [
+                                    metricLine,
+                                    `请求 ${cell.requests} 次 · 费用 ${fmtUsd(cell.costUsd)}`,
+                                  ]
+                                : ["无调用记录"],
+                            )
+                          }
+                          onMouseLeave={() => setTip(null)}
+                        />
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="insights-heat-footer">
+              <div>
+                {heatLookup.peak
+                  ? heatMode === "cost"
+                    ? `最烧钱时段：${WEEKDAYS[heatLookup.peak.weekday]} ${String(heatLookup.peak.hour).padStart(2, "0")}:00（${fmtUsd(heatLookup.peak.val)}）`
+                    : heatMode === "requests"
+                      ? `最密集时段：${WEEKDAYS[heatLookup.peak.weekday]} ${String(heatLookup.peak.hour).padStart(2, "0")}:00（${Math.round(heatLookup.peak.val)} 次）`
+                      : `最快响应时段：${WEEKDAYS[heatLookup.peak.weekday]} ${String(heatLookup.peak.hour).padStart(2, "0")}:00（${heatLookup.peak.val.toFixed(1)} Token/s）`
+                  : "当前时间范围内暂无明细数据"}
+              </div>
+              <div className="insights-heat-legend">
+                <span>低</span>
+                {[16, 40, 68, 100].map((p) => (
+                  <span
+                    key={p}
+                    className="insights-heat-swatch"
+                    style={{
+                      background: `color-mix(in srgb, ${heatColor} ${p}%, var(--soft))`,
+                    }}
+                  />
+                ))}
+                <span>高</span>
+              </div>
+            </div>
+          </section>
+
+          {/* Row 3: Session Scatter + Stability Dumbbell */}
+          <section className="insights-split-grid">
+            <div className="insights-card">
+              <div className="insights-card-head">
+                <div>
+                  <h2 className="insights-card-title">
+                    会话健康度分布（轮次 × 费用 × 上下文体积）
+                  </h2>
+                  <p className="insights-card-sub">
+                    气泡越大代表单次平均上下文越长；点击任意气泡可下钻查看逐轮明细
+                  </p>
+                </div>
+                <span className="insights-badge neutral">
+                  Top {data?.sessions.length ?? 0} 会话
+                </span>
+              </div>
+              <SessionScatter
+                sessions={data?.sessions ?? []}
+                sourceName={sourceName}
+                onHover={showTip}
+                onLeave={() => setTip(null)}
+                onSelect={(s) => {
+                  setTip(null);
+                  setSelectedSession({
+                    sessionId: s.sessionId,
+                    appType: s.appType,
+                  });
+                }}
+              />
+            </div>
+
+            <div className="insights-card">
+              <div className="insights-card-head">
+                <div>
+                  <h2 className="insights-card-title">模型稳定性区间</h2>
+                  <p className="insights-card-sub">
+                    哑铃越短越稳定，暴露长尾抖动
+                  </p>
+                </div>
+                <div className="insights-pill-group subtle">
+                  <button
+                    type="button"
+                    className={`insights-pill-btn${effectiveStabMode === "ttft" ? " active" : ""}`}
+                    onClick={() => {
+                      setStabTouched(true);
+                      setStabMode("ttft");
+                    }}
+                  >
+                    首字 P50–P95
+                  </button>
+                  <button
+                    type="button"
+                    className={`insights-pill-btn${effectiveStabMode === "speed" ? " active" : ""}`}
+                    onClick={() => {
+                      setStabTouched(true);
+                      setStabMode("speed");
+                    }}
+                  >
+                    速度 P10–P50
+                  </button>
+                </div>
+              </div>
+              <StabilityDumbbell
+                items={data?.stability ?? []}
+                mode={effectiveStabMode}
+                onHover={showTip}
+                onLeave={() => setTip(null)}
+              />
+            </div>
+          </section>
+
+          {/* Row 4: Token Mix 100% Stacked Area + Status Health */}
+          <section className="insights-bottom-grid">
+            <div className="insights-card">
+              <div className="insights-card-head">
+                <div>
+                  <h2 className="insights-card-title">
+                    Token 结构演变（100% 堆叠流图）
+                  </h2>
+                  <p className="insights-card-sub">
+                    观察缓存读取占比与新输入膨胀趋势
+                  </p>
+                </div>
+                <div className="insights-meta-row" style={{ gap: 12 }}>
+                  <span>
+                    <span
+                      className="insights-dot"
+                      style={{ background: "var(--accent-cyan)" }}
+                    />
+                    缓存读取
+                  </span>
+                  <span>
+                    <span
+                      className="insights-dot"
+                      style={{ background: "var(--accent-orange)" }}
+                    />
+                    缓存写入
+                  </span>
+                  <span>
+                    <span
+                      className="insights-dot"
+                      style={{ background: "var(--accent-violet)" }}
+                    />
+                    新输入
+                  </span>
+                  <span>
+                    <span
+                      className="insights-dot"
+                      style={{ background: "var(--accent-pink)" }}
+                    />
+                    输出
+                  </span>
+                </div>
+              </div>
+              <TokenMixArea
+                points={data?.tokenMix ?? []}
+                onHover={showTip}
+                onLeave={() => setTip(null)}
+              />
+            </div>
+
+            <div
+              className="insights-card"
+              style={{ justifyContent: "space-between" }}
+            >
+              <div>
+                <h2 className="insights-card-title">状态码与限流健康度</h2>
+                <p className="insights-card-sub">
+                  快速定位 429 限流与 5xx 异常
+                </p>
+              </div>
+              <StatusPanel
+                status={st}
+                onHover={showTip}
+                onLeave={() => setTip(null)}
+              />
+            </div>
+          </section>
+
+          {/* Row 5: Project / Repo Cost Ranking */}
+          {(data?.projects?.length ?? 0) > 0 && (
+            <section className="insights-card">
+              <div className="insights-card-head">
+                <div>
+                  <h2 className="insights-card-title">
+                    项目 / 代码仓库费用排行
+                  </h2>
+                  <p className="insights-card-sub">
+                    按本地会话工作目录归因汇总；点击某个项目可筛选下方会话列表
+                  </p>
+                </div>
+                <span className="insights-badge neutral">
+                  {data!.projects.length} 个活跃项目
+                </span>
+              </div>
+              <ProjectRanking
+                projects={data!.projects}
+                selectedDir={projectFilter}
+                onSelect={(dir) =>
+                  setProjectFilter((prev) => (prev === dir ? null : dir))
+                }
+                onHover={showTip}
+                onLeave={() => setTip(null)}
+              />
+            </section>
+          )}
+
+          {/* Row 6: Searchable Sessions Explorer */}
+          <section className="insights-card">
+            <div className="insights-card-head">
+              <div>
+                <h2 className="insights-card-title">会话排行与搜索</h2>
+                <p className="insights-card-sub">
+                  按标题、项目路径或会话 ID 搜索，点击任意会话打开 Agent
+                  单次任务调用链瀑布图与逐轮明细
+                </p>
+              </div>
+              <div className="insights-toolbar-right">
+                <label className="insights-search-box">
+                  <Search size={13} />
+                  <input
+                    type="search"
+                    value={sessionQuery}
+                    onChange={(e) => setSessionQuery(e.target.value)}
+                    placeholder="搜索标题 / 项目 / ID…"
+                    aria-label="搜索会话"
+                  />
+                </label>
+                <div className="insights-pill-group subtle">
+                  {(
+                    [
+                      ["cost", "费用"],
+                      ["turns", "轮次"],
+                      ["context", "上下文"],
+                      ["recent", "最近"],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`insights-pill-btn${sessionSort === k ? " active" : ""}`}
+                      onClick={() => setSessionSort(k)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {projectFilter && (
+              <div className="insights-filter-chip-row">
+                <span className="insights-filter-chip">
+                  <FolderGit2 size={12} />
+                  <span>已筛选项目：{projectBase(projectFilter)}</span>
+                  <button
+                    type="button"
+                    onClick={() => setProjectFilter(null)}
+                    aria-label="清除项目筛选"
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              </div>
+            )}
+
+            {filteredSessions.length === 0 ? (
+              <div className="insights-empty">未找到匹配的会话记录</div>
+            ) : (
+              <div className="insights-turns-wrap" style={{ maxHeight: 340 }}>
+                <table className="insights-turns-table insights-session-table">
+                  <thead>
+                    <tr>
+                      <th>会话</th>
+                      <th>项目</th>
+                      <th className="num">轮次</th>
+                      <th className="num">平均上下文</th>
+                      <th className="num">总输出</th>
+                      <th className="num">费用</th>
+                      <th className="num">最近活跃</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredSessions.map((s) => {
+                      const appLabel = sourceName.get(s.appType) ?? s.appType;
+                      const shortId =
+                        s.sessionId.length > 16
+                          ? `${s.sessionId.slice(0, 8)}…${s.sessionId.slice(-4)}`
+                          : s.sessionId;
+                      return (
+                        <tr
+                          key={`${s.appType}:${s.sessionId}`}
+                          className="insights-clickable-row"
+                          onClick={() =>
+                            setSelectedSession({
+                              sessionId: s.sessionId,
+                              appType: s.appType,
+                            })
+                          }
+                        >
+                          <td className="session-title-cell">
+                            <span className="insights-session-name">
+                              <AppGlyph app={s.appType} />
+                              <span title={s.title ?? s.sessionId}>
+                                {s.title ?? shortId}
+                              </span>
+                            </span>
+                            <span className="insights-session-meta">
+                              {appLabel}
+                              {s.title ? ` · ${shortId}` : ""}
+                            </span>
+                          </td>
+                          <td
+                            className="project-cell"
+                            title={s.projectDir ?? ""}
+                          >
+                            {s.projectDir ? projectBase(s.projectDir) : "—"}
+                          </td>
+                          <td className="num">{s.turns}</td>
+                          <td className="num">
+                            {fmtTokens(s.avgContextTokens)}
+                          </td>
+                          <td className="num">{fmtTokens(s.outputTokens)}</td>
+                          <td className="num">
+                            <strong>{fmtUsd(s.costUsd)}</strong>
+                          </td>
+                          <td className="num">
+                            {new Date(s.lastAt * 1000).toLocaleDateString(
+                              "zh-CN",
+                              {
+                                month: "2-digit",
+                                day: "2-digit",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                                hour12: false,
+                              },
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
+      )}
 
       {report && (
         <ReportExportModal {...report} onClose={() => setReport(null)} />

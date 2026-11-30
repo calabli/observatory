@@ -33,7 +33,9 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Tags,
   TrendingUp,
+  TriangleAlert,
   Trophy,
   Wifi,
   Wrench,
@@ -122,6 +124,9 @@ const HistoryRepairDialog = lazy(() =>
   import("./usage/HistoryRepairDialog").then((m) => ({
     default: m.HistoryRepairDialog,
   })),
+);
+const PricingManager = lazy(() =>
+  import("./usage/PricingManager").then((m) => ({ default: m.PricingManager })),
 );
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
@@ -343,21 +348,41 @@ function Dialog({
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdrop = useRef(false);
   useEffect(() => {
-    ref.current?.showModal();
+    const el = ref.current;
+    if (el && !el.open) {
+      el.showModal();
+      el.focus();
+    }
+    return () => {
+      if (el?.open) el.close();
+    };
   }, []);
   return (
     <dialog
       ref={ref}
+      tabIndex={-1}
+      aria-label={title}
       className="dialog"
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
+      onPointerDown={(e) => {
+        pointerDownOnBackdrop.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (pointerDownOnBackdrop.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        pointerDownOnBackdrop.current = false;
+      }}
     >
       <div className="dialog-head">
         <h2>{title}</h2>
         <button
+          type="button"
           className="icon-button"
           aria-label="关闭对话框"
           onClick={onClose}
@@ -370,19 +395,32 @@ function Dialog({
   );
 }
 
+function readInitialDark() {
+  try {
+    const saved = localStorage.getItem("observatory.color-scheme");
+    if (saved === "dark") return true;
+    if (saved === "light") return false;
+  } catch {
+    // Fall back to system preference when storage is unavailable.
+  }
+  return window.matchMedia("(prefers-color-scheme:dark)").matches;
+}
+
 function App() {
   const isMobile = useIsMobile();
   const [aboutOpen, setAboutOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [repairOpen, setRepairOpen] = useState(false);
+  const [pricingOpen, setPricingOpen] = useState(false);
   const [updateTarget, setUpdateTarget] = useState<HTMLDivElement | null>(null);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [page, setPage] = useState<Page>(() =>
     isMobilePlatform() ? "markets" : "overview",
   );
-  const [dark, setDark] = useState(
-    () => window.matchMedia("(prefers-color-scheme:dark)").matches,
-  );
+  const [dark, setDark] = useState(readInitialDark);
+  useEffect(() => {
+    if (!isMobile && page === "more") setPage("overview");
+  }, [isMobile, page]);
   const [sidebarCollapsed, setSidebarCollapsed] =
     useState(readSidebarCollapsed);
   const toggleSidebar = () =>
@@ -414,7 +452,10 @@ function App() {
     }
   }, [dark]);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState<{
+    text: string;
+    tone: "ok" | "error";
+  } | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout>>();
   const [refreshInterval, setRefreshInterval] = useState("30");
   const qc = useQueryClient();
@@ -513,10 +554,10 @@ function App() {
     refetchInterval: 30000,
     retry: false,
   });
-  const toast = (message: string) => {
-    setNotice(message);
+  const toast = (text: string, tone: "ok" | "error" = "ok") => {
+    setNotice({ text, tone });
     clearTimeout(noticeTimer.current);
-    noticeTimer.current = setTimeout(() => setNotice(""), 3000);
+    noticeTimer.current = setTimeout(() => setNotice(null), 3500);
   };
   // Only the overview shows the header refresh button; the other pages own
   // their refresh controls.
@@ -529,9 +570,10 @@ function App() {
         const failures = countSyncFailures(result);
         toast(
           failures ? `同步未全部完成（${failures} 项失败）。` : "AI 用量已更新",
+          failures ? "error" : "ok",
         );
       })
-      .catch((e) => toast(e instanceof Error ? e.message : String(e)))
+      .catch((e) => toast(e instanceof Error ? e.message : String(e), "error"))
       .finally(() => setBusy(false));
   };
   const go = (p: Page) => setPage(p);
@@ -905,6 +947,22 @@ function App() {
         <button
           type="button"
           className="mobile-more-row"
+          onClick={() => setPricingOpen(true)}
+        >
+          <span className="mobile-more-row-left">
+            <span className="mobile-more-icon">
+              <Tags size={16} />
+            </span>
+            <span className="mobile-more-text">
+              <strong>模型价格管理</strong>
+              <small>按平台与模型设置单价、同步 models.dev</small>
+            </span>
+          </span>
+          <ChevronRight size={16} />
+        </button>
+        <button
+          type="button"
+          className="mobile-more-row"
           onClick={() => setGuideOpen(true)}
         >
           <span className="mobile-more-row-left">
@@ -1128,10 +1186,29 @@ function App() {
           </div>
         </Dialog>
       )}
+      {pricingOpen && (
+        <Suspense fallback={null}>
+          <PricingManager
+            close={() => setPricingOpen(false)}
+            openGuide={() => {
+              setPricingOpen(false);
+              setGuideOpen(true);
+            }}
+            openRepair={() => {
+              setPricingOpen(false);
+              setRepairOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
       {guideOpen && (
         <Suspense fallback={null}>
           <ConfigGuideDialog
             close={() => setGuideOpen(false)}
+            openPricing={() => {
+              setGuideOpen(false);
+              setPricingOpen(true);
+            }}
             openRepair={() => {
               setGuideOpen(false);
               setRepairOpen(true);
@@ -1143,6 +1220,10 @@ function App() {
         <Suspense fallback={null}>
           <HistoryRepairDialog
             close={() => setRepairOpen(false)}
+            openPricing={() => {
+              setRepairOpen(false);
+              setPricingOpen(true);
+            }}
             openGuide={() => {
               setRepairOpen(false);
               setGuideOpen(true);
@@ -1256,6 +1337,7 @@ function App() {
                 <select
                   value={refreshInterval}
                   onChange={(e) => {
+                    const prev = refreshInterval;
                     const value = e.target.value;
                     setRefreshInterval(value);
                     void usageCall("preferences_save", {
@@ -1264,7 +1346,10 @@ function App() {
                       .then(() =>
                         qc.invalidateQueries({ queryKey: ["usage", "status"] }),
                       )
-                      .catch((error) => toast(String(error)));
+                      .catch((error) => {
+                        setRefreshInterval(prev);
+                        toast(String(error), "error");
+                      });
                   }}
                   aria-label="自动刷新间隔"
                 >
@@ -1328,9 +1413,16 @@ function App() {
         })}
       </nav>
       {notice && (
-        <div className="toast" role="status">
-          <Check size={15} />
-          {notice}
+        <div
+          className={`toast${notice.tone === "error" ? " is-error" : ""}`}
+          role={notice.tone === "error" ? "alert" : "status"}
+        >
+          {notice.tone === "error" ? (
+            <TriangleAlert size={15} />
+          ) : (
+            <Check size={15} />
+          )}
+          {notice.text}
         </div>
       )}
     </div>

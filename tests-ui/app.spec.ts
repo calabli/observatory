@@ -168,3 +168,146 @@ test("The heat map swaps in a complete snapshot", async ({ page }) => {
   await expect(canvas.locator(".markets-hm-tile")).toHaveCount(53);
   await expect(canvas.locator(".markets-hm-skeleton")).toHaveCount(0);
 });
+
+test("A failed Markets save keeps the last confirmed pool across navigation", async ({
+  page,
+}) => {
+  let saveFailed = false;
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "markets_config_save") {
+      saveFailed = true;
+      await route.fulfill({ status: 500, json: { error: "Save failed" } });
+    } else if (op === "markets_config_get" && saveFailed) {
+      await route.fulfill({ status: 500, json: { error: "Reload failed" } });
+    } else if (op.startsWith("markets_") && op !== "markets_config_get") {
+      await route.fulfill({ json: { result: [] } });
+    } else {
+      await route.fallback();
+    }
+  });
+  await openPage(page, "市场行情");
+  await openPool(page, /中概股 \(53\)/);
+  await page.getByRole("button", { name: "编辑板块" }).click();
+  const dialog = page.getByRole("dialog", { name: "编辑股票板块" });
+  await dialog.getByRole("button", { name: "移除 BABA" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("保存失败");
+  await expect(dialog.getByText("共 53 家")).toBeVisible();
+  await dialog.getByRole("button", { name: "关闭" }).first().click();
+  await openPage(page, "总览");
+  await openPage(page, "市场行情");
+  await expect(
+    page.getByRole("button", { name: /中概股 \(53\)/ }),
+  ).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("保存失败");
+});
+
+test("Subscription date fallback expires on rollover and subscription switch", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date("2026-11-29T12:00:00Z"));
+  const rule = {
+    startDay: 4,
+    startTime: "19:00:00",
+    endDay: 4,
+    endTime: "19:00:00",
+  };
+  const plan = {
+    id: "claude",
+    name: "Claude plan",
+    appType: "claude",
+    enabled: true,
+    price: 20,
+    currency: "USD",
+    billing: "月",
+    startDate: "2026-01-01",
+    endDate: "2027-01-01",
+    rule,
+  };
+  const requests: {
+    appType: string;
+    startDate?: string;
+    startTime?: string;
+  }[] = [];
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "subscriptions_get") {
+      const other = {
+        ...plan,
+        id: "codex",
+        name: "Codex plan",
+        appType: "codex",
+        rule: { ...rule, startDay: 1, endDay: 1 },
+      };
+      await route.fulfill({ json: { result: [plan, other] } });
+    } else if (op === "subscription_usage") {
+      requests.push(args);
+      if (args.appType === "claude" && !args.startDate) {
+        await route.fulfill({
+          status: 500,
+          json: {
+            error: JSON.stringify({
+              observatoryError: {
+                code: "RANGE_PRECISION_UNAVAILABLE",
+                error: "Only daily rollups are available",
+                details: { dates: ["2026-11-29"] },
+              },
+            }),
+          },
+        });
+      } else {
+        await route.fulfill({
+          json: {
+            result: { requests: 52, totalTokens: 7000, costUsd: 12, daily: [] },
+          },
+        });
+      }
+    } else {
+      await route.fallback();
+    }
+  });
+  await openPage(page, "订阅与额度");
+  const useFullDates = page.getByRole("button", {
+    name: "改用完整日期范围查询",
+  });
+  const fallbackNote = page.getByText(/已改用完整日期范围/);
+  await useFullDates.click();
+  await expect(fallbackNote).toBeVisible();
+  await expect
+    .poll(() => requests.some((request) => request.startDate))
+    .toBe(true);
+
+  const beforeRollover = requests.length;
+  await page.clock.setFixedTime(new Date("2026-12-06T12:00:00Z"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(fallbackNote).toBeHidden();
+  await expect(useFullDates).toBeVisible();
+  expect(
+    requests.slice(beforeRollover).every((request) => request.startTime),
+  ).toBe(true);
+
+  await useFullDates.click();
+  await expect(fallbackNote).toBeVisible();
+  await page.getByRole("button", { name: /Codex plan/ }).click();
+  await expect
+    .poll(() => requests.some((request) => request.appType === "codex"))
+    .toBe(true);
+  expect(
+    requests
+      .filter((request) => request.appType === "codex")
+      .every((request) => request.startTime),
+  ).toBe(true);
+});
+
+test("Report export and close work at phone width", async ({ page }) => {
+  await openPage(page, "洞察");
+  await page.getByRole("button", { name: "导出报告", exact: true }).click();
+  const report = page.getByRole("dialog", { name: /AI 编程复盘报告/ });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await report.getByRole("button", { name: "Markdown", exact: true }).click();
+  const download = page.waitForEvent("download");
+  await report.getByRole("button", { name: "导出 .md" }).click();
+  expect((await download).suggestedFilename()).toMatch(/\.md$/);
+  await report.getByRole("button", { name: "关闭报告预览" }).click();
+  await expect(report).toBeHidden();
+});

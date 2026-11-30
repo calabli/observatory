@@ -116,24 +116,26 @@ export function BenchmarkChartsPanel({
               速度散点
             </button>
           </div>
-          <div className="markets-pill-group">
-            {(
-              [
-                [20, "Top 20"],
-                [35, "Top 35"],
-                [0, "全部"],
-              ] as const
-            ).map(([limit, label]) => (
-              <button
-                key={limit}
-                type="button"
-                className={`markets-pill-btn ${chartLimit === limit ? "active" : ""}`}
-                onClick={() => setChartLimit(limit)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          {!onlyCompared && (
+            <div className="markets-pill-group">
+              {(
+                [
+                  [20, "Top 20"],
+                  [35, "Top 35"],
+                  [0, "全部"],
+                ] as const
+              ).map(([limit, label]) => (
+                <button
+                  key={limit}
+                  type="button"
+                  className={`markets-pill-btn ${chartLimit === limit ? "active" : ""}`}
+                  onClick={() => setChartLimit(limit)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -217,7 +219,19 @@ function OfficialBarChart({
       );
 
     const total = scored.length;
-    const sliced = limit > 0 ? scored.slice(0, limit) : scored;
+    const sliced =
+      limit > 0
+        ? [
+            ...scored.slice(0, limit),
+            ...scored
+              .slice(limit)
+              .filter(
+                (s) =>
+                  (comparedIds?.has(s.model.id) ?? false) ||
+                  s.model.id === selectedId,
+              ),
+          ]
+        : scored;
     if (sliced.length === 0) {
       return {
         bars: [] as Array<{
@@ -271,7 +285,7 @@ function OfficialBarChart({
       creatorLegend: legend,
       totalScored: total,
     };
-  }, [models, dimension, limit, localMatches]);
+  }, [models, dimension, limit, localMatches, comparedIds, selectedId]);
 
   if (bars.length === 0) {
     return (
@@ -288,6 +302,9 @@ function OfficialBarChart({
   const focusFamilyKey = hoveredId
     ? (bars.find((b) => b.model.id === hoveredId)?.familyKey ?? null)
     : null;
+  const hasVisibleCompared = bars.some(
+    (b) => comparedIds?.has(b.model.id) ?? false,
+  );
 
   const padL = 104;
   const padR = 24;
@@ -349,11 +366,10 @@ function OfficialBarChart({
             const isHovered = b.model.id === hoveredId;
             const isSameFamily =
               focusFamilyKey != null && b.familyKey === focusFamilyKey;
-            const hasCompareHighlight = (comparedIds?.size ?? 0) > 0;
             const dimmed =
               focusFamilyKey != null
                 ? !isSameFamily && !isSelected && !isCompared
-                : hasCompareHighlight &&
+                : hasVisibleCompared &&
                   !isCompared &&
                   !isSelected &&
                   !isHovered;
@@ -569,7 +585,19 @@ function ScatterPlot({
       (a, b) => b.y - a.y || a.model.name.localeCompare(b.model.name),
     );
     const total = allRaw.length;
-    const raw = limit > 0 ? allRaw.slice(0, limit) : allRaw;
+    const raw =
+      limit > 0
+        ? [
+            ...allRaw.slice(0, limit),
+            ...allRaw
+              .slice(limit)
+              .filter(
+                (r) =>
+                  (comparedIds?.has(r.model.id) ?? false) ||
+                  r.model.id === selectedId,
+              ),
+          ]
+        : allRaw;
     if (raw.length === 0) {
       return {
         points: [] as PlotItem[],
@@ -669,7 +697,15 @@ function ScatterPlot({
       creatorLegend: legend,
       totalPlottable: total,
     };
-  }, [models, dimension, axisMode, limit, localMatches]);
+  }, [
+    models,
+    dimension,
+    axisMode,
+    limit,
+    localMatches,
+    comparedIds,
+    selectedId,
+  ]);
 
   const activePoint = useMemo(
     () =>
@@ -734,6 +770,10 @@ function ScatterPlot({
       </div>
     );
   }
+
+  const hasVisibleCompared = points.some(
+    (p) => comparedIds?.has(p.id) ?? false,
+  );
 
   return (
     <div className="bm-scatter-wrap">
@@ -812,7 +852,6 @@ function ScatterPlot({
           const isCompared = comparedIds?.has(p.id) ?? false;
           const isHovered = p.id === hoveredId;
           const isSibling = siblingCurve.siblings.some((s) => s.id === p.id);
-          const hasCompareHighlight = (comparedIds?.size ?? 0) > 0;
           const r =
             isSelected || isHovered
               ? 7
@@ -824,7 +863,7 @@ function ScatterPlot({
                     ? 5.2
                     : 3.8;
           const dimmed =
-            hasCompareHighlight &&
+            hasVisibleCompared &&
             !isCompared &&
             !isSelected &&
             !isHovered &&
