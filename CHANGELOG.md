@@ -6,6 +6,11 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.39] - 2026-12-01
+
+- Instant updates across the app: the usage, insights and subscription pages, the overview, the tray panel and the macOS menu bar text now refresh within about a second of new usage being recorded, using the same signal as the top bar. Background checks drop from every 2 seconds to a 30-second fallback, so the app does less work while idle.
+- Release builds: the macOS app can now be signed with a Developer ID and notarized automatically once the Apple signing secrets are configured; until then releases stay ad-hoc signed as before.
+
 ## [0.1.38] - 2026-12-01
 
 - Top bar updates instantly: the desktop app now tells the bar as soon as new usage is recorded, so figures and the latest request refresh within about a second instead of on the next poll. Regular polling remains only as a fallback (every minute, every two minutes while auto-hidden), which also means less background work.

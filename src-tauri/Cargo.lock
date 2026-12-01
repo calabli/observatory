@@ -2787,7 +2787,7 @@ dependencies = [
 
 [[package]]
 name = "observatory"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "observatory-usage-core"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "axum",
  "chrono",
