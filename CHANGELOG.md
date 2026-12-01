@@ -6,6 +6,13 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.37] - 2026-12-01
+
+- Top bar quotas: the quota figure (and every figure in the cycle range) no longer blanks to "—" every 30 seconds. A cycle tied to one app now limits the cost breakdown, speed and latest request to that app as well, and an open bar reloads quotas as soon as cycles are saved.
+- Top bar settings: a failed read retries and says so instead of showing defaults; a failed save rolls back with a notice; the settings dialog stays locked until the saved settings have loaded; modules a layout cannot show are explained and greyed out.
+- Top bar layout: all three modes show metrics in one order with the same separators, device-scope label, quota style, notice placement and focus ring. The details button stays reachable on narrow screens, tool shares beyond the top four are grouped as 其他, and the device count includes only paired peers.
+- Top bar keyboard use: the auto-hide strip and the notch head are buttons, Escape returns focus to the details button, and an auto-hidden bar tucks away again once focus leaves it.
+
 ## [0.1.36] - 2026-12-01
 
 - Top bar: added hourly spend, a projected end-of-day cost for today's range, and the latest recorded tool and model with its activity time. Records dated in the future are excluded from recent activity.
