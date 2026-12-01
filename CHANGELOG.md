@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.35] - 2026-12-01
+
+- Top bar auto-hide: a new **自动隐藏** setting tucks the bar into a thin strip where it sits (in notch mode on a notched screen, a black area that disappears into the notch). Resting the pointer on the strip slides the bar out; it tucks away about a second after the pointer leaves, and waits for an open details panel to close first.
+
 ## [0.1.34] - 2026-12-01
 
 - Top bar on Windows: turning the bar on from the settings or the tray menu no longer hangs; the bar window is now created on a background thread (Windows deadlocks when a window is created inside a synchronous command or an event handler).
