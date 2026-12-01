@@ -336,7 +336,7 @@ fn top_bar_sync(app: tauri::AppHandle, config: top_bar::TopBarConfig) -> Result<
         guard.config = sanitized.clone();
     }
     update_top_bar_toggle_label(&app, sanitized.enabled);
-    top_bar::apply_window_layout(&app);
+    top_bar::schedule_window_layout(&app);
     #[cfg(target_os = "macos")]
     refresh_macos_menubar_title(&app);
     top_bar::emit_config(&app, &sanitized);
@@ -382,7 +382,7 @@ fn top_bar_set_offset(app: tauri::AppHandle, offset_x: f64) -> Result<(), String
         let mut guard = state.0.lock().map_err(|e| e.to_string())?;
         guard.config.drag_offset_x = offset_x.clamp(-2000.0, 2000.0);
     }
-    top_bar::apply_window_layout(&app);
+    top_bar::schedule_window_layout(&app);
     Ok(())
 }
 
@@ -437,7 +437,7 @@ fn top_bar_action(
                 guard.config.clone()
             };
             update_top_bar_toggle_label(&app, false);
-            top_bar::apply_window_layout(&app);
+            top_bar::schedule_window_layout(&app);
             top_bar::emit_config(&app, &updated);
             persist_top_bar_config_async(&app, updated);
         }
@@ -516,7 +516,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     guard.config.clone()
                 };
                 update_top_bar_toggle_label(app, updated.enabled);
-                top_bar::apply_window_layout(app);
+                top_bar::schedule_window_layout(app);
                 top_bar::emit_config(app, &updated);
                 persist_top_bar_config_async(app, updated);
             }
@@ -710,7 +710,7 @@ pub fn run() {
                         }
                         update_top_bar_toggle_label(&handle, cfg.enabled);
                         if cfg.enabled {
-                            top_bar::apply_window_layout(&handle);
+                            top_bar::schedule_window_layout(&handle);
                         }
                         top_bar::start_display_watcher(handle.clone());
                         #[cfg(target_os = "macos")]

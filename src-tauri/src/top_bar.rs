@@ -1003,8 +1003,25 @@ fn position_window_on_monitor(
     }
 }
 
+/// Runs [`apply_window_layout`] on a background thread. Call this from commands and event
+/// handlers: the layout may create the bar window, and on Windows creating a window inside a
+/// synchronous command or an event handler deadlocks (WebView2), so turning the bar on from the
+/// settings or the tray menu would hang instead of showing it.
+#[cfg(desktop)]
+pub fn schedule_window_layout(app: &tauri::AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || apply_window_layout(&app));
+}
+
+/// Places (creating when needed) one bar window per selected monitor. Never call it on the
+/// main thread: it waits on the main thread for monitor queries while holding the layout lock,
+/// so use [`schedule_window_layout`] from commands and event handlers.
 #[cfg(desktop)]
 pub fn apply_window_layout(app: &tauri::AppHandle) {
+    // One layout at a time: each run reads the configuration when it starts, so serializing
+    // them makes the last run always apply the latest configuration.
+    static LAYOUT_LOCK: Mutex<()> = Mutex::new(());
+    let _layout = LAYOUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let config = {
         let state = app.state::<TopBarState>();
         let Ok(guard) = state.0.lock() else {
