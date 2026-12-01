@@ -6,6 +6,11 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.30] - 2026-12-01
+
+- Multi-device performance: the paired devices' synced usage is kept as a cached base, so a local write (every few seconds while a coding tool is in use) rebuilds the all-device view by copying that base and re-adding local records instead of parsing and importing every peer snapshot again; a peer sync replaces the base.
+- Overview: the "today" cards leave the end time open, so polls with no new usage are answered from the engine's result cache instead of recomputing.
+
 ## [0.1.29] - 2026-11-30
 
 - Markets: list sparklines whose request failed are retried as soon as the source back-off ends instead of staying blank for 5 minutes, symbols answered without points are retried after a minute, and the sparkline cache keeps at most 300 symbols (dropping off-screen ones first) so long scrolls through large pools no longer grow memory without limit.
