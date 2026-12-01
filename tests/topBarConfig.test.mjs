@@ -7,6 +7,11 @@ import {
   shouldShowTopBarModule,
   computeSpeedTokensPerSec,
   appBarColor,
+  formatAgo,
+  formatShortCountdown,
+  hourlyCost,
+  projectTodayCost,
+  shortModelName,
 } from "../src/topbar/topBarConfig.ts";
 
 test("normalizeTopBarConfig falls back cleanly on invalid or partial input", () => {
@@ -116,4 +121,49 @@ test("computeSpeedTokensPerSec prefers exact proxy speed over session estimates"
   );
   assert.ok(appBarColor("claude").startsWith("#"));
   assert.ok(appBarColor("custom-tool-xyz").startsWith("#"));
+});
+
+test("live helpers format the hourly spend, projection, age, countdown and model", () => {
+  assert.equal(hourlyCost(null), null);
+  assert.equal(
+    hourlyCost({
+      lastHour: { totalCost: "4.2", totalRequests: 3 },
+      latest: null,
+      now: 0,
+    }),
+    4.2,
+  );
+
+  const noon = new Date();
+  noon.setHours(12, 0, 0, 0);
+  assert.equal(projectTodayCost(10, noon.getTime()), 20);
+  const early = new Date();
+  early.setHours(0, 30, 0, 0);
+  assert.equal(projectTodayCost(10, early.getTime()), null);
+  assert.equal(projectTodayCost(0, noon.getTime()), null);
+
+  assert.equal(formatAgo(10), "刚刚");
+  assert.equal(formatAgo(300), "5 分钟前");
+  assert.equal(formatAgo(3 * 3600), "3 小时前");
+  assert.equal(formatAgo(50 * 3600), "2 天前");
+
+  assert.equal(formatShortCountdown(0), "即将重置");
+  assert.equal(formatShortCountdown(12 * 60_000), "12分");
+  assert.equal(formatShortCountdown((4 * 60 + 5) * 60_000), "4时05分");
+  assert.equal(formatShortCountdown((2 * 1440 + 3 * 60) * 60_000), "2天3时");
+
+  assert.equal(shortModelName("claude-opus-4-7"), "opus-4-7");
+  assert.equal(shortModelName("openai/gpt-5-codex"), "gpt-5-codex");
+  assert.equal(
+    shortModelName("a-very-long-model-name-indeed", 10),
+    "a-very-lo…",
+  );
+});
+
+test("pace and live modules are on by default and honour saved choices", () => {
+  assert.equal(normalizeTopBarConfig({}).modules.pace, true);
+  assert.equal(normalizeTopBarConfig({}).modules.live, true);
+  const off = normalizeTopBarConfig({ modules: { pace: false, live: false } });
+  assert.equal(off.modules.pace, false);
+  assert.equal(off.modules.live, false);
 });

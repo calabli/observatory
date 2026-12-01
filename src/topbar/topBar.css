@@ -146,7 +146,7 @@ html.top-bar-window #observatory-root {
 .tb-pill {
   min-width: 240px;
   width: max-content;
-  max-width: 900px;
+  max-width: 1480px;
   padding: 0 10px;
   border-radius: 17px;
   display: flex;
@@ -409,6 +409,45 @@ html.top-bar-window #observatory-root {
   animation: tbPulse 2.4s ease-in-out infinite;
 }
 
+.tb-live-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tb-live-pip {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--tb-muted, rgba(235, 238, 248, 0.58));
+  flex-shrink: 0;
+}
+
+/* A request in the last two minutes: the pip turns green and pulses. */
+.tb-live-text.is-active .tb-live-pip {
+  background: #34d399;
+  animation: tbPulse 1.6s ease-in-out infinite;
+}
+
+.tb-live-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin: 8px 2px 0;
+  font-size: 11.5px;
+}
+
+.tb-quota-sub {
+  margin-top: 4px;
+  font-size: 11px;
+}
+
 .tb-live-dot.is-offline {
   background: #f59e0b;
   animation: none;
@@ -596,7 +635,7 @@ html.top-bar-window #observatory-root {
 
 .tb-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
 }
 

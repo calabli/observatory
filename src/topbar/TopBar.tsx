@@ -34,12 +34,19 @@ import {
   appBarColor,
   computeSpeedTokensPerSec,
   DEFAULT_TOP_BAR_CONFIG,
+  formatAgo,
+  formatShortCountdown,
+  hourlyCost,
+  LIVE_ACTIVE_SECONDS,
+  projectTodayCost,
+  shortModelName,
   nextTopBarRange,
   normalizeTopBarConfig,
   shouldShowTopBarModule,
   TOP_BAR_RANGE_LABELS,
   type TopBarConfig,
   type TopBarDisplayInfo,
+  type TopBarLive,
   type UsageSpeedSummary,
 } from "./topBarConfig";
 import {
@@ -54,7 +61,28 @@ import "./topBar.css";
 
 type TopBarData = Pick<Dashboard, "summary" | "byApp" | "trends"> & {
   speed?: UsageSpeedSummary;
+  live?: TopBarLive;
 };
+
+const SHOWN_WIDTH_KEY = "observatory.topBar.shownWidth";
+
+/** Last collapsed width, so the auto-hide strip matches the bar right after a restart. */
+function readShownWidth(): number {
+  try {
+    const v = Number(window.localStorage.getItem(SHOWN_WIDTH_KEY));
+    return Number.isFinite(v) && v >= 200 && v <= 2000 ? v : 480;
+  } catch {
+    return 480;
+  }
+}
+
+function saveShownWidth(width: number) {
+  try {
+    window.localStorage.setItem(SHOWN_WIDTH_KEY, String(Math.round(width)));
+  } catch {
+    // Storage may be unavailable; the strip then starts at the default width.
+  }
+}
 
 const WAVE_COLORS = [
   "#7d6eff",
@@ -107,7 +135,9 @@ export function TopBar() {
   const hideTimer = useRef<number | null>(null);
   const revealAnimTimer = useRef<number | null>(null);
   /** Width of the collapsed bar, reused for the hot strip so it sits where the bar was. */
-  const shownWidthRef = useRef(480);
+  const shownWidthRef = useRef(readShownWidth());
+  // Clock for "x 分钟前" and reset countdowns.
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const rootRef = useRef<HTMLDivElement>(null);
   const primaryBarRef = useRef<HTMLDivElement>(null);
@@ -334,6 +364,8 @@ export function TopBar() {
     refetchInterval: visible && config.enabled ? 30000 : false,
     retry: false,
   });
+  // While tucked away the bar polls slowly; revealing it refreshes at once.
+  const hiddenNow = config.enabled && config.autoHide && !revealed;
 
   const lan = useQuery({
     queryKey: ["top-bar", "lan"],
@@ -383,6 +415,7 @@ export function TopBar() {
   }, [config.range, cycleWindow.endDate, cycleWindow.startDate, dayKey]);
 
   const needSpeed = config.modules.speed || expanded;
+  const needLive = config.modules.pace || config.modules.live || expanded;
 
   const stats = useQuery({
     queryKey: [
@@ -392,6 +425,7 @@ export function TopBar() {
       config.range,
       dayKey,
       needSpeed,
+      needLive,
       config.range === "cycle" ? cycleWindow.startDate : 0,
     ],
     queryFn: () =>
@@ -399,9 +433,11 @@ export function TopBar() {
         ...queryBounds,
         multiDevice: config.scope === "all",
         includeSpeed: needSpeed,
+        includeLive: needLive,
       }),
     enabled: visible && config.enabled && !!status.data,
-    refetchInterval: visible && config.enabled ? 15000 : false,
+    refetchInterval:
+      visible && config.enabled ? (hiddenNow ? 60000 : 15000) : false,
     retry: false,
   });
 
@@ -411,6 +447,7 @@ export function TopBar() {
       "cycle-summary",
       config.scope,
       activePlan.id,
+      activePlan.appType,
       cycleWindow.startDate,
       dayKey,
     ],
@@ -419,20 +456,25 @@ export function TopBar() {
         startDate: cycleWindow.startDate,
         endDate: cycleWindow.endDate,
         multiDevice: config.scope === "all",
+        // A plan tied to one app (Claude's weekly quota) counts only that app.
+        ...(activePlan.appType ? { appType: activePlan.appType } : {}),
       }),
     enabled:
       visible &&
       config.enabled &&
       !!status.data &&
-      config.range !== "cycle" &&
+      (config.range !== "cycle" || !!activePlan.appType) &&
       (config.modules.quota || expanded),
-    refetchInterval: visible && config.enabled ? 30000 : false,
+    refetchInterval:
+      visible && config.enabled ? (hiddenNow ? 120000 : 30000) : false,
     retry: false,
   });
 
   const summary = stats.data?.summary;
   const cycleSummary =
-    config.range === "cycle" ? summary : separateCycleQuery.data?.summary;
+    config.range === "cycle" && !activePlan.appType
+      ? summary
+      : separateCycleQuery.data?.summary;
   const cyclePace = useMemo(
     () => computeCyclePace(activePlan, cycleSummary, cycleWindow, 0),
     [activePlan, cycleSummary, cycleWindow],
@@ -493,6 +535,26 @@ export function TopBar() {
     () => computeSpeedTokensPerSec(stats.data?.speed),
     [stats.data?.speed],
   );
+
+  const live = stats.data?.live;
+  const hourly = hourlyCost(live);
+  const projection =
+    config.range === "today"
+      ? projectTodayCost(Number(summary?.totalCost), nowMs)
+      : null;
+  const latest = live?.latest ?? null;
+  const latestAgo = latest
+    ? Math.max(0, Math.floor(nowMs / 1000) - latest.createdAt)
+    : null;
+  const liveActive = latestAgo !== null && latestAgo < LIVE_ACTIVE_SECONDS;
+  const resetMs = cycleWindow.endDate * 1000 - nowMs;
+
+  useEffect(() => {
+    if (!visible || !config.enabled || hiddenNow) return;
+    setNowMs(Date.now());
+    const t = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(t);
+  }, [visible, config.enabled, hiddenNow, stats.dataUpdatedAt]);
 
   const enabledPeerCount =
     lan.data?.devices.filter((d) => d.enabled).length ?? 0;
@@ -565,7 +627,10 @@ export function TopBar() {
       return;
     }
     lastSizeRef.current = { w: nextW, h: nextH, exp: isOpen };
-    if (!isOpen) shownWidthRef.current = nextW;
+    if (!isOpen && Math.abs(shownWidthRef.current - nextW) > 1) {
+      shownWidthRef.current = nextW;
+      saveShownWidth(nextW);
+    }
     void resizeTopBarWindow(nextW, nextH, isOpen);
   }, [config.enabled, config.mode]);
   syncWindowSizeRef.current = syncWindowSize;
@@ -636,8 +701,10 @@ export function TopBar() {
       }, 260);
       // A quick pass along the edge may never enter the revealed bar: hide again unless it does.
       scheduleAutoHide(2000);
+      // Polling was slow while hidden: fetch fresh figures now.
+      void qc.invalidateQueries({ queryKey: ["top-bar", "dashboard"] });
     }, 120);
-  }, [scheduleAutoHide]);
+  }, [qc, scheduleAutoHide]);
 
   const handleHotLeave = useCallback(() => {
     if (revealTimer.current !== null) {
@@ -733,6 +800,34 @@ export function TopBar() {
       ? Math.round((Number(topApp.summary.totalCost) / totalAppCost) * 100)
       : 0;
 
+  const paceText = hourly !== null ? `${formatMoney(String(hourly))}/h` : "—/h";
+  const renderPace = (withProjection: boolean) => (
+    <span className="tb-num" title="近 1 小时花费">
+      {paceText}
+      {withProjection && projection !== null && (
+        <span className="tb-muted">
+          {" "}
+          · 预计 {formatMoney(String(projection))}
+        </span>
+      )}
+    </span>
+  );
+  const renderLive = (withModel: boolean) =>
+    latest ? (
+      <span
+        className={`tb-live-text${liveActive ? " is-active" : ""}`}
+        title={`最近一次请求：${sourceName(latest.appType)} · ${latest.model || "未知模型"} · ${formatAgo(latestAgo ?? 0)}`}
+      >
+        <span className="tb-live-pip" />
+        {sourceName(latest.appType)}
+        {withModel && latest.model ? ` · ${shortModelName(latest.model)}` : ""}
+        <span className="tb-muted">
+          {" "}
+          {liveActive ? "进行中" : formatAgo(latestAgo ?? 0)}
+        </span>
+      </span>
+    ) : null;
+
   const renderWave = (barCount: number) => {
     const slice =
       trendPoints.length > 0
@@ -803,6 +898,15 @@ export function TopBar() {
           </div>
         </div>
         <div className="tb-card">
+          <div className="tb-card-label">近 1 小时</div>
+          <div className="tb-card-val tb-num">
+            {paceText}
+            <span className="tb-card-sub">
+              {live ? ` · ${live.lastHour.totalRequests}次` : ""}
+            </span>
+          </div>
+        </div>
+        <div className="tb-card">
           <div className="tb-card-label">缓存命中 / 速率</div>
           <div className="tb-card-val tb-num">
             {cacheHitPct !== null ? `${cacheHitPct}%` : "—"}
@@ -814,6 +918,17 @@ export function TopBar() {
           </div>
         </div>
       </div>
+
+      {(latest || projection !== null) && (
+        <div className="tb-live-line">
+          {renderLive(true)}
+          {projection !== null && (
+            <span className="tb-muted">
+              按今日平均速率，预计今日 {formatMoney(String(projection))}
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="tb-body-grid">
         <div className="tb-card">
@@ -893,10 +1008,25 @@ export function TopBar() {
               <span className="tb-muted">{activePlan.name}</span>
               <span className="tb-num">
                 {cyclePace.hasQuota
-                  ? `${quotaPct}%`
-                  : `剩 ${formatCountdown(cycleWindow.remainingMs)}`}
+                  ? `${quotaPct}% · ${formatCountdown(resetMs)}后重置`
+                  : `剩 ${formatCountdown(resetMs)}`}
               </span>
             </div>
+            {cyclePace.hasQuota && (
+              <div className="tb-quota-sub tb-muted">
+                {activePlan.quotaMetric === "cost"
+                  ? `${formatMoney(String(cyclePace.usedValue))} / ${formatMoney(String(cyclePace.limitValue))}`
+                  : activePlan.quotaMetric === "tokens"
+                    ? `${cyclePace.usedValue.toFixed(1)}M / ${cyclePace.limitValue}M tok`
+                    : `${Math.round(cyclePace.usedValue)} / ${cyclePace.limitValue} 次`}
+                {" · "}
+                {cyclePace.status === "over"
+                  ? "已超额"
+                  : cyclePace.status === "fast"
+                    ? "节奏偏快"
+                    : "节奏正常"}
+              </div>
+            )}
             <div className="tb-quota-wide">
               <span
                 className={`tb-quota-fill${quotaWarn ? " is-warn" : ""}`}
@@ -1035,6 +1165,7 @@ export function TopBar() {
               {shouldShowTopBarModule(config, "cost") && (
                 <span className="tb-num tb-cost">{costText}</span>
               )}
+              {shouldShowTopBarModule(config, "pace") && renderPace(false)}
               {config.density === "full" && (
                 <span className="tb-muted">
                   {TOP_BAR_RANGE_LABELS[config.range]}
@@ -1114,11 +1245,19 @@ export function TopBar() {
               >
                 {TOP_BAR_RANGE_LABELS[config.range]}
               </button>
+              {shouldShowTopBarModule(config, "live") &&
+                renderLive(config.density === "full")}
             </div>
 
             <div className="tb-strip-group">
               {shouldShowTopBarModule(config, "cost") && (
                 <span className="tb-num tb-cost">{costText}</span>
+              )}
+              {shouldShowTopBarModule(config, "pace") && (
+                <>
+                  <span className="tb-sep" />
+                  {renderPace(config.density === "full")}
+                </>
               )}
               {shouldShowTopBarModule(config, "tokens") && (
                 <>
@@ -1166,6 +1305,9 @@ export function TopBar() {
                     />
                   </span>
                   <span>{quotaPct}%</span>
+                  <span className="tb-muted" title="距离周期重置">
+                    {formatShortCountdown(resetMs)}
+                  </span>
                 </span>
               )}
               {shouldShowTopBarModule(config, "speed") && (
@@ -1240,10 +1382,24 @@ export function TopBar() {
               {TOP_BAR_RANGE_LABELS[config.range]}
             </button>
 
+            {shouldShowTopBarModule(config, "live") && latest && (
+              <>
+                <span className="tb-sep" />
+                {renderLive(config.density === "full")}
+              </>
+            )}
+
             {shouldShowTopBarModule(config, "cost") && (
               <>
                 <span className="tb-sep" />
                 <span className="tb-num tb-cost">{costText}</span>
+              </>
+            )}
+
+            {shouldShowTopBarModule(config, "pace") && (
+              <>
+                <span className="tb-sep" />
+                {renderPace(config.density === "full")}
               </>
             )}
 
@@ -1300,6 +1456,9 @@ export function TopBar() {
                     />
                   </span>
                   <span>{quotaPct}%</span>
+                  <span className="tb-muted" title="距离周期重置">
+                    {formatShortCountdown(resetMs)}
+                  </span>
                 </span>
               </>
             )}

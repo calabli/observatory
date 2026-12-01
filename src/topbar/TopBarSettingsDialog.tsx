@@ -81,8 +81,22 @@ const MODULE_OPTIONS: {
   { key: "wave", label: "光谱趋势微图", desc: "近期活跃度迷你柱状图" },
   { key: "apps", label: "工具占比彩条", desc: "按费用展示各 AI 工具占比" },
   { key: "cache", label: "缓存命中 & 请求", desc: "缓存命中率与请求次数" },
-  { key: "quota", label: "配额周期进度", desc: "联动已配置的配额周期方案" },
+  {
+    key: "quota",
+    label: "配额周期进度",
+    desc: "联动已配置的配额周期方案，附重置倒计时",
+  },
   { key: "speed", label: "生成速率 (t/s)", desc: "平均输出速度（优先精确值）" },
+  {
+    key: "pace",
+    label: "花费速率 ($/h)",
+    desc: "近 1 小时花费；完整密度另显示按今日平均速率的今日预计",
+  },
+  {
+    key: "live",
+    label: "实时状态",
+    desc: "最近一次请求的工具、模型与时间，2 分钟内显示为进行中",
+  },
   {
     key: "menubarText",
     label: "系统菜单栏同步文字",

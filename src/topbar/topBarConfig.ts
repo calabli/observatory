@@ -14,6 +14,10 @@ export interface TopBarModules {
   cache: boolean;
   quota: boolean;
   speed: boolean;
+  /** Spend over the last hour ($/h), plus today's projection in full density. */
+  pace: boolean;
+  /** Which app and model ran last, and how long ago. */
+  live: boolean;
   menubarText: boolean;
 }
 
@@ -72,6 +76,8 @@ export const DEFAULT_TOP_BAR_MODULES: TopBarModules = {
   cache: true,
   quota: false,
   speed: false,
+  pace: true,
+  live: true,
   menubarText: false,
 };
 
@@ -197,6 +203,8 @@ export function normalizeTopBarConfig(raw: unknown): TopBarConfig {
       cache: bool(rawMods.cache, DEFAULT_TOP_BAR_MODULES.cache),
       quota: bool(rawMods.quota, DEFAULT_TOP_BAR_MODULES.quota),
       speed: bool(rawMods.speed, DEFAULT_TOP_BAR_MODULES.speed),
+      pace: bool(rawMods.pace, DEFAULT_TOP_BAR_MODULES.pace),
+      live: bool(rawMods.live, DEFAULT_TOP_BAR_MODULES.live),
       menubarText: bool(
         rawMods.menubarText,
         DEFAULT_TOP_BAR_MODULES.menubarText,
@@ -272,4 +280,68 @@ export function appBarColor(appType: string): string {
     hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
   }
   return FALLBACK_COLORS[hash % FALLBACK_COLORS.length];
+}
+
+/** Live figures that `tray_dashboard` adds with `includeLive` (computed fresh, not cached). */
+export interface TopBarLive {
+  lastHour: { totalCost: string; totalRequests: number };
+  latest: { appType: string; model: string; createdAt: number } | null;
+  now: number;
+}
+
+/** A request newer than this counts as "running now". */
+export const LIVE_ACTIVE_SECONDS = 120;
+
+/** Spend over the last hour in dollars, or null without data. */
+export function hourlyCost(live?: TopBarLive | null): number | null {
+  if (!live) return null;
+  const value = Number(live.lastHour.totalCost);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * Today's cost projected to midnight at today's average rate. Null in the first hour of
+ * the day (too little to go on) and without spend.
+ */
+export function projectTodayCost(
+  todayCost: number,
+  nowMs: number,
+): number | null {
+  if (!Number.isFinite(todayCost) || todayCost <= 0) return null;
+  const midnight = new Date(nowMs);
+  midnight.setHours(0, 0, 0, 0);
+  const elapsedHours = (nowMs - midnight.getTime()) / 3_600_000;
+  if (elapsedHours < 1) return null;
+  return (todayCost / elapsedHours) * 24;
+}
+
+/** "刚刚", "5 分钟前", "3 小时前", "2 天前". */
+export function formatAgo(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 60) return "刚刚";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.floor(hours / 24)} 天前`;
+}
+
+/** Short countdown for the bar: "2天3时", "4时05分", "12分". */
+export function formatShortCountdown(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "即将重置";
+  const totalMin = Math.floor(ms / 60_000);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const minutes = totalMin % 60;
+  if (days > 0) return `${days}天${hours}时`;
+  if (hours > 0) return `${hours}时${String(minutes).padStart(2, "0")}分`;
+  return `${Math.max(1, minutes)}分`;
+}
+
+/** Drops a vendor prefix ("anthropic/…", "claude-…") and caps the length for the bar. */
+export function shortModelName(model: string, max = 20): string {
+  let name = model.trim();
+  const slash = name.lastIndexOf("/");
+  if (slash >= 0) name = name.slice(slash + 1);
+  name = name.replace(/^claude-/i, "");
+  return name.length > max ? `${name.slice(0, max - 1)}…` : name;
 }

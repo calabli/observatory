@@ -463,3 +463,43 @@ test("The auto-hiding top bar tucks into a strip and slides out on hover", async
   await expect(strip).toBeVisible({ timeout: 3_000 });
   await expect(bar).toHaveCount(0);
 });
+
+test("The top bar shows the hourly spend and what ran last", async ({
+  page,
+}) => {
+  const now = Math.floor(Date.now() / 1000);
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: { result: { enabled: true, mode: "floating", density: "full" } },
+      });
+      return;
+    }
+    if (op !== "tray_dashboard" || !args?.includeLive) {
+      await route.fallback();
+      return;
+    }
+    const response = await route.fetch();
+    const body = await response.json();
+    if (body.result) {
+      body.result.live = {
+        lastHour: { totalCost: "4.2", totalRequests: 23 },
+        latest: {
+          appType: "claude",
+          model: "claude-opus-4-7",
+          createdAt: now - 30,
+        },
+        now,
+      };
+    }
+    await route.fulfill({ response, json: body });
+  });
+  await page.goto("/?surface=top-bar");
+  const bar = page.locator(".tb-pill");
+  await expect(bar.getByTitle("近 1 小时花费")).toContainText("4.20/h");
+  const live = bar.locator(".tb-live-text");
+  await expect(live).toHaveClass(/is-active/);
+  await expect(live).toContainText("opus-4-7");
+  await expect(live).toContainText("进行中");
+});

@@ -176,6 +176,40 @@ impl UsageBackend {
         )
     }
 
+    /// Whether any enabled paired device has synced usage (otherwise "all devices" is just this one).
+    pub fn has_peer_snapshots(&self) -> Result<bool, AppError> {
+        self.db
+            .with_read_connection(lan_usage::projection::has_peer_snapshots)
+    }
+
+    /// Spend over the last hour and the newest record (which app and model ran, and when).
+    fn live_usage(db: &Database, app: Option<&str>) -> Result<Value, AppError> {
+        use rusqlite::OptionalExtension;
+        let now = chrono::Local::now().timestamp();
+        db.with_read_connection(|conn| {
+            let hour =
+                Database::usage_summary_impl(conn, Some(now - 3600), Some(now), app, None, None, false)?;
+            let latest = conn
+                .query_row(
+                    "SELECT app_type, model, created_at FROM proxy_request_logs ORDER BY created_at DESC LIMIT 1",
+                    [],
+                    |r| {
+                        Ok(json!({
+                            "appType": r.get::<_, String>(0)?,
+                            "model": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            "createdAt": r.get::<_, i64>(2)?,
+                        }))
+                    },
+                )
+                .optional()?;
+            Ok(json!({
+                "lastHour": {"totalCost": hour.total_cost, "totalRequests": hour.total_requests},
+                "latest": latest,
+                "now": now,
+            }))
+        })
+    }
+
     pub fn top_bar_config_json(&self) -> Result<Option<String>, AppError> {
         self.db.get_setting("top_bar_config_v1")
     }
@@ -860,35 +894,45 @@ impl UsageBackend {
                     let multi = q.multi_device && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
                     let db = if let Some(peer) = peer { lan_usage::projection::database_for_peer(db, &peer)? } else { Self::query_database(db, multi)? };
                     let (start, end) = (q.filters.start_date, q.filters.end_date);
-                    let epoch = db.write_epoch.load(std::sync::atomic::Ordering::Relaxed);
-                    let key = result_key(&db, epoch, "tray_dashboard", &args);
-                    if let Some(hit) = cached_result(&key) {
-                        return Ok(hit);
-                    }
-                    let include_speed = args
-                        .get("includeSpeed")
+                    // An app filter (a usage cycle tied to one app) narrows the summary and the trend.
+                    let app = q.filters.app_type.clone().filter(|a| !a.is_empty());
+                    let include_live = args
+                        .get("includeLive")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    // The three aggregates are collected into the same read snapshot, so a background scan cannot slip in between them and make the numbers inconsistent.
-                    let value = db.with_read_connection(|conn| {
-                        let summary =
-                            Database::usage_summary_impl(conn, start, end, None, None, None, false)?;
-                        let by_app =
-                            Database::usage_summary_by_app_on_conn(conn, start, end, None, None)?;
-                        let trends =
-                            Database::daily_trends_impl(conn, start, end, None, None, None, false)?;
-                        if include_speed {
-                            let speed = Database::usage_speed_on_conn(conn, start, end)?;
-                            Ok::<_, AppError>(
-                                json!({"summary":summary,"byApp":by_app,"trends":trends,"speed":speed}),
-                            )
-                        } else {
-                            Ok::<_, AppError>(
-                                json!({"summary":summary,"byApp":by_app,"trends":trends}),
-                            )
-                        }
-                    })?;
-                    store_result(key, &value);
+                    let epoch = db.write_epoch.load(std::sync::atomic::Ordering::Relaxed);
+                    let key = result_key(&db, epoch, "tray_dashboard", &args);
+                    let mut value = if let Some(hit) = cached_result(&key) {
+                        hit
+                    } else {
+                        let include_speed = args
+                            .get("includeSpeed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        // The three aggregates are collected into the same read snapshot, so a background scan cannot slip in between them and make the numbers inconsistent.
+                        let value = db.with_read_connection(|conn| {
+                            let summary = Database::usage_summary_impl(
+                                conn, start, end, app.as_deref(), None, None, false,
+                            )?;
+                            let by_app =
+                                Database::usage_summary_by_app_on_conn(conn, start, end, None, None)?;
+                            let trends = Database::daily_trends_impl(
+                                conn, start, end, app.as_deref(), None, None, false,
+                            )?;
+                            let mut value = json!({"summary":summary,"byApp":by_app,"trends":trends});
+                            if include_speed {
+                                value["speed"] = json!(Database::usage_speed_on_conn(conn, start, end)?);
+                            }
+                            Ok::<_, AppError>(value)
+                        })?;
+                        store_result(key, &value);
+                        value
+                    };
+                    if include_live {
+                        // Depends on the clock as well as the data, so it is computed fresh instead of
+                        // living in the epoch-keyed cache: an idle hour has to drop out of the rate.
+                        value["live"] = Self::live_usage(&db, app.as_deref())?;
+                    }
                     Ok(value)
                 })
                 .await
@@ -1963,6 +2007,38 @@ mod tests {
             result_key_at(&db, 1, "tray_dashboard", &week_args, noon),
             "open-ended multi-day query stays cached across hours of the same day"
         );
+    }
+
+    #[test]
+    fn live_usage_reports_the_last_hour_and_the_newest_record() {
+        let db = Database::memory().unwrap();
+        let now = chrono::Local::now().timestamp();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model, input_tokens, output_tokens, total_cost_usd, latency_ms, status_code, created_at, data_source)
+                 VALUES ('old', 'p', 'codex', 'gpt-5', 1, 1, '5', 1, 200, ?1, 'proxy'),
+                        ('new', 'p', 'claude', 'claude-opus-4-7', 1, 1, '2', 1, 200, ?2, 'proxy')",
+                rusqlite::params![now - 7200, now - 60],
+            )
+            .unwrap();
+        let live = UsageBackend::live_usage(&db, None).unwrap();
+        assert_eq!(live["lastHour"]["totalRequests"], 1);
+        assert_eq!(
+            live["lastHour"]["totalCost"]
+                .as_str()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap(),
+            2.0
+        );
+        assert_eq!(live["latest"]["appType"], "claude");
+        assert_eq!(live["latest"]["model"], "claude-opus-4-7");
+        assert_eq!(live["latest"]["createdAt"], now - 60);
+        // An app filter narrows the hourly figure (the newest record stays global).
+        let codex = UsageBackend::live_usage(&db, Some("codex")).unwrap();
+        assert_eq!(codex["lastHour"]["totalRequests"], 0);
     }
 
     #[test]

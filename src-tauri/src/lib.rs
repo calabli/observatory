@@ -591,13 +591,13 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 #[cfg(target_os = "macos")]
                 {
                     if menubar_text {
-                        let title_summary = if multi_device {
-                            backend
-                                .as_ref()
-                                .and_then(|b| b.today_summary_for_scope(true).ok())
-                                .unwrap_or(summary)
-                        } else {
-                            summary
+                        // Without synced peers "all devices" is this machine: reuse the summary
+                        // instead of running the same query again.
+                        let title_summary = match backend.as_ref() {
+                            Some(b) if multi_device && b.has_peer_snapshots().unwrap_or(false) => {
+                                b.today_summary_for_scope(true).unwrap_or(summary)
+                            }
+                            _ => summary,
                         };
                         let _ = tray.set_title(Some(top_bar::format_menubar_title(
                             &title_summary.total_cost,

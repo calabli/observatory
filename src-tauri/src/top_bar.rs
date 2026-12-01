@@ -53,6 +53,10 @@ pub struct TopBarModules {
     pub quota: bool,
     #[serde(default)]
     pub speed: bool,
+    #[serde(default = "default_true")]
+    pub pace: bool,
+    #[serde(default = "default_true")]
+    pub live: bool,
     #[serde(default)]
     pub menubar_text: bool,
 }
@@ -67,6 +71,8 @@ impl Default for TopBarModules {
             cache: true,
             quota: false,
             speed: false,
+            pace: true,
+            live: true,
             menubar_text: false,
         }
     }
@@ -405,7 +411,7 @@ pub fn compute_top_bar_rect(
             } else {
                 (work_x, ww, work_y, wh)
             };
-            let w = ((content_width.clamp(200.0, 960.0)) * scale)
+            let w = ((content_width.clamp(200.0, 1500.0)) * scale)
                 .round()
                 .clamp(200.0, base_w as f64) as u32;
             let h = ((content_height.clamp(4.0, 560.0)) * scale)
@@ -925,7 +931,7 @@ fn position_window_on_monitor(
     let w = match config.mode.as_str() {
         "strip" => base_w,
         "notch" => geom.content_width.clamp(120.0, 900.0).min(base_w),
-        _ => geom.content_width.clamp(200.0, 960.0).min(base_w),
+        _ => geom.content_width.clamp(200.0, 1500.0).min(base_w),
     };
     // Down to 4pt for the auto-hide strip; the visible bar always asks for 36pt or more.
     let h = geom.content_height.clamp(4.0, 560.0).min(max_h);
@@ -1168,10 +1174,61 @@ pub fn apply_single_window_resize(
     }
 }
 
+/// Set by macOS when the display configuration changes (plug, unplug, arrangement, resolution).
+#[cfg(target_os = "macos")]
+static DISPLAYS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Registers a CoreGraphics display reconfiguration callback on the main thread (its run loop
+/// delivers the callback), so the watcher learns about display changes without polling the
+/// screens through the main thread every couple of seconds.
+#[cfg(target_os = "macos")]
+fn register_display_change_callback(app: &tauri::AppHandle) {
+    use std::ffi::c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDisplayRegisterReconfigurationCallback(
+            callback: extern "C" fn(u32, u32, *mut c_void),
+            user_info: *mut c_void,
+        ) -> i32;
+    }
+    extern "C" fn on_display_change(_display: u32, _flags: u32, _user_info: *mut c_void) {
+        DISPLAYS_CHANGED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let _ = app.run_on_main_thread(|| {
+        // SAFETY: registers a plain C callback with no user data; it only sets an atomic flag.
+        unsafe {
+            CGDisplayRegisterReconfigurationCallback(on_display_change, std::ptr::null_mut());
+        }
+    });
+}
+
+/// Whether the displays changed since the last call (macOS); elsewhere the watcher polls.
+#[cfg(desktop)]
+fn take_displays_changed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        DISPLAYS_CHANGED.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 #[cfg(desktop)]
 pub fn start_display_watcher(app: tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    register_display_change_callback(&app);
+    // macOS reports display changes, so the full screen query is only a slow safety net there
+    // (every 30 s); other platforms keep checking every 2 s.
+    #[cfg(target_os = "macos")]
+    const TOPOLOGY_FALLBACK_TICKS: u64 = 60;
+    #[cfg(not(target_os = "macos"))]
+    const TOPOLOGY_FALLBACK_TICKS: u64 = 4;
     std::thread::spawn(move || {
         let mut tick: u64 = 0;
+        // Screens as last resolved; the pointer check in "active" mode reuses them.
+        let mut cached: Vec<ResolvedMonitor> = Vec::new();
         loop {
             let (enabled, display_mode, any_expanded, prev_active, prev_sig) = app
                 .state::<TopBarState>()
@@ -1197,24 +1254,25 @@ pub fn start_display_watcher(app: tauri::AppHandle) {
 
             tick = tick.wrapping_add(1);
             let check_cursor = display_mode == "active" && !any_expanded;
-            let check_topology = tick.is_multiple_of(4);
+            let check_topology = take_displays_changed()
+                || cached.is_empty()
+                || tick.is_multiple_of(TOPOLOGY_FALLBACK_TICKS);
 
-            if check_cursor || check_topology {
-                let resolved = resolve_monitors(&app);
-                let sig: Vec<String> = resolved.iter().map(|m| m.info.id.clone()).collect();
-                let topology_changed = !sig.is_empty() && sig != prev_sig;
-                let cursor_changed = if check_cursor {
-                    let cur = monitor_index_at_cursor(&app, &resolved);
-                    cur.is_some() && cur != prev_active
-                } else {
-                    false
-                };
+            let mut topology_changed = false;
+            if check_topology {
+                cached = resolve_monitors(&app);
+                let sig: Vec<String> = cached.iter().map(|m| m.info.id.clone()).collect();
+                topology_changed = !sig.is_empty() && sig != prev_sig;
+            }
+            let cursor_changed = check_cursor && {
+                let cur = monitor_index_at_cursor(&app, &cached);
+                cur.is_some() && cur != prev_active
+            };
 
-                if topology_changed || cursor_changed {
-                    apply_window_layout(&app);
-                    if topology_changed {
-                        let _ = app.emit("top-bar-display-changed", ());
-                    }
+            if topology_changed || cursor_changed {
+                apply_window_layout(&app);
+                if topology_changed {
+                    let _ = app.emit("top-bar-display-changed", ());
                 }
             }
 
