@@ -744,10 +744,38 @@ html.top-bar-window #observatory-root {
   margin-bottom: 6px;
 }
 
+.tb-app-card {
+  display: flex;
+  flex-direction: column;
+}
+
 .tb-app-rows {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 7px;
+  margin-bottom: 8px;
+}
+
+.tb-app-detail {
+  margin-top: 2px;
+  padding-left: 14px;
+  font-size: 10.5px;
+  color: var(--tb-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The total sits at the bottom of the card, level with the quota bar beside it. */
+.tb-app-total {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--tb-card-border);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .tb-app-row {

@@ -1085,6 +1085,14 @@ test("The top bar shows total expense shares and counts paired peers", async ({
   const other = page.locator(".tb-app-row").filter({ hasText: "其他" });
   await expect(other).toContainText("10%");
   await expect(other).toContainText("$10.00");
+  // Each tool lists its requests and tokens; "其他" adds up the folded tools.
+  const otherEntry = page.locator(".tb-app-entry").filter({ hasText: "其他" });
+  await expect(otherEntry.locator(".tb-app-detail")).toHaveText(
+    "5 次 · 500 tok",
+  );
+  await expect(page.locator(".tb-app-total")).toHaveText(
+    "合计$100.00 · 25 次 · 2.5K tok",
+  );
 });
 
 test("The top bar reports partial, failed, and successful refreshes", async ({

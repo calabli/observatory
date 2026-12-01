@@ -1,74 +1,42 @@
 import {
-  Fragment,
   useCallback,
   useEffect,
   useId,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type FocusEvent as ReactFocusEvent,
   type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  ChevronDown,
-  ExternalLink,
-  EyeOff,
-  RefreshCw,
-  Settings2,
-} from "lucide-react";
-import observatoryMark from "../assets/observatory-mark.svg";
 import { usageCall } from "../native/usageClient";
-import { formatMoney, formatTokens, friendlyError } from "../usage/ui";
+import { friendlyError } from "../usage/ui";
 import { countSyncFailures, type SyncResult } from "../usage/usageShared";
-import { trendTokens } from "../usage/chartData";
-import { presetRange } from "../usage/timeRange";
 import { useLocalDayKey } from "../usage/useLocalDayKey";
 import {
-  computeCyclePace,
-  computeCycleWindow,
-  DEFAULT_CYCLE_PLANS,
-  formatCountdown,
-  normalizeCyclePlan,
-  type UsageCyclePlan,
-} from "../usage/cycles";
-import type { Dashboard, LanStatus, NativeStatus } from "../usage/types";
-import {
-  appBarColor,
-  computeSpeedTokensPerSec,
   DEFAULT_TOP_BAR_CONFIG,
-  formatAgo,
-  formatShortCountdown,
-  hourlyCost,
-  LIVE_ACTIVE_SECONDS,
-  projectTodayCost,
-  shortModelName,
-  nextTopBarRange,
   normalizeTopBarConfig,
-  shouldShowTopBarModule,
-  TOP_BAR_RANGE_LABELS,
   type TopBarConfig,
   type TopBarDisplayInfo,
-  type TopBarLive,
-  type UsageSpeedSummary,
 } from "./topBarConfig";
 import {
   getTopBarDisplayInfo,
   loadTopBarConfig,
   hasPendingTopBarConfigSave,
   resizeTopBarWindow,
-  runTopBarAction,
   saveAndSyncTopBarConfig,
   setTopBarDragOffset,
 } from "./topBarBridge";
+import { TopBarDrawer } from "./TopBarDrawer";
+import {
+  FloatingView,
+  NotchView,
+  StripView,
+  type DrawerButtonProps,
+  type TopBarViewProps,
+} from "./TopBarViews";
+import { useTopBarData } from "./useTopBarData";
 import "./topBar.css";
-
-type TopBarData = Pick<Dashboard, "summary" | "byApp" | "trends"> & {
-  speed?: UsageSpeedSummary;
-  live?: TopBarLive;
-};
 
 const SHOWN_WIDTH_KEY = "observatory.topBar.shownWidth";
 
@@ -88,26 +56,6 @@ function saveShownWidth(width: number) {
   } catch {
     // Storage may be unavailable; the strip then starts at the default width.
   }
-}
-
-const WAVE_COLORS = [
-  "#7d6eff",
-  "#8c6af8",
-  "#9c66f2",
-  "#ae62ea",
-  "#bf5ede",
-  "#d15acf",
-  "#e151be",
-  "#ef47af",
-  "#f841a7",
-  "#ff3ca0",
-];
-
-function waveBarColor(idx: number, len: number): string {
-  const pos = Math.round(
-    (idx / Math.max(1, len - 1)) * (WAVE_COLORS.length - 1),
-  );
-  return WAVE_COLORS[pos] ?? "#7d6eff";
 }
 
 export function TopBar() {
@@ -155,8 +103,6 @@ export function TopBar() {
   const revealAnimTimer = useRef<number | null>(null);
   /** Width of the collapsed bar, reused for the hot strip so it sits where the bar was. */
   const shownWidthRef = useRef(readShownWidth());
-  // Clock for "x 分钟前" and reset countdowns.
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const rootRef = useRef<HTMLDivElement>(null);
   const primaryBarRef = useRef<HTMLDivElement>(null);
@@ -346,10 +292,6 @@ export function TopBar() {
             listen("top-bar-display-changed", () => {
               if (active) refreshDisplay();
             }).then(track),
-            listen("usage-cycles-changed", () => {
-              if (active)
-                void qc.invalidateQueries({ queryKey: ["top-bar", "cycles"] });
-            }).then(track),
           ]);
         })
         .catch(() => {});
@@ -385,166 +327,18 @@ export function TopBar() {
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [clearAnimTimers, clearHoverTimers, closeDrawer, qc, syncDayKey]);
+  }, [clearAnimTimers, clearHoverTimers, closeDrawer, syncDayKey]);
 
-  const status = useQuery({
-    queryKey: ["top-bar", "status"],
-    queryFn: () => usageCall<NativeStatus>("status"),
-    enabled: visible && config.enabled,
-    refetchInterval: visible && config.enabled ? 30000 : false,
-    retry: false,
-  });
   // While tucked away the bar polls slowly; revealing it refreshes at once.
   const hiddenNow = config.enabled && config.autoHide && !revealed;
-
-  const lan = useQuery({
-    queryKey: ["top-bar", "lan"],
-    queryFn: () => usageCall<LanStatus>("lan_status"),
-    enabled: visible && config.enabled && !!status.data,
-    refetchInterval: visible && config.enabled ? 30000 : false,
-    retry: false,
+  const model = useTopBarData({
+    config,
+    visible,
+    expanded,
+    hiddenNow,
+    dayKey,
   });
-
-  const cyclesQuery = useQuery({
-    queryKey: ["top-bar", "cycles"],
-    queryFn: () => usageCall<Partial<UsageCyclePlan>[]>("usage_cycles_get"),
-    enabled:
-      visible &&
-      config.enabled &&
-      (config.modules.quota || config.range === "cycle" || expanded),
-    staleTime: 60_000,
-    refetchInterval: visible && config.enabled ? 60_000 : false,
-    retry: false,
-  });
-
-  const activePlan = useMemo<UsageCyclePlan>(() => {
-    const list = (cyclesQuery.data ?? []).map((item, i) =>
-      normalizeCyclePlan(item, i),
-    );
-    const withQuota = list.find(
-      (p) => p.quotaMetric !== "none" && p.quotaLimit > 0,
-    );
-    return withQuota ?? list[0] ?? DEFAULT_CYCLE_PLANS[0];
-  }, [cyclesQuery.data]);
-
-  const cycleWindow = useMemo(() => {
-    return computeCycleWindow(activePlan, new Date(nowMs), 0);
-  }, [activePlan, nowMs]);
-  const cycleEndMs = cycleWindow.end.getTime();
-  // Queries stop at "now" so the open cycle never reaches into the future. The
-  // cap is applied when a request is sent, not in the query key: a key that
-  // changed with every clock tick would empty the bar each time.
-  const capAtNow = (endDate: number) =>
-    Math.min(endDate, Math.floor(Date.now() / 1000));
-
-  useEffect(() => {
-    if (visible && config.enabled) setNowMs(Date.now());
-  }, [visible, config.enabled, hiddenNow, dayKey]);
-
-  useEffect(() => {
-    if (!visible || !config.enabled) return;
-    const refreshMs = hiddenNow ? 60_000 : 30_000;
-    const delay =
-      activePlan.type === "rolling"
-        ? refreshMs
-        : Math.min(refreshMs, Math.max(0, cycleEndMs - Date.now()));
-    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
-    return () => window.clearTimeout(timer);
-  }, [visible, config.enabled, hiddenNow, activePlan.type, cycleEndMs, nowMs]);
-
-  const queryBounds = useMemo(() => {
-    void dayKey;
-    if (config.range === "cycle") {
-      return {
-        startDate: cycleWindow.startDate,
-        endDate: cycleWindow.endDate,
-      };
-    }
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return presetRange(config.range, today, "open");
-  }, [config.range, cycleWindow.endDate, cycleWindow.startDate, dayKey]);
-
-  const needSpeed = config.modules.speed || expanded;
-  const needLive = config.modules.pace || config.modules.live || expanded;
-  const cycleRange = config.range === "cycle";
-  const cycleApp = cycleRange ? activePlan.appType || undefined : undefined;
-
-  const stats = useQuery({
-    queryKey: [
-      "top-bar",
-      "dashboard",
-      config.scope,
-      config.range,
-      dayKey,
-      needSpeed,
-      needLive,
-      queryBounds,
-      cycleApp,
-    ],
-    queryFn: () =>
-      usageCall<TopBarData>("tray_dashboard", {
-        ...queryBounds,
-        ...(cycleRange ? { endDate: capAtNow(cycleWindow.endDate) } : {}),
-        multiDevice: config.scope === "all",
-        includeSpeed: needSpeed,
-        includeLive: needLive,
-        appType: cycleApp,
-      }),
-    enabled:
-      visible &&
-      config.enabled &&
-      !!status.data &&
-      (!cycleRange || !!cyclesQuery.data),
-    refetchInterval:
-      visible && config.enabled ? (hiddenNow ? 60000 : 15000) : false,
-    retry: false,
-  });
-
-  const separateCycleQuery = useQuery({
-    queryKey: [
-      "top-bar",
-      "cycle-summary",
-      config.scope,
-      activePlan.id,
-      activePlan.appType,
-      cycleWindow.startDate,
-      cycleWindow.endDate,
-      dayKey,
-    ],
-    queryFn: () =>
-      usageCall<TopBarData>("tray_dashboard", {
-        startDate: cycleWindow.startDate,
-        endDate: capAtNow(cycleWindow.endDate),
-        multiDevice: config.scope === "all",
-        // A plan tied to one app (Claude's weekly quota) counts only that app.
-        ...(activePlan.appType ? { appType: activePlan.appType } : {}),
-      }),
-    enabled:
-      visible &&
-      config.enabled &&
-      !!status.data &&
-      !cycleRange &&
-      (config.modules.quota || expanded),
-    refetchInterval:
-      visible && config.enabled ? (hiddenNow ? 120000 : 30000) : false,
-    retry: false,
-  });
-
-  const summary = stats.data?.summary;
-  const quotaQuery = cycleRange ? stats : separateCycleQuery;
-  const quotaUnavailable = cyclesQuery.isError || quotaQuery.isError;
-  const cycleSummary =
-    !quotaUnavailable && cyclesQuery.isSuccess
-      ? quotaQuery.data?.summary
-      : undefined;
-  const cyclePace = useMemo(
-    () =>
-      cycleSummary
-        ? computeCyclePace(activePlan, cycleSummary, cycleWindow, 0)
-        : null,
-    [activePlan, cycleSummary, cycleWindow],
-  );
+  const summary = model.summary;
 
   useEffect(() => {
     const reqs = summary?.totalRequests;
@@ -557,89 +351,6 @@ export function TopBar() {
     }
     lastReqCountRef.current = reqs;
   }, [summary?.totalRequests]);
-
-  const { apps, totalAppCost } = useMemo(() => {
-    const ranked = (stats.data?.byApp ?? [])
-      .map((app) => ({
-        appType: app.appType,
-        cost: Math.max(0, Number(app.summary.totalCost) || 0),
-        color: appBarColor(app.appType),
-      }))
-      .sort((a, b) => b.cost - a.cost);
-    const otherCost = ranked.slice(4).reduce((sum, app) => sum + app.cost, 0);
-    const apps = [
-      ...ranked.slice(0, 4),
-      ...(otherCost > 0
-        ? [{ appType: null, cost: otherCost, color: "var(--tb-muted)" }]
-        : []),
-    ];
-    return {
-      apps,
-      totalAppCost: ranked.reduce((sum, app) => sum + app.cost, 0),
-    };
-  }, [stats.data?.byApp]);
-
-  const recentTrend = useMemo(
-    () => (stats.data?.trends ?? []).slice(-10),
-    [stats.data?.trends],
-  );
-  const trendPoints = useMemo(
-    () => recentTrend.map(trendTokens),
-    [recentTrend],
-  );
-  const trendPeak = useMemo(() => Math.max(1, ...trendPoints), [trendPoints]);
-
-  const cacheHitPct = useMemo(() => {
-    if (!summary) return null;
-    const denom =
-      summary.totalInputTokens +
-      summary.totalCacheReadTokens +
-      summary.totalCacheCreationTokens;
-    if (denom <= 0) return null;
-    return Math.round((summary.totalCacheReadTokens / denom) * 100);
-  }, [summary]);
-
-  const speedInfo = useMemo(
-    () => computeSpeedTokensPerSec(stats.data?.speed),
-    [stats.data?.speed],
-  );
-
-  const live = stats.data?.live;
-  const hourly = hourlyCost(live);
-  const projection =
-    config.range === "today"
-      ? projectTodayCost(Number(summary?.totalCost), nowMs)
-      : null;
-  const latest = live?.latest ?? null;
-  const latestAgo = latest
-    ? Math.max(0, Math.floor(nowMs / 1000) - latest.createdAt)
-    : null;
-  const liveActive = latestAgo !== null && latestAgo < LIVE_ACTIVE_SECONDS;
-  const resetMs = cycleEndMs - nowMs;
-  const rollingLabel =
-    activePlan.type === "rolling"
-      ? `滚动 ${activePlan.rollingHours} 小时`
-      : null;
-
-  const enabledPeerCount =
-    lan.data?.devices.filter(
-      (d) => d.enabled && d.paired && d.deviceId !== lan.data?.local?.deviceId,
-    ).length ?? 0;
-
-  const scopeLabel =
-    config.scope === "all"
-      ? enabledPeerCount > 0
-        ? `全部设备 · ${enabledPeerCount + 1} 台`
-        : "全部设备"
-      : "仅本机";
-
-  const sourceName = useCallback(
-    (appId: string | null) =>
-      appId === null
-        ? "其他"
-        : (status.data?.sources.find((s) => s.id === appId)?.name ?? appId),
-    [status.data?.sources],
-  );
 
   const updateConfig = useCallback((patch: Partial<TopBarConfig>) => {
     if (confirmedConfigRef.current === DEFAULT_TOP_BAR_CONFIG) return;
@@ -746,7 +457,7 @@ export function TopBar() {
     config,
     drawerMounted,
     drawerOpen,
-    stats.data,
+    model.stats.data,
     displayInfo,
     autoHidden,
   ]);
@@ -914,23 +625,6 @@ export function TopBar() {
     }
   }, [closeDrawer, config.hoverExpand, scheduleAutoHide]);
 
-  const costText = summary ? formatMoney(summary.totalCost) : "—";
-  const tokensText = summary ? formatTokens(summary.realTotalTokens) : "—";
-  const quotaPct = cyclePace
-    ? Math.round(cyclePace.hasQuota ? cyclePace.usagePct : cyclePace.timePct)
-    : null;
-  const quotaText =
-    quotaPct === null
-      ? quotaUnavailable
-        ? "额度不可用"
-        : "—"
-      : `${quotaPct}%`;
-  const quotaMessage = quotaUnavailable
-    ? "额度数据暂不可用"
-    : "正在读取额度数据";
-  const quotaClamped = Math.max(0, Math.min(100, quotaPct ?? 0));
-  const quotaWarn =
-    cyclePace?.status === "fast" || cyclePace?.status === "over";
   const saveNotice = (
     <span className="tb-save-error" role="status">
       {configReadFailed
@@ -940,385 +634,23 @@ export function TopBar() {
           : ""}
     </span>
   );
-  const topApp = apps[0];
-  const topAppPct =
-    topApp && totalAppCost > 0
-      ? Math.round((topApp.cost / totalAppCost) * 100)
-      : 0;
 
-  const paceText = hourly !== null ? `${formatMoney(String(hourly))}/h` : "—/h";
-  const renderPace = (withProjection: boolean) => (
-    <span className="tb-num" title="近 1 小时花费">
-      {paceText}
-      {withProjection && projection !== null && (
-        <span className="tb-muted">
-          {" "}
-          · 预计 {formatMoney(String(projection))}
-        </span>
-      )}
-    </span>
-  );
-  const renderLive = (withModel: boolean) =>
-    latest ? (
-      <span
-        className={`tb-live-text${liveActive ? " is-active" : ""}`}
-        title={`最近一次请求：${sourceName(latest.appType)} · ${latest.model || "未知模型"} · ${formatAgo(latestAgo ?? 0)}`}
-      >
-        <span className="tb-live-pip" />
-        {sourceName(latest.appType)}
-        {withModel && latest.model ? ` · ${shortModelName(latest.model)}` : ""}
-        <span className="tb-muted"> {formatAgo(latestAgo ?? 0)}</span>
-      </span>
-    ) : null;
-
-  const renderWave = (barCount: number) => {
-    const slice =
-      trendPoints.length > 0
-        ? trendPoints.slice(-barCount)
-        : Array.from({ length: barCount }, () => 0);
-    return (
-      <span className="tb-wave" title="近期用量趋势">
-        {slice.map((val, i) => (
-          <i
-            key={i}
-            style={{
-              height: `${Math.max(3, Math.round((val / trendPeak) * 15))}px`,
-              background: waveBarColor(i, slice.length),
-              opacity: val > 0 ? 0.95 : 0.3,
-            }}
-          />
-        ))}
-      </span>
-    );
-  };
-
-  const renderAppBar = (widthPx: number) => (
-    <span
-      className="tb-appbar"
-      style={{ width: `${widthPx}px` }}
-      title={apps
-        .map((a) => `${sourceName(a.appType)} ${formatMoney(String(a.cost))}`)
-        .join(" · ")}
-    >
-      {apps.map((a) => {
-        const share = totalAppCost > 0 ? (a.cost / totalAppCost) * 100 : 0;
-        return (
-          <span
-            key={a.appType ?? "other"}
-            style={{
-              width: `${share.toFixed(1)}%`,
-              background: a.color,
-            }}
-          />
-        );
-      })}
-    </span>
-  );
-
-  const show = (key: Parameters<typeof shouldShowTopBarModule>[1]) =>
-    shouldShowTopBarModule(config, key);
-  const full = config.density === "full";
-  const costNode = <span className="tb-num tb-cost">{costText}</span>;
-  const tokensNode = (
-    <span className="tb-num">
-      {tokensText} <span className="tb-muted">tok</span>
-    </span>
-  );
-  const renderApps = (widthPx: number) => (
-    <>
-      {renderAppBar(widthPx)}
-      {full && topApp && (
-        <span className="tb-muted">
-          {sourceName(topApp.appType)} {topAppPct}%
-        </span>
-      )}
-    </>
-  );
-  const cacheNode = (
-    <span className="tb-num">
-      <span className="tb-muted">缓存</span>{" "}
-      {cacheHitPct !== null ? `${cacheHitPct}%` : "—"}
-      {full && summary ? ` · ${summary.totalRequests}次` : ""}
-    </span>
-  );
-  const quotaNode = (
-    <span
-      className="tb-quota-inline tb-num"
-      title={cyclePace ? activePlan.name : quotaMessage}
-    >
-      {cyclePace && (
-        <span className="tb-quota-track">
-          <span
-            className={`tb-quota-fill${quotaWarn ? " is-warn" : ""}`}
-            style={{ width: `${quotaClamped}%` }}
-          />
-        </span>
-      )}
-      <span>{quotaText}</span>
-      <span className="tb-muted" title={rollingLabel ?? "距离周期重置"}>
-        {rollingLabel ?? formatShortCountdown(resetMs)}
-      </span>
-    </span>
-  );
-  const speedNode = (
-    <span className="tb-num">
-      {speedInfo
-        ? `${speedInfo.estimated ? "≈" : ""}${Math.round(speedInfo.value)} t/s`
-        : "— t/s"}
-    </span>
-  );
-  /** Separates the metrics that are shown, so a hidden one never leaves a stray divider. */
-  const withSeps = (items: ReactNode[], lead = false) =>
-    items
-      .filter((item) => item !== false && item !== null && item !== undefined)
-      .map((item, i) => (
-        <Fragment key={i}>
-          {(lead || i > 0) && <span className="tb-sep" />}
-          {item}
-        </Fragment>
-      ));
-
-  const renderDrawerInner = () => (
-    <>
-      <div className="tb-kpi-grid">
-        <div className="tb-card">
-          <div className="tb-card-label">
-            {cycleApp
-              ? `${sourceName(cycleApp)} · 周期`
-              : TOP_BAR_RANGE_LABELS[config.range]}
-            估算费用
-          </div>
-          <div className="tb-card-val tb-num">{costText}</div>
-        </div>
-        <div className="tb-card">
-          <div className="tb-card-label">Token / 请求</div>
-          <div className="tb-card-val tb-num">
-            {tokensText}
-            <span className="tb-card-sub">
-              · {summary ? `${summary.totalRequests}次` : "—"}
-            </span>
-          </div>
-        </div>
-        <div className="tb-card">
-          <div className="tb-card-label">近 1 小时</div>
-          <div className="tb-card-val tb-num">
-            {paceText}
-            <span className="tb-card-sub">
-              {live ? ` · ${live.lastHour.totalRequests}次` : ""}
-            </span>
-          </div>
-        </div>
-        <div className="tb-card">
-          <div className="tb-card-label">缓存命中 / 速率</div>
-          <div className="tb-card-val tb-num">
-            {cacheHitPct !== null ? `${cacheHitPct}%` : "—"}
-            <span className="tb-card-sub">
-              {speedInfo
-                ? `· ${speedInfo.estimated ? "≈" : ""}${Math.round(speedInfo.value)} t/s`
-                : ""}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {(latest || projection !== null) && (
-        <div className="tb-live-line">
-          {renderLive(true)}
-          {projection !== null && (
-            <span className="tb-muted">
-              按今日平均速率，预计今日 {formatMoney(String(projection))}
-            </span>
-          )}
-        </div>
-      )}
-
-      <div className="tb-body-grid">
-        <div className="tb-card">
-          <div className="tb-section-head">
-            <span>工具消耗构成</span>
-            <span>{scopeLabel}</span>
-          </div>
-          <div className="tb-app-rows">
-            {apps.length > 0 ? (
-              apps.map((a) => {
-                const pct =
-                  totalAppCost > 0
-                    ? Math.round((a.cost / totalAppCost) * 100)
-                    : 0;
-                return (
-                  <div className="tb-app-row" key={a.appType ?? "other"}>
-                    <span
-                      className="tb-app-dot"
-                      style={{ background: a.color }}
-                    />
-                    <span className="tb-app-name">{sourceName(a.appType)}</span>
-                    <div className="tb-app-meter">
-                      <span
-                        style={{
-                          width: `${pct}%`,
-                          background: a.color,
-                        }}
-                      />
-                    </div>
-                    <span className="tb-app-cost tb-num">
-                      {formatMoney(String(a.cost))}
-                    </span>
-                    <span className="tb-app-pct tb-num">{pct}%</span>
-                  </div>
-                );
-              })
-            ) : (
-              <div className="tb-card-label">当前时段暂无用量记录</div>
-            )}
-          </div>
-        </div>
-
-        <div className="tb-card">
-          <div className="tb-section-head">
-            <span>趋势分布</span>
-            <span className="tb-num">
-              {speedInfo
-                ? `${speedInfo.estimated ? "≈" : ""}${Math.round(speedInfo.value)} t/s`
-                : TOP_BAR_RANGE_LABELS[config.range]}
-            </span>
-          </div>
-          <div className="tb-chart-bars">
-            {(trendPoints.length > 0
-              ? trendPoints
-              : Array.from({ length: 10 }, () => 0)
-            ).map((val, i, arr) => (
-              <span
-                key={i}
-                style={{
-                  height: `${Math.max(5, Math.round((val / trendPeak) * 42))}px`,
-                  background: waveBarColor(i, arr.length),
-                  opacity: val > 0 ? 0.92 : 0.24,
-                }}
-              />
-            ))}
-          </div>
-          <div className="tb-quota-box">
-            <div className="tb-quota-head">
-              <span className="tb-muted">{activePlan.name}</span>
-              <span className="tb-num">
-                {cyclePace?.hasQuota && `${quotaText} · `}
-                {rollingLabel ?? `距重置 ${formatCountdown(resetMs)}`}
-              </span>
-            </div>
-            {!cyclePace && (
-              <div className="tb-quota-sub tb-muted">{quotaMessage}</div>
-            )}
-            {cyclePace?.hasQuota && (
-              <div className="tb-quota-sub tb-muted">
-                {activePlan.quotaMetric === "cost"
-                  ? `${formatMoney(String(cyclePace.usedValue))} / ${formatMoney(String(cyclePace.limitValue))}`
-                  : activePlan.quotaMetric === "tokens"
-                    ? `${cyclePace.usedValue.toFixed(1)}M / ${cyclePace.limitValue}M tok`
-                    : `${Math.round(cyclePace.usedValue)} / ${cyclePace.limitValue} 次`}
-                {" · "}
-                {cyclePace.status === "over"
-                  ? "已超额"
-                  : cyclePace.status === "fast"
-                    ? "节奏偏快"
-                    : "节奏正常"}
-              </div>
-            )}
-            {cyclePace && (
-              <div className="tb-quota-wide">
-                <span
-                  className={`tb-quota-fill${quotaWarn ? " is-warn" : ""}`}
-                  style={{ width: `${quotaClamped}%` }}
-                />
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-
-      <div className="tb-foot">
-        <div className="tb-foot-group">
-          <button
-            type="button"
-            className="tb-chip"
-            onClick={() =>
-              updateConfig({ range: nextTopBarRange(config.range) })
-            }
-          >
-            范围：{TOP_BAR_RANGE_LABELS[config.range]}
-          </button>
-          <button
-            type="button"
-            className="tb-chip"
-            onClick={() =>
-              updateConfig({
-                scope: config.scope === "all" ? "local" : "all",
-              })
-            }
-          >
-            {scopeLabel}
-          </button>
-          <button
-            type="button"
-            className="tb-chip"
-            onClick={() => void handleManualSync()}
-            disabled={syncing}
-          >
-            <RefreshCw size={11} className={syncing ? "tb-spin" : ""} />
-            刷新
-          </button>
-        </div>
-        <div className="tb-foot-group">
-          <button
-            type="button"
-            className="tb-chip"
-            title="打开顶部信息栏设置"
-            onClick={() => void runTopBarAction("settings")}
-          >
-            <Settings2 size={11} />
-            设置
-          </button>
-          <button
-            type="button"
-            className="tb-chip"
-            title="打开观测台主窗口"
-            onClick={() => void runTopBarAction("open")}
-          >
-            <ExternalLink size={11} />
-            主窗口
-          </button>
-          <button
-            type="button"
-            className="tb-chip"
-            title="隐藏顶部信息栏（可从菜单栏重新开启）"
-            onClick={() => void runTopBarAction("hide")}
-          >
-            <EyeOff size={11} />
-          </button>
-        </div>
-      </div>
-      <div className="tb-sync-status" role="status">
-        {syncMessage}
-      </div>
-    </>
-  );
-
-  const matClass = `tb-mat-${config.material}`;
   const fadeClass = config.autoFade && !drawerOpen ? " tb-auto-fade" : "";
   const pulseClass = flashPulse ? " tb-pulse-flash" : "";
   const openClass = drawerOpen ? " is-open" : "";
   const revealClass = revealAnim ? " tb-reveal" : "";
 
   const drawerLabel = drawerOpen ? "收起详情" : "展开详情";
-  const drawerButtonProps = {
+  const drawerButtonProps: DrawerButtonProps = {
     ref: drawerButtonRef,
-    type: "button" as const,
+    type: "button",
     "aria-label": drawerLabel,
     "aria-controls": drawerId,
     "aria-expanded": drawerOpen,
     title: drawerLabel,
     onClick: toggleDrawer,
   };
-  const renderAnimatedDrawer = (innerClass: string) => (
+  const renderDrawer = (innerClass: string) => (
     <div
       id={drawerId}
       className={`tb-collapse${openClass}`}
@@ -1327,7 +659,16 @@ export function TopBar() {
     >
       {drawerMounted && (
         <div ref={drawerClipRef} className="tb-collapse-clip">
-          <div className={innerClass}>{renderDrawerInner()}</div>
+          <div className={innerClass}>
+            <TopBarDrawer
+              model={model}
+              config={config}
+              updateConfig={updateConfig}
+              syncing={syncing}
+              syncMessage={syncMessage}
+              onSync={() => void handleManualSync()}
+            />
+          </div>
         </div>
       )}
     </div>
@@ -1356,230 +697,31 @@ export function TopBar() {
     );
   }
 
-  if (config.mode === "notch") {
-    // The grid gaps (8px each side) plus this width leave a small margin
-    // around the hardware notch so no text touches its edges.
-    const notchGapWidth = displayInfo.hasNotch
-      ? Math.max(132, Math.round(displayInfo.notchWidth)) + 4
-      : 0;
-    const notchBarHeight = displayInfo.hasNotch
-      ? Math.max(32, Math.round(displayInfo.menuBarHeight))
-      : 30;
-    return (
-      <div
-        ref={rootRef}
-        className="tb-root is-notch"
-        onMouseEnter={handleMouseEnter}
-        onMouseLeave={handleMouseLeave}
-        onBlur={handleFocusLeave}
-      >
-        <div
-          ref={primaryBarRef}
-          className={`tb-notch${openClass}${fadeClass}${pulseClass}${revealClass}`}
-        >
-          <button
-            {...drawerButtonProps}
-            className="tb-notch-head"
-            style={{ height: `${notchBarHeight}px` }}
-          >
-            <span className="tb-notch-wing">
-              <img className="tb-logo" src={observatoryMark} alt="" />
-              {saveNotice}
-              {shouldShowTopBarModule(config, "cost") && (
-                <span className="tb-num tb-cost">{costText}</span>
-              )}
-              {shouldShowTopBarModule(config, "pace") && renderPace(false)}
-              {config.density === "full" && (
-                <span className="tb-muted">
-                  {TOP_BAR_RANGE_LABELS[config.range]}
-                </span>
-              )}
-            </span>
-
-            {notchGapWidth > 0 ? (
-              <span
-                className="tb-notch-gap"
-                style={{ width: `${notchGapWidth}px` }}
-              />
-            ) : (
-              <span className="tb-sep" style={{ margin: "0 9px" }} />
-            )}
-
-            <span className="tb-notch-wing">
-              {show("tokens") && <span className="tb-num">{tokensText}</span>}
-              {show("wave") && renderWave(5)}
-              {show("quota") && (
-                <span
-                  className="tb-num"
-                  title={cyclePace ? activePlan.name : quotaMessage}
-                >
-                  {quotaText}
-                </span>
-              )}
-              <span className={`tb-chevron tb-muted${openClass}`}>
-                <ChevronDown size={12} />
-              </span>
-            </span>
-          </button>
-          {renderAnimatedDrawer("tb-drawer-inline")}
-        </div>
-      </div>
-    );
-  }
-
-  if (config.mode === "strip") {
-    return (
-      <div
-        ref={rootRef}
-        className={`tb-root is-strip ${matClass}`}
-        onMouseEnter={handleMouseEnter}
-        onMouseLeave={handleMouseLeave}
-        onBlur={handleFocusLeave}
-      >
-        <div
-          ref={primaryBarRef}
-          className={`tb-surface tb-strip-shell${openClass}${fadeClass}${pulseClass}${revealClass}`}
-        >
-          <div className="tb-strip">
-            <div className="tb-strip-group tb-strip-controls">
-              <img className="tb-logo" src={observatoryMark} alt="" />
-              <span
-                className={`tb-live-dot${stats.isError ? " is-offline" : ""}`}
-              />
-              {saveNotice}
-              <button
-                type="button"
-                className="tb-chip"
-                onClick={() =>
-                  updateConfig({
-                    scope: config.scope === "all" ? "local" : "all",
-                  })
-                }
-              >
-                {scopeLabel}
-              </button>
-              <button
-                type="button"
-                className="tb-chip"
-                onClick={() =>
-                  updateConfig({ range: nextTopBarRange(config.range) })
-                }
-              >
-                {TOP_BAR_RANGE_LABELS[config.range]}
-              </button>
-            </div>
-
-            <div className="tb-strip-group">
-              {withSeps([
-                show("cost") && costNode,
-                show("pace") && renderPace(full),
-                show("tokens") && tokensNode,
-                show("wave") && renderWave(10),
-                show("apps") && apps.length > 0 && renderApps(66),
-              ])}
-            </div>
-
-            <div className="tb-strip-group">
-              {withSeps([
-                show("cache") && cacheNode,
-                show("quota") && quotaNode,
-                show("speed") && speedNode,
-                show("live") && renderLive(full),
-              ])}
-            </div>
-            <button {...drawerButtonProps} className="tb-chip">
-              {drawerOpen ? "收起" : "详情"}
-              <span className={`tb-chevron${openClass}`}>
-                <ChevronDown size={12} />
-              </span>
-            </button>
-          </div>
-          {renderAnimatedDrawer("tb-drawer-inline tb-strip-drawer")}
-        </div>
-      </div>
-    );
-  }
-
-  // Default: "floating" Touch Bar Capsule (persistent morphing container)
-  const floatingDockedAtTop =
-    config.topPosition === "screen-top" && !displayInfo.hasNotch;
+  const viewProps: TopBarViewProps = {
+    model,
+    config,
+    displayInfo,
+    updateConfig,
+    rootRef,
+    primaryBarRef,
+    rootHandlers: {
+      onMouseEnter: handleMouseEnter,
+      onMouseLeave: handleMouseLeave,
+      onBlur: handleFocusLeave,
+    },
+    stateClass: `${openClass}${fadeClass}${pulseClass}${revealClass}`,
+    drawerOpen,
+    drawerButtonProps,
+    renderDrawer,
+    saveNotice,
+  };
+  if (config.mode === "notch") return <NotchView {...viewProps} />;
+  if (config.mode === "strip") return <StripView {...viewProps} />;
   return (
-    <div
-      ref={rootRef}
-      className={`tb-root is-floating${floatingDockedAtTop ? "" : " is-below-bar"} ${matClass}`}
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
-      onBlur={handleFocusLeave}
-    >
-      <div
-        ref={primaryBarRef}
-        className={`tb-surface tb-pill${floatingDockedAtTop ? " is-top-docked" : ""}${openClass}${fadeClass}${pulseClass}${revealClass}`}
-      >
-        <div className="tb-floating-head">
-          <div className="tb-floating-head-items">
-            <span
-              className="tb-drag-handle"
-              onPointerDown={handleDragStart}
-              title="按住可左右拖动信息栏位置"
-            >
-              <img className="tb-logo" src={observatoryMark} alt="" />
-              <span
-                className={`tb-live-dot${stats.isError ? " is-offline" : ""}`}
-              />
-            </span>
-            {saveNotice}
-
-            <button
-              type="button"
-              className="tb-chip"
-              title="点击切换全部设备 / 仅本机"
-              onClick={() =>
-                updateConfig({
-                  scope: config.scope === "all" ? "local" : "all",
-                })
-              }
-            >
-              {scopeLabel}
-            </button>
-
-            <button
-              type="button"
-              className="tb-chip"
-              title="点击切换时间范围"
-              onClick={() =>
-                updateConfig({ range: nextTopBarRange(config.range) })
-              }
-            >
-              {TOP_BAR_RANGE_LABELS[config.range]}
-            </button>
-
-            <div className="tb-floating-metrics" ref={floatingMetricsRef}>
-              {withSeps(
-                [
-                  show("cost") && costNode,
-                  show("pace") && renderPace(full),
-                  show("tokens") && tokensNode,
-                  show("wave") &&
-                    renderWave(config.density === "compact" ? 6 : 8),
-                  show("apps") && apps.length > 0 && renderApps(full ? 60 : 44),
-                  show("cache") && cacheNode,
-                  show("quota") && quotaNode,
-                  show("speed") && speedNode,
-                  show("live") && renderLive(full),
-                ],
-                true,
-              )}
-            </div>
-          </div>
-
-          <button {...drawerButtonProps} className="tb-icon-btn">
-            <span className={`tb-chevron${openClass}`}>
-              <ChevronDown size={13} />
-            </span>
-          </button>
-        </div>
-        {renderAnimatedDrawer("tb-drawer-inline")}
-      </div>
-    </div>
+    <FloatingView
+      {...viewProps}
+      metricsRef={floatingMetricsRef}
+      onDragStart={handleDragStart}
+    />
   );
 }

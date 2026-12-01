@@ -646,6 +646,28 @@ async fn usage_call(
     Ok(result)
 }
 
+/// Tells the windows when usage data changes, so the top bar refreshes at once
+/// instead of waiting for its next poll. Reading the write epoch is a single
+/// atomic load, so checking every second costs nothing; bursts of writes (a
+/// sync round) produce at most one event per second.
+#[cfg(desktop)]
+fn watch_usage_data(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut last: Option<u64> = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let Some(backend) = app.state::<BackendState>().0.get().cloned() else {
+                continue;
+            };
+            let epoch = backend.data_epoch();
+            if last.is_some_and(|seen| seen != epoch) {
+                let _ = app.emit("usage-data-changed", ());
+            }
+            last = Some(epoch);
+        }
+    });
+}
+
 /// Whether a window hides instead of closing when it is asked to close.
 ///
 /// The main window stays in the tray, and the quick panel is only hidden: a
@@ -686,6 +708,8 @@ pub fn run() {
             observatory_usage_core::config::set_app_config_dir(dir);
         }
 
+        #[cfg(desktop)]
+        watch_usage_data(app.handle().clone());
         #[cfg(desktop)]
         if let Err(e) = setup_tray(app) {
             eprintln!("Tray unavailable: {e}");

@@ -137,6 +137,12 @@ fn restrict_to_owner(dir: &std::path::Path) {
 }
 
 impl UsageBackend {
+    /// Changes whenever usage data is written (never for logs or bookkeeping), so a
+    /// caller can tell cheaply that its figures are out of date.
+    pub fn data_epoch(&self) -> u64 {
+        self.db.data_epoch()
+    }
+
     /// Cache key for the tray's today summary: changes only when data is written
     /// (`data_epoch`) or when the local calendar date rolls over.
     pub fn today_cache_key(&self) -> (u64, i64) {
