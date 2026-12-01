@@ -498,12 +498,13 @@ function App() {
   // the lightweight tray_dashboard so the backend does not also compute
   // request pagination, provider/model stats with medians and the filter
   // dropdowns.
+  // "Today" queries leave endDate open: the engine then counts up to now and keys its
+  // result cache by date, so polls with no new data are cache hits.
   const overviewUsage = useQuery({
     queryKey: ["usage", "overview", dayKey],
     queryFn: () =>
       usageCall<OverviewUsage>("tray_dashboard", {
         startDate: todayStartSec(),
-        endDate: Math.floor(Date.now() / 1000),
       }),
     enabled: page === "overview",
     staleTime: 30000,
@@ -523,7 +524,6 @@ function App() {
     queryFn: () =>
       usageCall<OverviewUsage>("tray_dashboard", {
         startDate: weekStartSec(),
-        endDate: Math.floor(Date.now() / 1000),
       }),
     enabled: page === "overview",
     staleTime: 60000,
@@ -533,7 +533,6 @@ function App() {
     queryFn: () =>
       usageCall<Pick<Dashboard, "summary" | "trends">>("tray_dashboard", {
         startDate: todayStartSec(),
-        endDate: Math.floor(Date.now() / 1000),
         multiDevice: true,
       }),
     enabled: page === "overview",

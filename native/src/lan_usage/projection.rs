@@ -22,6 +22,92 @@ struct CachedProjection {
 // Keep aggregate and one selected peer projection to avoid rebuilding each when both windows are open.
 static CACHE: LazyLock<Mutex<Vec<CachedProjection>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
+/// The paired devices' records imported into the projection schema, before this machine's
+/// records are added and providers are grouped. Local writes (every few seconds while a tool is
+/// in use) invalidate the projection but leave peer snapshots alone, so a rebuild copies this base
+/// page by page instead of parsing and importing every snapshot again.
+struct PeerBase {
+    /// (database instance, local device id, peer selection, fingerprint of the peer data).
+    key: (u64, String, Option<Vec<String>>, u64),
+    conn: Connection,
+}
+
+static PEER_BASES: LazyLock<Mutex<Vec<PeerBase>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+const PEER_BASE_CAPACITY: usize = 4;
+
+/// A selected peer as read for the projection: id, name and its snapshot payload, if any.
+type PeerRow = (String, String, Option<String>);
+
+/// Fingerprint of everything the peer import reads: each selected peer's id, name and snapshot
+/// payload, or for a peer without a snapshot the size and last row of its legacy tables.
+fn peer_fingerprint(read: &Connection, rows: &[PeerRow]) -> Result<u64, AppError> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (id, name, payload) in rows {
+        (id, name).hash(&mut hasher);
+        match payload {
+            Some(payload) => {
+                1u8.hash(&mut hasher);
+                payload.hash(&mut hasher);
+            }
+            None => {
+                0u8.hash(&mut hasher);
+                for table in ["lan_usage_events", "lan_usage_daily"] {
+                    let (count, last): (i64, i64) = read
+                        .query_row(
+                            &format!("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM {table} WHERE device_id = ?1"),
+                            [id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .map_err(sql_error)?;
+                    (count, last).hash(&mut hasher);
+                }
+            }
+        }
+    }
+    Ok(hasher.finish())
+}
+
+/// Builds the peer base: the projection tables with the selected peers imported.
+fn build_peer_base(read: &Connection, rows: Vec<PeerRow>) -> Result<Connection, AppError> {
+    let mut base = Connection::open_in_memory().map_err(sql_error)?;
+    let tx = base.transaction().map_err(sql_error)?;
+    // Only statistics and display names are copied. No settings, keys, messages or
+    // provider configurations enter the projection. Empty pricing avoids repricing
+    // remote records with the receiving machine's local price list.
+    for table in [
+        "proxy_request_logs",
+        "usage_daily_rollups",
+        "providers",
+        "model_pricing",
+    ] {
+        create_table(read, &tx, table)?;
+    }
+    for (id, name, payload) in rows {
+        let export = if let Some(payload) = payload {
+            serde_json::from_str::<UsageExport>(&payload)
+                .map_err(|e| AppError::Message(e.to_string()))?
+        } else {
+            UsageExport {
+                snapshot_version: 0,
+                device: DeviceInfo {
+                    device_id: id.clone(),
+                    device_name: name,
+                    app_version: String::new(),
+                    platform: String::new(),
+                    started_at: 0,
+                },
+                shared_app_types: None,
+                events: legacy_rows(read, "lan_usage_events", &id)?,
+                daily: legacy_rows(read, "lan_usage_daily", &id)?,
+            }
+        };
+        import_peer(&tx, &export)?;
+    }
+    tx.commit().map_err(sql_error)?;
+    Ok(base)
+}
+
 fn sql_error(error: rusqlite::Error) -> AppError {
     AppError::Database(error.to_string())
 }
@@ -361,19 +447,64 @@ fn build_or_reuse(
         return Ok(cached.db.clone());
     }
 
+    // Device set filter: `None` means all enabled paired devices.
+    let peer_filter = match peers {
+        None => String::new(),
+        Some(list) => format!(
+            " AND d.device_id IN ({})",
+            list.iter()
+                .map(|id| format!("'{}'", id.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let peer_rows: Vec<PeerRow> = {
+        let mut stmt = read.prepare(&format!("SELECT d.device_id, d.device_name, s.payload FROM lan_devices d LEFT JOIN lan_usage_snapshots s ON d.device_id = s.device_id WHERE d.enabled = 1 AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || d.device_id) AND d.device_id <> ?1{peer_filter} ORDER BY d.device_id")).map_err(sql_error)?;
+        let rows = stmt
+            .query_map(params![device_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(sql_error)?;
+        rows.collect::<Result<_, _>>().map_err(sql_error)?
+    };
+    let base_key = (
+        db.instance_id,
+        device_id.clone(),
+        peers.map(|list| list.to_vec()),
+        peer_fingerprint(read, &peer_rows)?,
+    );
     let mut target = Connection::open_in_memory().map_err(sql_error)?;
-    let tx = target.transaction().map_err(sql_error)?;
-    // Only statistics and display names are copied. No settings, keys, messages or
-    // provider configurations enter the projection. Empty pricing avoids repricing
-    // remote records with the receiving machine's local price list.
-    for table in [
-        "proxy_request_logs",
-        "usage_daily_rollups",
-        "providers",
-        "model_pricing",
-    ] {
-        create_table(read, &tx, table)?;
+    {
+        let mut bases = PEER_BASES
+            .lock()
+            .map_err(|e| AppError::Message(e.to_string()))?;
+        let index = match bases.iter().position(|base| base.key == base_key) {
+            Some(index) => index,
+            None => {
+                let conn = build_peer_base(read, peer_rows)?;
+                // A base for the same selection with older peer data is never used again.
+                bases.retain(|base| {
+                    base.key.0 != base_key.0 || base.key.1 != base_key.1 || base.key.2 != base_key.2
+                });
+                if bases.len() >= PEER_BASE_CAPACITY {
+                    bases.remove(0);
+                }
+                bases.push(PeerBase {
+                    key: base_key,
+                    conn,
+                });
+                bases.len() - 1
+            }
+        };
+        // One step of -1 pages copies the whole in-memory base at once.
+        let done = rusqlite::backup::Backup::new(&bases[index].conn, &mut target)
+            .and_then(|backup| backup.step(-1))
+            .map_err(sql_error)?;
+        if done != rusqlite::backup::StepResult::Done {
+            return Err(AppError::Message("复制设备快照失败，请稍后重试".into()));
+        }
     }
+    let tx = target.transaction().map_err(sql_error)?;
     let origin = namespace(&device_id);
     for table in ["proxy_request_logs", "usage_daily_rollups"]
         .into_iter()
@@ -394,51 +525,6 @@ fn build_or_reuse(
         for row in rows {
             let (id, app, name) = row.map_err(sql_error)?;
             add_provider(&tx, &origin, &id, &app, &name)?;
-        }
-    }
-    {
-        // Device set filter: `None` means all enabled paired devices.
-        let peer_filter = match peers {
-            None => String::new(),
-            Some(list) => format!(
-                " AND d.device_id IN ({})",
-                list.iter()
-                    .map(|id| format!("'{}'", id.replace('\'', "''")))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
-        let mut peers = read.prepare(&format!("SELECT d.device_id, d.device_name, s.payload FROM lan_devices d LEFT JOIN lan_usage_snapshots s ON d.device_id = s.device_id WHERE d.enabled = 1 AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || d.device_id) AND d.device_id <> ?1{peer_filter}")).map_err(sql_error)?;
-        let rows = peers
-            .query_map(params![device_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(sql_error)?;
-        for row in rows {
-            let (id, name, payload) = row.map_err(sql_error)?;
-            let export = if let Some(payload) = payload {
-                serde_json::from_str::<UsageExport>(&payload)
-                    .map_err(|e| AppError::Message(e.to_string()))?
-            } else {
-                UsageExport {
-                    snapshot_version: 0,
-                    device: DeviceInfo {
-                        device_id: id.clone(),
-                        device_name: name,
-                        app_version: String::new(),
-                        platform: String::new(),
-                        started_at: 0,
-                    },
-                    shared_app_types: None,
-                    events: legacy_rows(read, "lan_usage_events", &id)?,
-                    daily: legacy_rows(read, "lan_usage_daily", &id)?,
-                }
-            };
-            import_peer(&tx, &export)?;
         }
     }
     // Provider selectors are display-name based. Combine matching names/apps across
@@ -525,6 +611,57 @@ mod tests {
         .unwrap();
         storage::store_export(db, &export).unwrap();
         export
+    }
+
+    fn peer_bases_of(db: &Database) -> Vec<u64> {
+        PEER_BASES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|base| base.key.0 == db.instance_id)
+            .map(|base| base.key.3)
+            .collect()
+    }
+
+    fn total_requests(db: &Database) -> u64 {
+        database(db)
+            .unwrap()
+            .get_usage_summary(None, None, None, None, None)
+            .unwrap()
+            .total_requests
+    }
+
+    #[test]
+    fn local_writes_reuse_the_peer_base_and_peer_syncs_replace_it() {
+        let local = Database::memory().unwrap();
+        let peer = Database::memory().unwrap();
+        seed(&local, "proxy");
+        seed(&peer, "proxy");
+        connect(&local, &peer);
+        assert_eq!(total_requests(&local), 2);
+        let bases = peer_bases_of(&local);
+        assert_eq!(bases.len(), 1);
+
+        // A local write rebuilds the projection from the same peer base and includes the new row.
+        local.conn.lock().unwrap().execute(
+            "INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model, input_tokens, output_tokens, total_cost_usd, latency_ms, status_code, created_at, data_source)
+             VALUES ('local-2', 'shared', 'codex', 'raw-model', 1, 1, '1', 1, 200, 1714651300, 'proxy')",
+            [],
+        ).unwrap();
+        assert_eq!(total_requests(&local), 3);
+        assert_eq!(peer_bases_of(&local), bases);
+
+        // A new snapshot from the peer replaces the base.
+        peer.conn.lock().unwrap().execute(
+            "INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model, input_tokens, output_tokens, total_cost_usd, latency_ms, status_code, created_at, data_source)
+             VALUES ('peer-2', 'shared', 'codex', 'raw-model', 1, 1, '1', 1, 200, 1714651300, 'proxy')",
+            [],
+        ).unwrap();
+        storage::store_export(&local, &storage::export_local_usage(&peer).unwrap()).unwrap();
+        assert_eq!(total_requests(&local), 4);
+        let replaced = peer_bases_of(&local);
+        assert_eq!(replaced.len(), 1);
+        assert_ne!(replaced, bases);
     }
 
     #[test]
