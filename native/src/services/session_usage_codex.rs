@@ -6717,7 +6717,12 @@ mod tests {
     #[test]
     fn test_codex_backfill_restores_provider_id_from_prefix_and_session_meta() {
         let dir = tempfile::tempdir().unwrap();
-        let sessions_dir = dir.path().join("sessions/2026/11/29");
+        let sessions_dir = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("11")
+            .join("29");
         fs::create_dir_all(&sessions_dir).unwrap();
         let tid = "019a0000-0000-7000-8000-000000000001";
         let rollout = sessions_dir.join(format!("rollout-2026-11-29T10-00-00-{tid}.jsonl"));
@@ -6783,7 +6788,12 @@ mod tests {
     #[test]
     fn test_codex_extracts_and_backfills_reasoning_effort() {
         let dir = tempfile::tempdir().unwrap();
-        let sessions_dir = dir.path().join("sessions/2026/11/29");
+        let sessions_dir = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("11")
+            .join("29");
         fs::create_dir_all(&sessions_dir).unwrap();
         let tid = "019a0000-0000-7000-8000-000000000099";
         let rollout = sessions_dir.join(format!("rollout-2026-11-29T10-00-00-{tid}.jsonl"));
@@ -6856,7 +6866,12 @@ mod tests {
     #[test]
     fn codex_effort_scan_memo_retains_unchanged_files_across_thread_filters() {
         let dir = tempfile::tempdir().unwrap();
-        let sessions_dir = dir.path().join("sessions/2026/11/29");
+        let sessions_dir = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("11")
+            .join("29");
         std::fs::create_dir_all(&sessions_dir).unwrap();
         let tid_a = "019aaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa";
         let tid_b = "019bbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb";

@@ -319,7 +319,11 @@ impl ScanMemo {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         let seen = if state.pending_hash == Some(pending_hash) {
-            state.files
+            state
+                .files
+                .into_iter()
+                .map(|(k, v)| (Self::path_key(Path::new(&k)), v))
+                .collect()
         } else {
             HashMap::new()
         };
@@ -330,10 +334,19 @@ impl ScanMemo {
         }
     }
 
+    /// Normalize separators and redundant `.` components so paths assembled with `/` or `\`
+    /// (for example on Windows) map to the same memo key as paths returned by `fs::read_dir`.
+    fn path_key(path: &Path) -> String {
+        path.components()
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn stamp(path: &Path) -> Option<(String, String)> {
         let meta = fs::metadata(path).ok()?;
         Some((
-            path.to_string_lossy().into_owned(),
+            Self::path_key(path),
             format!("{}:{}", meta.len(), metadata_modified_nanos(&meta)),
         ))
     }
@@ -1915,6 +1928,26 @@ mod tests {
 
         fs::write(&file, "one\ntwo\n").expect("grow file");
         assert!(!ScanMemo::load(&db, "test_scan_memo", set_a).unchanged(&file));
+    }
+
+    #[test]
+    fn scan_memo_normalizes_equivalent_path_keys() {
+        let db = Database::memory().expect("memory db");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let nested = dir.path().join("sessions").join("2026").join("11");
+        fs::create_dir_all(&nested).expect("create nested dir");
+        let canonical_join = nested.join("a.jsonl");
+        fs::write(&canonical_join, "one\n").expect("write file");
+        let mixed_join = dir.path().join("sessions/2026/./11/a.jsonl");
+
+        let pending = pending_set_hash(["r1"]);
+        let mut memo = ScanMemo::load(&db, "test_scan_memo_norm", pending);
+        memo.mark(&mixed_join);
+        memo.save(&db, &[], pending);
+
+        let reloaded = ScanMemo::load(&db, "test_scan_memo_norm", pending);
+        assert!(reloaded.unchanged(&canonical_join));
+        assert!(reloaded.unchanged(&mixed_join));
     }
 
     fn pricing_test_message(model: &str) -> ParsedAssistantUsage {
