@@ -51,6 +51,9 @@ test("normalizeTopBarConfig falls back cleanly on invalid or partial input", () 
     normalizeTopBarConfig({ topPosition: "bottom" }).topPosition,
     "below-menubar",
   );
+  assert.equal(normalizeTopBarConfig({}).autoHide, false);
+  assert.equal(normalizeTopBarConfig({ autoHide: true }).autoHide, true);
+  assert.equal(normalizeTopBarConfig({ autoHide: "yes" }).autoHide, false);
 });
 
 test("compact density keeps only core metrics while standard and full honor all module flags", () => {

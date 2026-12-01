@@ -433,3 +433,33 @@ test("The effort filter says when older daily totals are left out", async ({
   await effort.selectOption("high");
   await expect(page.getByText(/等级筛选只统计/)).toBeVisible();
 });
+
+test("The auto-hiding top bar tucks into a strip and slides out on hover", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op !== "top_bar_config_get") {
+      await route.fallback();
+      return;
+    }
+    await route.fulfill({
+      json: {
+        result: { enabled: true, mode: "floating", autoHide: true },
+      },
+    });
+  });
+  await page.goto("/?surface=top-bar");
+  const strip = page.getByLabel("显示用量信息栏");
+  await expect(strip).toBeVisible();
+  await expect(page.locator(".tb-pill")).toHaveCount(0);
+
+  await strip.hover();
+  const bar = page.locator(".tb-pill");
+  await expect(bar).toBeVisible();
+
+  // Leaving the bar tucks it away again.
+  await page.mouse.move(5, 400);
+  await expect(strip).toBeVisible({ timeout: 3_000 });
+  await expect(bar).toHaveCount(0);
+});

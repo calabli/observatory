@@ -29,6 +29,8 @@ export interface TopBarConfig {
   topPosition: TopBarTopPosition;
   hoverExpand: boolean;
   autoFade: boolean;
+  /** Tuck the bar into a thin strip at the screen edge until the pointer touches it. */
+  autoHide: boolean;
   dragOffsetX: number;
   modules: TopBarModules;
 }
@@ -85,6 +87,7 @@ export const DEFAULT_TOP_BAR_CONFIG: TopBarConfig = {
   topPosition: "below-menubar",
   hoverExpand: true,
   autoFade: false,
+  autoHide: false,
   dragOffsetX: 0,
   modules: { ...DEFAULT_TOP_BAR_MODULES },
 };
@@ -184,6 +187,7 @@ export function normalizeTopBarConfig(raw: unknown): TopBarConfig {
     topPosition,
     hoverExpand: bool(obj.hoverExpand, DEFAULT_TOP_BAR_CONFIG.hoverExpand),
     autoFade: bool(obj.autoFade, DEFAULT_TOP_BAR_CONFIG.autoFade),
+    autoHide: bool(obj.autoHide, DEFAULT_TOP_BAR_CONFIG.autoHide),
     dragOffsetX: num(obj.dragOffsetX, DEFAULT_TOP_BAR_CONFIG.dragOffsetX),
     modules: {
       cost: bool(rawMods.cost, DEFAULT_TOP_BAR_MODULES.cost),

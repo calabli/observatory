@@ -97,6 +97,9 @@ pub struct TopBarConfig {
     pub hover_expand: bool,
     #[serde(default)]
     pub auto_fade: bool,
+    /// Tuck the bar into a thin strip at the screen edge until the pointer touches it.
+    #[serde(default)]
+    pub auto_hide: bool,
     #[serde(default)]
     pub drag_offset_x: f64,
     #[serde(default)]
@@ -117,6 +120,7 @@ impl Default for TopBarConfig {
             top_position: default_top_position(),
             hover_expand: true,
             auto_fade: false,
+            auto_hide: false,
             drag_offset_x: 0.0,
             modules: TopBarModules::default(),
         }
@@ -375,9 +379,9 @@ pub fn compute_top_bar_rect(
     match mode {
         "strip" => {
             let max_h = if dock_top { mh } else { wh };
-            let h = ((content_height.clamp(30.0, 560.0)) * scale)
+            let h = ((content_height.clamp(4.0, 560.0)) * scale)
                 .round()
-                .clamp(30.0, max_h as f64) as u32;
+                .clamp(4.0, max_h as f64) as u32;
             if dock_top {
                 (monitor_x, monitor_y, mw, h)
             } else {
@@ -385,12 +389,12 @@ pub fn compute_top_bar_rect(
             }
         }
         "notch" => {
-            let w = ((content_width.clamp(240.0, 900.0)) * scale)
+            let w = ((content_width.clamp(120.0, 900.0)) * scale)
                 .round()
-                .clamp(240.0, mw as f64) as u32;
-            let h = ((content_height.clamp(30.0, 560.0)) * scale)
+                .clamp(120.0, mw as f64) as u32;
+            let h = ((content_height.clamp(4.0, 560.0)) * scale)
                 .round()
-                .clamp(30.0, mh as f64) as u32;
+                .clamp(4.0, mh as f64) as u32;
             let x = monitor_x + ((mw as i32 - w as i32) / 2);
             (x, monitor_y, w, h)
         }
@@ -404,9 +408,9 @@ pub fn compute_top_bar_rect(
             let w = ((content_width.clamp(200.0, 960.0)) * scale)
                 .round()
                 .clamp(200.0, base_w as f64) as u32;
-            let h = ((content_height.clamp(30.0, 560.0)) * scale)
+            let h = ((content_height.clamp(4.0, 560.0)) * scale)
                 .round()
-                .clamp(30.0, max_h as f64) as u32;
+                .clamp(4.0, max_h as f64) as u32;
             let centered = base_x as f64 + (base_w as f64 - w as f64) / 2.0 + drag_offset_x * scale;
             let min_x = base_x as f64;
             let max_x = (base_x as f64 + base_w as f64 - w as f64).max(min_x);
@@ -920,10 +924,11 @@ fn position_window_on_monitor(
 
     let w = match config.mode.as_str() {
         "strip" => base_w,
-        "notch" => geom.content_width.clamp(240.0, 900.0).min(base_w),
+        "notch" => geom.content_width.clamp(120.0, 900.0).min(base_w),
         _ => geom.content_width.clamp(200.0, 960.0).min(base_w),
     };
-    let h = geom.content_height.clamp(28.0, 560.0).min(max_h);
+    // Down to 4pt for the auto-hide strip; the visible bar always asks for 36pt or more.
+    let h = geom.content_height.clamp(4.0, 560.0).min(max_h);
     let origin_x = match config.mode.as_str() {
         "strip" => base_x,
         "notch" => base_x + (base_w - w) / 2.0,
@@ -1277,6 +1282,8 @@ mod tests {
         assert_eq!(cfg.display_mode, "primary");
         // Missing or unknown positions sit below the menu bar so the menu bar stays clickable.
         assert_eq!(cfg.top_position, "below-menubar");
+        assert!(!cfg.auto_hide);
+        assert!(TopBarConfig::from_json_str(Some(r#"{"autoHide":true}"#)).auto_hide);
         assert_eq!(cfg.drag_offset_x, 2000.0);
         assert!(cfg.modules.menubar_text);
         assert!(cfg.modules.cost);

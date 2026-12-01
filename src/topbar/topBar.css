@@ -104,6 +104,44 @@ html.top-bar-window #observatory-root {
   opacity: 1;
 }
 
+/* Auto-hide: the thin strip left at the screen edge while the bar is tucked away. */
+.tb-root.tb-hot-root {
+  padding: 0;
+}
+
+.tb-hot {
+  background: rgba(127, 127, 127, 0.22);
+  border-radius: 0 0 3px 3px;
+  cursor: default;
+}
+
+/* In notch mode on a notched screen the strip is the notch itself. */
+.tb-hot.is-notch {
+  background: #000;
+  border-radius: 0 0 10px 10px;
+}
+
+.tb-reveal {
+  animation: tb-reveal 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes tb-reveal {
+  from {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tb-reveal {
+    animation: none;
+  }
+}
+
 /* Floating Touch Bar Capsule (persistent morphing shell) */
 .tb-pill {
   min-width: 240px;

@@ -549,6 +549,21 @@ export function TopBarSettingsDialog({
                 }
               />
             </label>
+            <label className="tb-check-item">
+              <span>
+                自动隐藏
+                <small>
+                  平时收成屏幕顶边一条细线（刘海模式藏进刘海），鼠标碰到时滑出，移开后自动收起
+                </small>
+              </span>
+              <input
+                type="checkbox"
+                checked={config.autoHide}
+                onChange={() =>
+                  commit((prev) => ({ ...prev, autoHide: !prev.autoHide }))
+                }
+              />
+            </label>
           </div>
         </div>
 

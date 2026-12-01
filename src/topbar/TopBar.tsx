@@ -100,6 +100,14 @@ export function TopBar() {
   const [visible, setVisible] = useState(
     document.visibilityState === "visible",
   );
+  // Auto-hide: while hidden the window shrinks to a thin hot strip; touching it reveals the bar.
+  const [revealed, setRevealed] = useState(false);
+  const [revealAnim, setRevealAnim] = useState(false);
+  const revealTimer = useRef<number | null>(null);
+  const hideTimer = useRef<number | null>(null);
+  const revealAnimTimer = useRef<number | null>(null);
+  /** Width of the collapsed bar, reused for the hot strip so it sits where the bar was. */
+  const shownWidthRef = useRef(480);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const primaryBarRef = useRef<HTMLDivElement>(null);
@@ -230,6 +238,10 @@ export function TopBar() {
   }, [closeDrawer, openDrawer]);
 
   const expanded = drawerMounted;
+  const autoHidden =
+    config.enabled && config.autoHide && !revealed && !drawerMounted;
+  const autoHiddenRef = useRef(autoHidden);
+  autoHiddenRef.current = autoHidden;
 
   useEffect(() => {
     let active = true;
@@ -515,7 +527,8 @@ export function TopBar() {
   // invisible areas never swallow clicks on windows underneath. Skips updates
   // mid-animation so macOS NSWindow stays rock-steady while CSS animates at 120fps.
   const syncWindowSize = useCallback(() => {
-    if (!config.enabled || animatingRef.current) return;
+    if (!config.enabled || animatingRef.current || autoHiddenRef.current)
+      return;
     if (drawerMountedRef.current && !drawerOpenRef.current) return;
     const rootEl = rootRef.current;
     const barEl = primaryBarRef.current;
@@ -552,6 +565,7 @@ export function TopBar() {
       return;
     }
     lastSizeRef.current = { w: nextW, h: nextH, exp: isOpen };
+    if (!isOpen) shownWidthRef.current = nextW;
     void resizeTopBarWindow(nextW, nextH, isOpen);
   }, [config.enabled, config.mode]);
   syncWindowSizeRef.current = syncWindowSize;
@@ -569,7 +583,68 @@ export function TopBar() {
     drawerOpen,
     stats.data,
     displayInfo,
+    autoHidden,
   ]);
+
+  // The hot strip: notch-sized and black on a notched screen in notch mode (so it disappears
+  // into the notch), otherwise a 5px line where the bar was.
+  const notchHot = config.mode === "notch" && displayInfo.hasNotch;
+  const hotW = notchHot
+    ? Math.max(120, Math.round(displayInfo.notchWidth))
+    : Math.max(200, shownWidthRef.current);
+  const hotH = notchHot
+    ? Math.max(4, Math.round(displayInfo.menuBarHeight))
+    : 5;
+  useLayoutEffect(() => {
+    if (!autoHidden) return;
+    // Forget the bar's size so revealing resizes the window back.
+    lastSizeRef.current = null;
+    void resizeTopBarWindow(hotW, hotH, false);
+  }, [autoHidden, hotW, hotH]);
+
+  useEffect(
+    () => () => {
+      for (const t of [revealTimer, hideTimer, revealAnimTimer]) {
+        if (t.current !== null) window.clearTimeout(t.current);
+      }
+    },
+    [],
+  );
+
+  const scheduleAutoHide = useCallback((delay: number) => {
+    if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
+    hideTimer.current = null;
+    if (!configRef.current.autoHide) return;
+    hideTimer.current = window.setTimeout(() => {
+      hideTimer.current = null;
+      // Waits for an open drawer to finish closing (autoHidden needs it unmounted).
+      setRevealed(false);
+    }, delay);
+  }, []);
+
+  const handleHotEnter = useCallback(() => {
+    if (revealTimer.current !== null) return;
+    revealTimer.current = window.setTimeout(() => {
+      revealTimer.current = null;
+      setRevealed(true);
+      setRevealAnim(true);
+      if (revealAnimTimer.current !== null)
+        window.clearTimeout(revealAnimTimer.current);
+      revealAnimTimer.current = window.setTimeout(() => {
+        revealAnimTimer.current = null;
+        setRevealAnim(false);
+      }, 260);
+      // A quick pass along the edge may never enter the revealed bar: hide again unless it does.
+      scheduleAutoHide(2000);
+    }, 120);
+  }, [scheduleAutoHide]);
+
+  const handleHotLeave = useCallback(() => {
+    if (revealTimer.current !== null) {
+      window.clearTimeout(revealTimer.current);
+      revealTimer.current = null;
+    }
+  }, []);
 
   const handleDragStart = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
@@ -611,6 +686,10 @@ export function TopBar() {
   );
 
   const handleMouseEnter = useCallback(() => {
+    if (hideTimer.current !== null) {
+      window.clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
     if (!config.hoverExpand) return;
     if (hoverCloseTimer.current !== null) {
       window.clearTimeout(hoverCloseTimer.current);
@@ -632,13 +711,14 @@ export function TopBar() {
       window.clearTimeout(hoverOpenTimer.current);
       hoverOpenTimer.current = null;
     }
+    scheduleAutoHide(800);
     if (config.hoverExpand && drawerMountedRef.current) {
       hoverCloseTimer.current = window.setTimeout(() => {
         hoverCloseTimer.current = null;
         closeDrawer(false);
       }, 240);
     }
-  }, [closeDrawer, config.hoverExpand]);
+  }, [closeDrawer, config.hoverExpand, scheduleAutoHide]);
 
   const costText = summary ? formatMoney(summary.totalCost) : "—";
   const tokensText = summary ? formatTokens(summary.realTotalTokens) : "—";
@@ -895,6 +975,7 @@ export function TopBar() {
   const fadeClass = config.autoFade && !drawerOpen ? " tb-auto-fade" : "";
   const pulseClass = flashPulse ? " tb-pulse-flash" : "";
   const openClass = drawerOpen ? " is-open" : "";
+  const revealClass = revealAnim ? " tb-reveal" : "";
 
   const renderAnimatedDrawer = (innerClass: string) =>
     drawerMounted ? (
@@ -904,6 +985,24 @@ export function TopBar() {
         </div>
       </div>
     ) : null;
+
+  if (autoHidden) {
+    return (
+      <div className="tb-root tb-hot-root">
+        <div
+          className={`tb-hot${notchHot ? " is-notch" : ""}`}
+          style={{
+            width: config.mode === "strip" ? "100%" : `${hotW}px`,
+            height: `${hotH}px`,
+          }}
+          onMouseEnter={handleHotEnter}
+          onMouseLeave={handleHotLeave}
+          title="移到这里显示用量信息栏"
+          aria-label="显示用量信息栏"
+        />
+      </div>
+    );
+  }
 
   if (config.mode === "notch") {
     // The grid gaps (8px each side) plus this width leave a small margin
@@ -923,7 +1022,7 @@ export function TopBar() {
       >
         <div
           ref={primaryBarRef}
-          className={`tb-notch${openClass}${fadeClass}${pulseClass}`}
+          className={`tb-notch${openClass}${fadeClass}${pulseClass}${revealClass}`}
         >
           <div
             className="tb-notch-head"
@@ -983,7 +1082,7 @@ export function TopBar() {
       >
         <div
           ref={primaryBarRef}
-          className={`tb-surface tb-strip-shell${openClass}${fadeClass}${pulseClass}`}
+          className={`tb-surface tb-strip-shell${openClass}${fadeClass}${pulseClass}${revealClass}`}
         >
           <div className="tb-strip">
             <div className="tb-strip-group">
@@ -1102,7 +1201,7 @@ export function TopBar() {
     >
       <div
         ref={primaryBarRef}
-        className={`tb-surface tb-pill${floatingDockedAtTop ? " is-top-docked" : ""}${openClass}${fadeClass}${pulseClass}`}
+        className={`tb-surface tb-pill${floatingDockedAtTop ? " is-top-docked" : ""}${openClass}${fadeClass}${pulseClass}${revealClass}`}
       >
         <div className="tb-floating-head">
           <div className="tb-floating-head-items">
