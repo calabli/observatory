@@ -6,6 +6,13 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.31] - 2026-12-01
+
+- History repair & daily rollups: merging daily rollups now normalizes mixed input-token semantics and adds costs in fixed-point `Decimal` (avoiding SQLite float scientific notation and latency-sum overflow), and dry-run previews simulate placeholder rollup provider remaps so previewed rollup recalculations match execution.
+- Multi-device sync & projection: peer detection now recognizes legacy `lan_usage_events` and `lan_usage_daily` tables while excluding the local device ID; projection and peer-base caches release locks during rebuilds and use LRU eviction so hot all-device bases stay cached.
+- Caching & effort backfills: open-ended intraday queries now key the result cache by local hour and keep exact `00:00:00` queries on today; effort scan memos fingerprint the exact pending set rather than row counts, and Codex backfills retain unchanged files skipped by thread filters.
+- Markets & Pricing: partial sparkline hits with a refused fetch preserve the stale cooldown on returned symbols and run cache updates outside React state updaters; renaming a model price or moving it across providers now replaces the previous entry atomically in one transaction.
+
 ## [0.1.30] - 2026-12-01
 
 - Multi-device performance: the paired devices' synced usage is kept as a cached base, so a local write (every few seconds while a coding tool is in use) rebuilds the all-device view by copying that base and re-adding local records instead of parsing and importing every peer snapshot again; a peer sync replaces the base.
