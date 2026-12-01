@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.32] - 2026-12-01
+
+- Top Usage Bar (Touch Bar / Dynamic Notch): added an always-on-top, non-activating desktop usage bar (`top-bar`) with three live-switchable layouts in Settings — **Floating Touch Bar Capsule** (draggable horizontally), **Dynamic Notch Island** (auto-detects MacBook hardware notch width and height via `NSScreen`), and **Ultra-thin Top Strip** — plus three materials (**OLED Black**, **Dark Glass**, **Light Glass**), three information densities (**Compact / Standard / Full**), and smooth two-phase spring expand/collapse animations with unified bar-to-drawer width sync.
+- Customizable modules & macOS menu bar text: choose any combination of live cost, normalized tokens, spectrum trend sparkline, per-tool stacked share bar, cache hit rate & request count, active quota cycle progress, output speed (`t/s`), and optional inline macOS menu bar summary text (`$xx.xx · x.xM`) alongside tray menu quick toggles.
+- Multi-monitor & true top-edge docking: added **Display Placement** switching (**Primary Display**, **Follow Mouse Display**, **All Displays Simultaneously**, or **Specific Display** with live per-monitor notch/resolution detection and hot-plug sync) and **Top Docking Position** (**Flush at Screen Top** via KVO-safe macOS top-edge placement, or **Below Menu Bar**).
+
 ## [0.1.31] - 2026-12-01
 
 - History repair & daily rollups: merging daily rollups now normalizes mixed input-token semantics and adds costs in fixed-point `Decimal` (avoiding SQLite float scientific notation and latency-sum overflow), and dry-run previews simulate placeholder rollup provider remaps so previewed rollup recalculations match execution.
