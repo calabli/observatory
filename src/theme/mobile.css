@@ -1044,10 +1044,6 @@
   font-size: 20px;
 }
 
-#observatory-root .obs-shell.mobile-shell .insights-modal-backdrop {
-  padding: 8px;
-}
-
 #observatory-root .obs-shell.mobile-shell .insights-modal,
 #observatory-root .obs-shell.mobile-shell .insights-modal.wide {
   width: 100%;

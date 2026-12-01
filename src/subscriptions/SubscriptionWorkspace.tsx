@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { scanRevisionInterval } from "../native/usageEvents";
+import { scanRevisionInterval, useUsageRefresh } from "../native/usageEvents";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarClock,
@@ -65,6 +65,10 @@ type Summary = {
   }[];
 };
 const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+const SUBSCRIPTION_USAGE_KEYS = [
+  ["subscriptions", "usage"],
+  ["subscriptions", "billing-weeks"],
+] as const;
 const defaultRule: WeeklyRule = {
   startDay: 4,
   startTime: "19:00:00",
@@ -163,6 +167,7 @@ function ClockSelect({
 }
 function SubscriptionWorkspaceImpl() {
   const qc = useQueryClient();
+  const refreshFromRevision = useUsageRefresh(SUBSCRIPTION_USAGE_KEYS);
   const initial = useMemo(() => readUi(), []);
   const records = useQuery({
     queryKey: ["subscriptions"],
@@ -190,9 +195,8 @@ function SubscriptionWorkspaceImpl() {
   // subscription usage.
   useEffect(() => {
     if (revision.data?.epoch === undefined) return;
-    void qc.invalidateQueries({ queryKey: ["subscriptions", "usage"] });
-    void qc.invalidateQueries({ queryKey: ["subscriptions", "billing-weeks"] });
-  }, [revision.data?.epoch, qc]);
+    refreshFromRevision();
+  }, [revision.data?.epoch, refreshFromRevision]);
   const save = useMutation({
     mutationFn: (items: Subscription[]) =>
       usageCall("subscriptions_save", { subscriptions: items }),

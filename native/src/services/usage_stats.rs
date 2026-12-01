@@ -1771,7 +1771,7 @@ impl Database {
             let fresh_input = fresh_input_sql("l");
             let sql = format!(
                 "SELECT
-                    CAST((l.created_at - ?1) / ?3 AS INTEGER) as bucket_idx,
+                    MIN(CAST((l.created_at - ?1) / ?3 AS INTEGER), ?4) as bucket_idx,
                     COUNT(*) as request_count,
                     COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost,
                     COALESCE(SUM({fresh_input} + l.output_tokens), 0) as total_tokens,
@@ -1809,19 +1809,16 @@ impl Database {
                 Box::new(start_ts),
                 Box::new(end_ts),
                 Box::new(bucket_seconds),
+                // The inclusive end can sit exactly at the next hour boundary.
+                // Group it with the last bucket before aggregating.
+                Box::new(bucket_count - 1),
             ];
             all_params.extend(extra_params);
             let param_refs: Vec<&dyn rusqlite::ToSql> =
                 all_params.iter().map(|p| p.as_ref()).collect();
             let rows = stmt.query_map(param_refs.as_slice(), row_mapper)?;
             for row in rows {
-                let (mut bucket_idx, stat) = row?;
-                if bucket_idx < 0 {
-                    continue;
-                }
-                if bucket_idx >= bucket_count {
-                    bucket_idx = bucket_count - 1;
-                }
+                let (bucket_idx, stat) = row?;
                 map.insert(bucket_idx, stat);
             }
 

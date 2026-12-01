@@ -23,6 +23,7 @@ export function CycleNavigator({
   window,
   offset,
   summary,
+  quotaUnavailable,
   linkedAppName,
   onSelectPlan,
   onPrev,
@@ -37,6 +38,7 @@ export function CycleNavigator({
   window: CycleWindow;
   offset: number;
   summary: UsageSummary | undefined;
+  quotaUnavailable: boolean;
   linkedAppName?: string;
   onSelectPlan: (id: string) => void;
   onPrev: () => void;
@@ -179,88 +181,106 @@ export function CycleNavigator({
       </div>
 
       {/* Row 3: Pace & Quota Progress Strip */}
-      <div className="usage-cycle-pace">
-        <div className="usage-cycle-pace-head">
-          <div className="usage-cycle-pace-left">
-            <span className="muted">
-              {pace.hasQuota ? "周期额度进度" : "周期时间进度"}
-            </span>
-            <strong className="tabular-nums">
-              {pace.hasQuota
-                ? `${formatQuotaValue(pace.usedValue, activePlan.quotaMetric)} / ${formatQuotaValue(pace.limitValue, activePlan.quotaMetric)} (${pace.usagePct.toFixed(1)}%)`
-                : `本周期已过 ${pace.timePct.toFixed(1)}%`}
-            </strong>
-            <span className={`usage-cycle-verdict tone-${pace.status}`}>
-              {statusLabel}
-            </span>
+      {pace.hasQuota && (!summary || quotaUnavailable) ? (
+        <div className="usage-cycle-pace" role="status">
+          <div className="usage-cycle-pace-head">
+            <div className="usage-cycle-pace-left">
+              <span className="muted">周期额度进度</span>
+              <strong>
+                {quotaUnavailable ? "额度数据暂不可用" : "正在读取额度数据"}
+              </strong>
+            </div>
           </div>
-          <div className="usage-cycle-pace-right muted tabular-nums">
-            {pace.hasQuota ? (
-              pace.projectedValue !== null ? (
-                <>
-                  按当前速率预计本周期{" "}
-                  <b>
+        </div>
+      ) : (
+        <div className="usage-cycle-pace">
+          <div className="usage-cycle-pace-head">
+            <div className="usage-cycle-pace-left">
+              <span className="muted">
+                {pace.hasQuota ? "周期额度进度" : "周期时间进度"}
+              </span>
+              <strong className="tabular-nums">
+                {pace.hasQuota
+                  ? `${formatQuotaValue(pace.usedValue, activePlan.quotaMetric)} / ${formatQuotaValue(pace.limitValue, activePlan.quotaMetric)} (${pace.usagePct.toFixed(1)}%)`
+                  : `本周期已过 ${pace.timePct.toFixed(1)}%`}
+              </strong>
+              <span className={`usage-cycle-verdict tone-${pace.status}`}>
+                {statusLabel}
+              </span>
+            </div>
+            <div className="usage-cycle-pace-right muted tabular-nums">
+              {pace.hasQuota ? (
+                pace.projectedValue !== null ? (
+                  <>
+                    按当前速率预计本周期{" "}
+                    <b>
+                      {formatQuotaValue(
+                        pace.projectedValue,
+                        activePlan.quotaMetric,
+                      )}
+                    </b>
+                    {pace.projectedValue > pace.limitValue
+                      ? "（超额风险）"
+                      : ""}
+                  </>
+                ) : offset < 0 ? (
+                  <>
+                    周期日均{" "}
                     {formatQuotaValue(
-                      pace.projectedValue,
+                      pace.dailyAvgUsed,
                       activePlan.quotaMetric,
                     )}
-                  </b>
-                  {pace.projectedValue > pace.limitValue ? "（超额风险）" : ""}
-                </>
-              ) : offset < 0 ? (
-                <>
-                  周期日均{" "}
-                  {formatQuotaValue(pace.dailyAvgUsed, activePlan.quotaMetric)}
-                </>
+                  </>
+                ) : (
+                  <>周期刚启动，稍后生成速率预测</>
+                )
               ) : (
-                <>周期刚启动，稍后生成速率预测</>
-              )
-            ) : (
-              <>点击「编辑周期」可配置费用 / Token / 请求参考额度</>
-            )}
+                <>点击「编辑周期」可配置费用 / Token / 请求参考额度</>
+              )}
+            </div>
           </div>
-        </div>
 
-        <div className="usage-cycle-track" aria-hidden="true">
-          <div
-            className={`usage-cycle-fill tone-${pace.status}`}
-            style={{ width: `${barPct}%` }}
-          />
-          {offset === 0 && activePlan.type !== "rolling" && (
-            <span
-              className="usage-cycle-marker"
-              style={{ left: `${timeMarkerPct}%` }}
-              title={`当前时间已过 ${pace.timePct.toFixed(1)}%`}
+          <div className="usage-cycle-track" aria-hidden="true">
+            <div
+              className={`usage-cycle-fill tone-${pace.status}`}
+              style={{ width: `${barPct}%` }}
             />
-          )}
-        </div>
-
-        <div className="usage-cycle-pace-foot muted tabular-nums">
-          <div className="usage-cycle-pace-legend">
-            {pace.hasQuota && (
-              <span>
-                <i className={`dot tone-${pace.status}`} />
-                用量已用 {pace.usagePct.toFixed(1)}%
-              </span>
-            )}
             {offset === 0 && activePlan.type !== "rolling" && (
+              <span
+                className="usage-cycle-marker"
+                style={{ left: `${timeMarkerPct}%` }}
+                title={`当前时间已过 ${pace.timePct.toFixed(1)}%`}
+              />
+            )}
+          </div>
+
+          <div className="usage-cycle-pace-foot muted tabular-nums">
+            <div className="usage-cycle-pace-legend">
+              {pace.hasQuota && (
+                <span>
+                  <i className={`dot tone-${pace.status}`} />
+                  用量已用 {pace.usagePct.toFixed(1)}%
+                </span>
+              )}
+              {offset === 0 && activePlan.type !== "rolling" && (
+                <span>
+                  <i className="tick" />
+                  时间已过 {pace.timePct.toFixed(1)}%
+                </span>
+              )}
+            </div>
+            {pace.hasQuota && offset === 0 && activePlan.type !== "rolling" && (
               <span>
-                <i className="tick" />
-                时间已过 {pace.timePct.toFixed(1)}%
+                本周期日均{" "}
+                {formatQuotaValue(pace.dailyAvgUsed, activePlan.quotaMetric)}
+                {pace.dailyAvgRemaining !== null
+                  ? ` · 剩余日均可用 ${formatQuotaValue(pace.dailyAvgRemaining, activePlan.quotaMetric)}`
+                  : ""}
               </span>
             )}
           </div>
-          {pace.hasQuota && offset === 0 && activePlan.type !== "rolling" && (
-            <span>
-              本周期日均{" "}
-              {formatQuotaValue(pace.dailyAvgUsed, activePlan.quotaMetric)}
-              {pace.dailyAvgRemaining !== null
-                ? ` · 剩余日均可用 ${formatQuotaValue(pace.dailyAvgRemaining, activePlan.quotaMetric)}`
-                : ""}
-            </span>
-          )}
         </div>
-      </div>
+      )}
     </section>
   );
 }

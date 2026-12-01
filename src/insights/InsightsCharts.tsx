@@ -264,7 +264,11 @@ export function SessionScatter({
             stroke={col}
             strokeWidth={1.5}
             style={{ cursor: "pointer" }}
-            onClick={() => onSelect(s)}
+            tabIndex={-1}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              onSelect(s);
+            }}
             onMouseMove={(e) =>
               onHover(e, heading, [
                 `${label}${proj ? ` · ${proj}` : ""} · ${s.turns} 轮`,

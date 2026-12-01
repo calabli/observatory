@@ -487,22 +487,37 @@ export function TopBar() {
     [],
   );
 
-  const scheduleAutoHide = useCallback((delay: number) => {
-    if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
-    hideTimer.current = null;
-    if (!configRef.current.autoHide) return;
-    hideTimer.current = window.setTimeout(() => {
+  const hasKeyboardFocus = useCallback(
+    () =>
+      document.hasFocus() && !!rootRef.current?.querySelector(":focus-visible"),
+    [],
+  );
+
+  const scheduleAutoHide = useCallback(
+    (delay: number) => {
+      if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
       hideTimer.current = null;
-      // Keyboard focus keeps the bar up; leaving it (or the window) hides it again.
-      if (
-        document.hasFocus() &&
-        rootRef.current?.querySelector(":focus-visible")
-      )
-        return;
-      // Waits for an open drawer to finish closing (autoHidden needs it unmounted).
-      setRevealed(false);
-    }, delay);
-  }, []);
+      if (!configRef.current.autoHide) return;
+      hideTimer.current = window.setTimeout(() => {
+        hideTimer.current = null;
+        // Keyboard focus keeps the bar up; leaving it (or the window) hides it again.
+        if (hasKeyboardFocus()) return;
+        // Waits for an open drawer to finish closing (autoHidden needs it unmounted).
+        setRevealed(false);
+      }, delay);
+    },
+    [hasKeyboardFocus],
+  );
+
+  const scheduleHoverClose = useCallback(() => {
+    if (!configRef.current.hoverExpand || !drawerMountedRef.current) return;
+    if (hoverCloseTimer.current !== null)
+      window.clearTimeout(hoverCloseTimer.current);
+    hoverCloseTimer.current = window.setTimeout(() => {
+      hoverCloseTimer.current = null;
+      if (!hasKeyboardFocus()) closeDrawer(false);
+    }, 240);
+  }, [closeDrawer, hasKeyboardFocus]);
 
   const revealBar = useCallback(() => {
     if (revealTimer.current !== null) {
@@ -519,8 +534,7 @@ export function TopBar() {
     }, 260);
     // A quick pass along the edge may never enter the revealed bar.
     scheduleAutoHide(2000);
-    void qc.invalidateQueries({ queryKey: ["top-bar", "dashboard"] });
-  }, [qc, scheduleAutoHide]);
+  }, [scheduleAutoHide]);
 
   const handleHotEnter = useCallback(() => {
     if (revealTimer.current !== null) return;
@@ -540,8 +554,9 @@ export function TopBar() {
       // A click on plain text inside the bar also drops focus; the pointer is still there.
       if (document.hasFocus() && event.currentTarget.matches(":hover")) return;
       scheduleAutoHide(800);
+      scheduleHoverClose();
     },
-    [scheduleAutoHide],
+    [scheduleAutoHide, scheduleHoverClose],
   );
 
   const handleHotLeave = useCallback(() => {
@@ -617,13 +632,8 @@ export function TopBar() {
       hoverOpenTimer.current = null;
     }
     scheduleAutoHide(800);
-    if (config.hoverExpand && drawerMountedRef.current) {
-      hoverCloseTimer.current = window.setTimeout(() => {
-        hoverCloseTimer.current = null;
-        closeDrawer(false);
-      }, 240);
-    }
-  }, [closeDrawer, config.hoverExpand, scheduleAutoHide]);
+    scheduleHoverClose();
+  }, [scheduleAutoHide, scheduleHoverClose]);
 
   const saveNotice = (
     <span className="tb-save-error" role="status">

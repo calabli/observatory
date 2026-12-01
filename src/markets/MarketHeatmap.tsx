@@ -450,7 +450,10 @@ export function MarketHeatmap({
               <button
                 type="button"
                 className="markets-fs-btn"
-                onClick={onEditPool}
+                onClick={(event) => {
+                  event.currentTarget.focus({ preventScroll: true });
+                  onEditPool();
+                }}
                 title="增删或调整当前板块中的公司"
               >
                 <Pencil size={12} />
@@ -461,7 +464,10 @@ export function MarketHeatmap({
               <button
                 type="button"
                 className="markets-fs-btn"
-                onClick={onCreatePool}
+                onClick={(event) => {
+                  event.currentTarget.focus({ preventScroll: true });
+                  onCreatePool();
+                }}
                 title="新建自定义股票板块"
               >
                 <FolderPlus size={12} />

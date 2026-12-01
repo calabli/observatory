@@ -490,31 +490,28 @@ html[data-theme="dark"]
 }
 
 /* Session detail drill-down modal */
-.insights-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 9000;
+.insights-modal::backdrop {
   background: rgba(0, 0, 0, 0.48);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
 }
 
 .insights-modal {
-  width: min(920px, 100%);
+  width: min(920px, calc(100% - 40px));
+  margin: auto;
   max-height: 82vh;
   background: var(--surface);
+  color: var(--text);
   border: 1px solid var(--border-strong, var(--line));
   border-radius: var(--radius-card, 20px);
   padding: 20px;
-  display: flex;
   flex-direction: column;
   gap: 14px;
   overflow: hidden;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
 }
 
+.insights-modal[open] {
+  display: flex;
+}
 .insights-modal-head {
   display: flex;
   align-items: flex-start;
@@ -530,6 +527,7 @@ html[data-theme="dark"]
 }
 
 .insights-modal-title {
+  margin: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -847,12 +845,20 @@ html[data-theme="dark"]
   white-space: normal;
 }
 
-.insights-session-name {
+#observatory-root .insights-session-name {
   display: flex;
   align-items: center;
   gap: 6px;
   font-weight: 500;
   color: var(--text);
+  max-width: 100%;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: inherit;
+  min-height: 0;
+  padding: 0;
+  text-align: left;
 }
 
 .insights-session-name > span:last-child {
@@ -891,26 +897,13 @@ html[data-theme="dark"]
 }
 
 .insights-modal.wide {
-  width: min(1100px, 100%);
+  width: min(1100px, calc(100% - 40px));
   max-height: 88vh;
 }
 
 .insights-modal.report-modal {
   width: min(1100px, calc(100% - 32px));
   height: 86vh;
-  margin: auto;
-  color: var(--text);
-  overscroll-behavior: contain;
-}
-
-.insights-modal.report-modal:not([open]) {
-  display: none;
-}
-
-.report-modal::backdrop {
-  background: rgba(0, 0, 0, 0.48);
-  overflow: hidden;
-  overscroll-behavior: contain;
 }
 
 .report-modal .insights-modal-title {

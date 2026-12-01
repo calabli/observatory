@@ -1,4 +1,4 @@
-import { type NativeStatus } from "./types";
+import type { LanStatus, NativeStatus } from "./types";
 import { customTimeRange, presetRange, type RangePreset } from "./timeRange";
 import { localDayKey, localDayStart } from "./useLocalDayKey";
 import { getFreshInputTokens, type RequestLog } from "../types/usage";
@@ -23,6 +23,13 @@ export type SyncResult = {
 
 export function countSyncFailures({ scan, peers }: SyncResult): number {
   return scan.errors.length + peers.filter((peer) => peer.error).length;
+}
+
+export function usagePeers(lan: LanStatus | undefined) {
+  return (lan?.devices ?? []).filter(
+    (peer) =>
+      peer.enabled && peer.paired && peer.deviceId !== lan?.local?.deviceId,
+  );
 }
 
 export const multiScanEvent = "observatory-multi-scan-change";

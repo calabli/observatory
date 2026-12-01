@@ -3,8 +3,8 @@ import {
   type NativeStatus,
   type SourceStatus,
 } from "../usage/types";
-import { scanRevisionInterval } from "../native/usageEvents";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { scanRevisionInterval, useUsageRefresh } from "../native/usageEvents";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import {
   BUDGET_KEY,
@@ -24,6 +24,7 @@ import {
 } from "./insightsShared";
 import { usageCall } from "../native/usageClient";
 import { useLocalDayKey } from "../usage/useLocalDayKey";
+import { usagePeers } from "../usage/usageShared";
 import {
   AlertTriangle,
   FileText,
@@ -48,8 +49,10 @@ import { ReportExportModal } from "./ReportExportModal";
 import { SessionDetailModal } from "./SessionDetailModal";
 import type { ReportOptions } from "./reportBuilder";
 
+const INSIGHTS_USAGE_KEYS = [["usage", "insights"]] as const;
+
 export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
-  const qc = useQueryClient();
+  const refreshFromRevision = useUsageRefresh(INSIGHTS_USAGE_KEYS);
   const [range, setRange] = useState<RangeKey>("30d");
   const [app, setApp] = useState<string>("");
   const [multiDevice, setMultiDevice] = useState<boolean>(false);
@@ -89,10 +92,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
       document.visibilityState === "visible" ? 15000 : false,
     retry: false,
   });
-  const enabledPeers = useMemo(
-    () => (lan.data?.devices ?? []).filter((d) => d.enabled && d.paired),
-    [lan.data?.devices],
-  );
+  const enabledPeers = useMemo(() => usagePeers(lan.data), [lan.data]);
   const hasPeers = enabledPeers.length > 0;
   const effectiveMultiDevice = multiDevice && hasPeers;
 
@@ -107,8 +107,8 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
   useEffect(() => {
     if (scanRevision.data?.epoch === undefined) return;
     syncDayKey();
-    void qc.invalidateQueries({ queryKey: ["usage", "insights"] });
-  }, [scanRevision.data?.epoch, qc, syncDayKey]);
+    refreshFromRevision();
+  }, [scanRevision.data?.epoch, refreshFromRevision, syncDayKey]);
 
   const statusQuery = useQuery({
     queryKey: ["usage", "status"],
@@ -1090,20 +1090,27 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
                         <tr
                           key={`${s.appType}:${s.sessionId}`}
                           className="insights-clickable-row"
-                          onClick={() =>
+                          onClick={(event) => {
+                            event.currentTarget
+                              .querySelector("button")
+                              ?.focus({ preventScroll: true });
                             setSelectedSession({
                               sessionId: s.sessionId,
                               appType: s.appType,
-                            })
-                          }
+                            });
+                          }}
                         >
                           <td className="session-title-cell">
-                            <span className="insights-session-name">
+                            <button
+                              type="button"
+                              className="insights-session-name"
+                              aria-haspopup="dialog"
+                            >
                               <AppGlyph app={s.appType} />
                               <span title={s.title ?? s.sessionId}>
                                 {s.title ?? shortId}
                               </span>
-                            </span>
+                            </button>
                             <span className="insights-session-meta">
                               {appLabel}
                               {s.title ? ` · ${shortId}` : ""}

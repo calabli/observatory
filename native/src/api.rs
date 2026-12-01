@@ -188,6 +188,69 @@ impl UsageBackend {
             .with_read_connection(lan_usage::projection::has_peer_snapshots)
     }
 
+    fn tray_dashboard_at(
+        db: &Database,
+        query: &Query,
+        args: &Value,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Result<Value, AppError> {
+        let (start, requested_end) = (query.filters.start_date, query.filters.end_date);
+        let end = requested_end.unwrap_or_else(|| now.timestamp());
+        let app = query.filters.app_type.as_deref().filter(|a| !a.is_empty());
+        let epoch = db.data_epoch();
+        let mut key = result_key_at(db, epoch, "tray_dashboard", args, now);
+        let mut value = db.with_read_connection(|conn| {
+            if requested_end.is_none() {
+                // Keep the calendar bucket cached until a future-dated record crosses the
+                // cutoff, even when there have been no writes. The created_at index serves
+                // this lookup. Read it in the same snapshot as the aggregates.
+                let latest: Option<i64> = conn.query_row(
+                    "SELECT MAX(created_at) FROM proxy_request_logs WHERE created_at <= ?1",
+                    [end],
+                    |row| row.get(0),
+                )?;
+                key.2.push_str(&format!("|{latest:?}"));
+            }
+            if let Some(hit) = cached_result(&key) {
+                return Ok(hit);
+            }
+            let summary =
+                Database::usage_summary_impl(conn, start, Some(end), app, None, None, false)?;
+            let by_app = match app {
+                Some(app) if summary.total_requests > 0 => vec![usage_stats::UsageSummaryByApp {
+                    app_type: app.to_owned(),
+                    summary: summary.clone(),
+                }],
+                Some(_) => Vec::new(),
+                None => Database::usage_summary_by_app_on_conn(conn, start, Some(end), None, None)?,
+            };
+            let trends = if requested_end.is_none() && start.is_some_and(|start| start > end) {
+                Vec::new()
+            } else {
+                Database::daily_trends_impl(conn, start, Some(end), app, None, None, false)?
+            };
+            let mut value = json!({"summary":summary,"byApp":by_app,"trends":trends});
+            if args
+                .get("includeSpeed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                value["speed"] = json!(Database::usage_speed_on_conn(conn, start, Some(end), app)?);
+            }
+            store_result(key, &value);
+            Ok::<_, AppError>(value)
+        })?;
+        if args
+            .get("includeLive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            // The hourly rate can change without a write as older requests age out.
+            value["live"] = Self::live_usage(db, app)?;
+        }
+        Ok(value)
+    }
+
     /// Spend over the last hour and the newest record (which app and model ran, and when).
     fn live_usage(db: &Database, app: Option<&str>) -> Result<Value, AppError> {
         use rusqlite::OptionalExtension;
@@ -911,53 +974,7 @@ impl UsageBackend {
                     // and the projection (a full copy of the local records) need not be rebuilt.
                     let multi = q.multi_device && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
                     let db = if let Some(peer) = peer { lan_usage::projection::database_for_peer(db, &peer)? } else { Self::query_database(db, multi)? };
-                    let (start, end) = (q.filters.start_date, q.filters.end_date);
-                    // A usage cycle tied to one app uses that filter for every aggregate.
-                    let app = q.filters.app_type.clone().filter(|a| !a.is_empty());
-                    let include_live = args
-                        .get("includeLive")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let epoch = db.write_epoch.load(std::sync::atomic::Ordering::Relaxed);
-                    let key = result_key(&db, epoch, "tray_dashboard", &args);
-                    let mut value = if let Some(hit) = cached_result(&key) {
-                        hit
-                    } else {
-                        let include_speed = args
-                            .get("includeSpeed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        // The three aggregates are collected into the same read snapshot, so a background scan cannot slip in between them and make the numbers inconsistent.
-                        let value = db.with_read_connection(|conn| {
-                            let summary = Database::usage_summary_impl(
-                                conn, start, end, app.as_deref(), None, None, false,
-                            )?;
-                            let by_app = match app.as_deref() {
-                                Some(app) if summary.total_requests > 0 => vec![usage_stats::UsageSummaryByApp {
-                                    app_type: app.to_owned(),
-                                    summary: summary.clone(),
-                                }],
-                                Some(_) => Vec::new(),
-                                None => Database::usage_summary_by_app_on_conn(conn, start, end, None, None)?,
-                            };
-                            let trends = Database::daily_trends_impl(
-                                conn, start, end, app.as_deref(), None, None, false,
-                            )?;
-                            let mut value = json!({"summary":summary,"byApp":by_app,"trends":trends});
-                            if include_speed {
-                                value["speed"] = json!(Database::usage_speed_on_conn(conn, start, end, app.as_deref())?);
-                            }
-                            Ok::<_, AppError>(value)
-                        })?;
-                        store_result(key, &value);
-                        value
-                    };
-                    if include_live {
-                        // Depends on the clock as well as the data, so it is computed fresh instead of
-                        // living in the epoch-keyed cache: an idle hour has to drop out of the rate.
-                        value["live"] = Self::live_usage(&db, app.as_deref())?;
-                    }
-                    Ok(value)
+                    Self::tray_dashboard_at(&db, &q, &args, chrono::Local::now())
                 })
                 .await
             }
@@ -2031,6 +2048,54 @@ mod tests {
             result_key_at(&db, 1, "tray_dashboard", &week_args, noon),
             "open-ended multi-day query stays cached across hours of the same day"
         );
+    }
+
+    #[test]
+    fn open_tray_dashboard_uses_one_cutoff_and_updates_when_later_records_age_in() {
+        let db = Database::memory().unwrap();
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 1, 9, 15, 0)
+            .earliest()
+            .unwrap();
+        let ts = now.timestamp();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, output_tokens, latency_ms, first_token_ms, status_code, is_streaming, created_at, total_cost_usd)
+                 VALUES ('past', 'p', 'claude', 'm', 1200, 2100, 100, 200, 1, ?1, '4'),
+                        ('boundary', 'p', 'claude', 'm', 2400, 4100, 100, 200, 1, ?2, '6'),
+                        ('future', 'p', 'claude', 'm', 600, 1100, 100, 200, 1, ?3, '2')",
+                rusqlite::params![ts - 60, ts, ts + 10],
+            )
+            .map_err(AppError::from)
+        })
+        .unwrap();
+        let args = json!({ "startDate": ts - 3600, "includeSpeed": true });
+        let query: Query = serde_json::from_value(args.clone()).unwrap();
+        let before = UsageBackend::tray_dashboard_at(&db, &query, &args, now).unwrap();
+        let after = UsageBackend::tray_dashboard_at(
+            &db,
+            &query,
+            &args,
+            now + chrono::Duration::seconds(10),
+        )
+        .unwrap();
+        for (result, requests, cost, speed_tokens) in [
+            (before, 2, "10.000000", 3600),
+            (after, 3, "12.000000", 4200),
+        ] {
+            assert_eq!(result["summary"]["totalRequests"], requests);
+            assert_eq!(result["summary"]["totalCost"], cost);
+            assert_eq!(result["byApp"][0]["summary"]["totalRequests"], requests);
+            assert_eq!(result["speed"]["speedOutputTokens"], speed_tokens);
+            let trend_requests: u64 = result["trends"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["requestCount"].as_u64().unwrap())
+                .sum();
+            assert_eq!(trend_requests, requests);
+        }
     }
 
     #[test]

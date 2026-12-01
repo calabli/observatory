@@ -1,5 +1,6 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { X } from "lucide-react";
+import { ModalDialog } from "../components/ModalDialog";
 
 // Sparklines, detail tables, stats tables and detail views all call this on a
 // hot path: constructing an Intl formatter is the most expensive object
@@ -38,44 +39,16 @@ export function UsageDialog({
   wide?: boolean;
   canClose?: boolean;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  const pointerDownOnBackdrop = useRef(false);
-  useEffect(() => {
-    const el = ref.current;
-    if (el && !el.open) {
-      el.showModal();
-      el.focus();
-    }
-    return () => {
-      if (el?.open) el.close();
-    };
-  }, []);
+  const titleId = useId();
   return (
-    <dialog
-      ref={ref}
-      tabIndex={-1}
-      aria-label={title}
+    <ModalDialog
+      labelledBy={titleId}
       className={"dialog usage-dialog " + (wide ? "wide" : "")}
-      onCancel={(e) => {
-        e.preventDefault();
-        if (canClose) close();
-      }}
-      onPointerDown={(e) => {
-        pointerDownOnBackdrop.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (
-          canClose &&
-          pointerDownOnBackdrop.current &&
-          e.target === e.currentTarget
-        ) {
-          close();
-        }
-        pointerDownOnBackdrop.current = false;
-      }}
+      canClose={canClose}
+      onClose={close}
     >
       <div className="dialog-head">
-        <h2>{title}</h2>
+        <h2 id={titleId}>{title}</h2>
         <button
           type="button"
           className="icon-button"
@@ -87,7 +60,7 @@ export function UsageDialog({
         </button>
       </div>
       {children}
-    </dialog>
+    </ModalDialog>
   );
 }
 export const formatTokens = (n: number) =>

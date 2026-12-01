@@ -827,6 +827,13 @@ html {
 #observatory-root .toast.is-error svg {
   color: var(--bad, #e5484d);
 }
+.native-modal {
+  overscroll-behavior: contain;
+}
+.native-modal::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
 #observatory-root .dialog {
   background: var(--surface);
   color: var(--text);

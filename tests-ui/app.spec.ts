@@ -141,8 +141,19 @@ test("The pool editor removes a company and restores the default", async ({
   test.setTimeout(60_000);
   await openPage(page, "市场行情");
   await openPool(page, /中概股 \(53\)/);
-  await page.getByRole("button", { name: "编辑板块" }).click();
-  const dialog = page.getByRole("dialog", { name: "编辑股票板块" });
+  const edit = page.getByRole("button", { name: "编辑板块", exact: true });
+  await edit.click();
+  const dialog = page.getByRole("dialog", { name: /编辑板块：/ });
+  const close = dialog
+    .getByRole("button", { name: "关闭", exact: true })
+    .first();
+  await expect(close).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(edit).not.toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(edit).toBeFocused();
+  await edit.press("Enter");
   await expect(dialog.getByText("共 53 家")).toBeVisible();
   await dialog.getByRole("button", { name: "移除 BABA" }).click();
   await expect(dialog.getByText("共 52 家")).toBeVisible();
@@ -189,7 +200,7 @@ test("A failed Markets save keeps the last confirmed pool across navigation", as
   await openPage(page, "市场行情");
   await openPool(page, /中概股 \(53\)/);
   await page.getByRole("button", { name: "编辑板块" }).click();
-  const dialog = page.getByRole("dialog", { name: "编辑股票板块" });
+  const dialog = page.getByRole("dialog", { name: /编辑板块：/ });
   await dialog.getByRole("button", { name: "移除 BABA" }).click();
   await expect(dialog.getByRole("alert")).toContainText("保存失败");
   await expect(dialog.getByText("共 53 家")).toBeVisible();
@@ -310,6 +321,172 @@ test("Report export and close work at phone width", async ({ page }) => {
   expect((await download).suggestedFilename()).toMatch(/\.md$/);
   await report.getByRole("button", { name: "关闭报告预览" }).click();
   await expect(report).toBeHidden();
+});
+
+test("An Insights session opens from the keyboard and returns focus", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "insights") {
+      const response = await route.fetch();
+      const { result } = await response.json();
+      await route.fulfill({
+        json: {
+          result: {
+            ...result,
+            sessions: [
+              {
+                sessionId: "review-session",
+                appType: "codex",
+                title: "Keyboard session",
+                projectDir: null,
+                turns: 2,
+                costUsd: 1,
+                avgContextTokens: 1000,
+                totalTokens: 2000,
+                outputTokens: 500,
+                lastAt: Math.floor(Date.now() / 1000),
+              },
+            ],
+          },
+        },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await openPage(page, "洞察");
+  const trigger = page.getByRole("button", { name: "Keyboard session" });
+  await trigger.press("Space");
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("button", { name: "关闭会话明细" }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+});
+
+test("Usage quota distinguishes a failed read from a zero balance", async ({
+  page,
+}) => {
+  let fail = true;
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "usage_cycles_get") {
+      await route.fulfill({
+        json: {
+          result: [
+            {
+              id: "monthly-limit",
+              name: "Monthly limit",
+              type: "monthly",
+              quotaMetric: "cost",
+              quotaLimit: 100,
+            },
+          ],
+        },
+      });
+    } else if (op === "dashboard" && fail) {
+      await route.fulfill({
+        status: 500,
+        json: { error: "Failed quota read" },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await openPage(page, "AI 用量");
+  await page.getByLabel("统计时间").selectOption("cycle");
+  const quota = page.locator(".usage-cycle-pace");
+  await expect(quota).toContainText("额度数据暂不可用");
+  await expect(quota).not.toContainText("节奏健康");
+  const retry = await page
+    .getByRole("alert")
+    .getByRole("button", { name: "重试" })
+    .elementHandle();
+  fail = false;
+  await retry.evaluate((button) => {
+    if (button.isConnected) button.click();
+  });
+  await expect(quota).toContainText("$0.00 / $100.00 (0.0%)");
+});
+
+test("Overview includes cached tokens and the tray offers only paired devices", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "lan_status") {
+      await route.fulfill({
+        json: {
+          result: {
+            local: { deviceId: "self", deviceName: "本机" },
+            devices: [
+              {
+                deviceId: "peer",
+                deviceName: "已配对",
+                enabled: true,
+                paired: true,
+              },
+              {
+                deviceId: "pending",
+                deviceName: "等待配对",
+                enabled: true,
+                paired: false,
+              },
+              {
+                deviceId: "disabled",
+                deviceName: "未启用",
+                enabled: false,
+                paired: true,
+              },
+            ],
+          },
+        },
+      });
+    } else if (op === "tray_dashboard") {
+      await route.fulfill({
+        json: {
+          result: {
+            summary: {
+              totalCost: "1",
+              totalRequests: 1,
+              realTotalTokens: 930,
+              successRate: 100,
+            },
+            byApp: [],
+            trends: [
+              {
+                date: "2026-12-01",
+                requestCount: 1,
+                totalCost: "1",
+                totalTokens: 30,
+                totalInputTokens: 10,
+                totalOutputTokens: 20,
+                totalCacheReadTokens: 800,
+                totalCacheCreationTokens: 100,
+              },
+            ],
+          },
+        },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.reload();
+  await expect(page.locator(".week-bars i")).toHaveAttribute(
+    "title",
+    "12-01 · 930",
+  );
+  await page.goto("/?surface=tray");
+  const options = page.getByLabel("统计设备").locator("option");
+  await expect(options).toHaveCount(3);
+  await expect(options.first()).toHaveText("全部设备 · 2 台");
+  await expect(options.last()).toContainText("已配对");
+  await expect(page.getByText("等待配对")).toHaveCount(0);
 });
 
 test("History repair detects once and again only on request", async ({
@@ -764,6 +941,32 @@ test("The notch top bar has a keyboard-operable details button", async ({
   );
 });
 
+test("The top bar keeps details open while the keyboard focus is inside", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op !== "top_bar_config_get") return route.fallback();
+    await route.fulfill({
+      json: { result: { enabled: true, mode: "floating", hoverExpand: true } },
+    });
+  });
+  await page.goto("/?surface=top-bar");
+  await page.locator(".tb-pill").hover();
+  const refresh = page.getByRole("button", { name: "刷新", exact: true });
+  await expect(refresh).toBeVisible();
+  await refresh.focus();
+  await page.keyboard.press("Tab");
+  const settings = page.getByRole("button", { name: "设置", exact: true });
+  await expect(settings).toBeFocused();
+  await page.mouse.move(10, 600);
+  await page.waitForTimeout(600);
+  await expect(settings).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "展开详情" })).toBeFocused();
+  await expect(settings).toBeHidden();
+});
+
 test("Top bar settings restore failed edits and explain notch module limits", async ({
   page,
 }) => {
@@ -943,6 +1146,95 @@ test("The top bar reloads quotas after a desktop cycle-change event", async ({
   await expect(quota).toContainText("20%");
 });
 
+test("The top bar finishes slow reads and coalesces usage pushes", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const callbacks = new Map<number, () => void>();
+    let nextId = 0;
+    let revision = 0;
+    let reads = 0;
+    const waiting: Array<() => void> = [];
+    const announce = () =>
+      window.dispatchEvent(new Event("usage-data-changed"));
+    window.addEventListener("test-usage-write", () => {
+      revision++;
+      announce();
+    });
+    window.addEventListener("test-complete-usage-read", () =>
+      waiting.shift()?.(),
+    );
+
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        transformCallback(callback: () => void) {
+          callbacks.set(++nextId, callback);
+          return nextId;
+        },
+        async invoke(
+          command: string,
+          args: { event: string; handler: number; operation: string },
+        ) {
+          if (command === "plugin:event|listen") {
+            const callback = callbacks.get(args.handler);
+            if (callback) window.addEventListener(args.event, callback);
+            return args.handler;
+          }
+          if (command !== "usage_call") return;
+          switch (args.operation) {
+            case "top_bar_config_get":
+              return {
+                enabled: true,
+                mode: "floating",
+                range: "today",
+                modules: { quota: false },
+              };
+            case "lan_status":
+              return { devices: [] };
+            case "tray_dashboard": {
+              const current = revision;
+              if (current > 0) {
+                document.documentElement.dataset.usageReads = String(++reads);
+                await new Promise<void>((resolve) => waiting.push(resolve));
+              }
+              return {
+                summary: {
+                  totalCost: String(current + 1),
+                  totalRequests: current + 1,
+                  realTotalTokens: 100,
+                },
+                byApp: [],
+                trends: [],
+              };
+            }
+            default:
+              return { sources: [] };
+          }
+        },
+      },
+    });
+  });
+  await page.goto("/?surface=top-bar");
+  const bar = page.locator(".tb-pill");
+  const reads = page.locator("html");
+  await expect(bar.getByText("$1.00", { exact: true })).toBeVisible();
+  const write = () =>
+    page.evaluate(() => window.dispatchEvent(new Event("test-usage-write")));
+  const completeRead = () =>
+    page.evaluate(() =>
+      window.dispatchEvent(new Event("test-complete-usage-read")),
+    );
+  await write();
+  await expect(reads).toHaveAttribute("data-usage-reads", "1");
+  await write();
+  await write();
+  await completeRead();
+  await expect(bar.getByText("$2.00", { exact: true })).toBeVisible();
+  await expect(reads).toHaveAttribute("data-usage-reads", "2");
+  await completeRead();
+  await expect(bar.getByText("$4.00", { exact: true })).toBeVisible();
+});
+
 test("The top bar shows unknown quota usage when the quota request fails", async ({
   page,
 }) => {
@@ -1023,7 +1315,12 @@ test("The top bar restores the last saved range when a shortcut save fails", asy
 test("The top bar shows total expense shares and counts paired peers", async ({
   page,
 }) => {
-  const summary = { totalCost: "100", totalRequests: 5, realTotalTokens: 500 };
+  const perApp = { totalRequests: 5, realTotalTokens: 500 };
+  const summary = {
+    totalCost: "100",
+    totalRequests: 25,
+    realTotalTokens: 2500,
+  };
   const expenses = [
     ["codex", "40"],
     ["claude", "20"],
@@ -1032,7 +1329,7 @@ test("The top bar shows total expense shares and counts paired peers", async ({
     ["agy", "10"],
   ];
   await page.route("**/__observatory/usage", async (route) => {
-    const { op } = route.request().postDataJSON();
+    const { op, args } = route.request().postDataJSON();
     let result: unknown;
     if (op === "top_bar_config_get") {
       result = {
@@ -1044,10 +1341,13 @@ test("The top bar shows total expense shares and counts paired peers", async ({
       };
     } else if (op === "tray_dashboard") {
       result = {
-        summary,
+        summary: { ...summary, totalCost: args.multiDevice ? "100" : "90" },
         byApp: expenses.map(([appType, totalCost]) => ({
           appType,
-          summary: { ...summary, totalCost },
+          summary: {
+            ...perApp,
+            totalCost: !args.multiDevice && appType === "agy" ? "0" : totalCost,
+          },
         })),
         trends: [],
       };
@@ -1092,6 +1392,14 @@ test("The top bar shows total expense shares and counts paired peers", async ({
   );
   await expect(page.locator(".tb-app-total")).toHaveText(
     "合计$100.00 · 25 次 · 2.5K tok",
+  );
+  await bar.getByRole("button", { name: "全部设备 · 2 台" }).first().click();
+  await expect(other).toContainText("$0.00");
+  await expect(otherEntry.locator(".tb-app-detail")).toHaveText(
+    "5 次 · 500 tok",
+  );
+  await expect(page.locator(".tb-app-total")).toHaveText(
+    "合计$90.00 · 25 次 · 2.5K tok",
   );
 });
 

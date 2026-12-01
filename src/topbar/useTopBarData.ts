@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { usageCall } from "../native/usageClient";
+import {
+  USAGE_PUSHED,
+  useUsageDataEvents,
+  useUsageRefresh,
+} from "../native/usageEvents";
 import { formatMoney, formatTokens } from "../usage/ui";
 import { trendTokens } from "../usage/chartData";
 import { presetRange } from "../usage/timeRange";
@@ -12,6 +17,7 @@ import {
   type UsageCyclePlan,
 } from "../usage/cycles";
 import type { Dashboard, LanStatus, NativeStatus } from "../usage/types";
+import { usagePeers } from "../usage/usageShared";
 import {
   appBarColor,
   computeSpeedTokensPerSec,
@@ -40,8 +46,10 @@ export type TopBarAppShare = {
 /** Shown at most, the rest fold into one "其他" row. */
 const TOP_APPS = 4;
 
-/** With the desktop shell pushing a change event, polling is only a fallback. */
-const PUSHED = typeof window !== "undefined" && !!window.__TAURI_INTERNALS__;
+const TOP_BAR_USAGE_KEYS = [
+  ["top-bar", "dashboard"],
+  ["top-bar", "cycle-summary"],
+] as const;
 
 type Options = {
   config: TopBarConfig;
@@ -172,10 +180,10 @@ export function useTopBarData({
     // The hourly spend slides with time even without new records.
     refetchInterval: live
       ? hiddenNow
-        ? PUSHED
+        ? USAGE_PUSHED
           ? 120_000
           : 60_000
-        : PUSHED
+        : USAGE_PUSHED
           ? 60_000
           : 15_000
       : false,
@@ -206,14 +214,25 @@ export function useTopBarData({
       !!status.data &&
       !cycleRange &&
       (config.modules.quota || expanded),
-    refetchInterval: live ? (hiddenNow || PUSHED ? 120_000 : 30_000) : false,
+    refetchInterval: live
+      ? hiddenNow || USAGE_PUSHED
+        ? 120_000
+        : 30_000
+      : false,
     retry: false,
   });
 
-  // The desktop shell announces new usage records and cycle edits, so the bar
-  // updates at once instead of waiting for its next poll.
   const hiddenRef = useRef(hiddenNow);
+  const wasHiddenRef = useRef(hiddenNow);
   hiddenRef.current = hiddenNow;
+  const canRefresh = useCallback(() => !hiddenRef.current, []);
+  const refreshUsage = useUsageRefresh(TOP_BAR_USAGE_KEYS, canRefresh);
+  useUsageDataEvents(refreshUsage);
+  useEffect(() => {
+    if (wasHiddenRef.current && !hiddenNow) refreshUsage();
+    wasHiddenRef.current = hiddenNow;
+  }, [hiddenNow, refreshUsage]);
+
   useEffect(() => {
     if (!window.__TAURI_INTERNALS__) return;
     let active = true;
@@ -224,23 +243,10 @@ export function useTopBarData({
     };
     void import("@tauri-apps/api/event")
       .then(({ listen }) =>
-        Promise.all([
-          listen("usage-data-changed", () => {
-            if (!active) return;
-            // While tucked away, mark the figures stale; revealing refetches them.
-            const refetchType = hiddenRef.current ? "none" : "active";
-            for (const key of ["dashboard", "cycle-summary"]) {
-              void qc.invalidateQueries({
-                queryKey: ["top-bar", key],
-                refetchType,
-              });
-            }
-          }).then(track),
-          listen("usage-cycles-changed", () => {
-            if (active)
-              void qc.invalidateQueries({ queryKey: ["top-bar", "cycles"] });
-          }).then(track),
-        ]),
+        listen("usage-cycles-changed", () => {
+          if (active)
+            void qc.invalidateQueries({ queryKey: ["top-bar", "cycles"] });
+        }).then(track),
       )
       .catch(() => {});
     return () => {
@@ -283,7 +289,7 @@ export function useTopBarData({
       color: "var(--tb-muted)",
     };
     return {
-      apps: [...ranked.slice(0, TOP_APPS), ...(other.cost > 0 ? [other] : [])],
+      apps: [...ranked.slice(0, TOP_APPS), ...(rest.length > 0 ? [other] : [])],
       totalAppCost: ranked.reduce((sum, app) => sum + app.cost, 0),
     };
   }, [stats.data?.byApp]);
@@ -329,10 +335,7 @@ export function useTopBarData({
       ? `滚动 ${activePlan.rollingHours} 小时`
       : null;
 
-  const enabledPeerCount =
-    lan.data?.devices.filter(
-      (d) => d.enabled && d.paired && d.deviceId !== lan.data?.local?.deviceId,
-    ).length ?? 0;
+  const enabledPeerCount = usagePeers(lan.data).length;
   const scopeLabel =
     config.scope === "all"
       ? enabledPeerCount > 0

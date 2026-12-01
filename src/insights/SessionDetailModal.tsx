@@ -6,7 +6,7 @@ import {
   type SessionTraceDetail,
   type TaskTrace,
 } from "./insightsShared";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   Activity,
   Check,
@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { usageCall } from "../native/usageClient";
+import { ModalDialog } from "../components/ModalDialog";
 import { AppGlyph } from "../usage/AppGlyph";
 import { formatRequestSpeed } from "../usage/requestSpeed";
 
@@ -334,14 +335,7 @@ export function SessionDetailModal({
   multiDevice: boolean;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
+  const titleId = useId();
   const query = useQuery({
     queryKey: [
       "usage",
@@ -363,7 +357,6 @@ export function SessionDetailModal({
   });
 
   const [copied, setCopied] = useState(false);
-  const pointerDownOnBackdrop = useRef(false);
   const [viewMode, setViewMode] = useState<"waterfall" | "turns">("waterfall");
   const [selectedTaskIdx, setSelectedTaskIdx] = useState<number | null>(null);
   const [ctxHoverIdx, setCtxHoverIdx] = useState<number | null>(null);
@@ -420,327 +413,306 @@ export function SessionDetailModal({
   };
 
   return (
-    <div
-      className="insights-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Agent 调用链与会话明细"
-      onPointerDown={(e) => {
-        pointerDownOnBackdrop.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (pointerDownOnBackdrop.current && e.target === e.currentTarget) {
-          onClose();
-        }
-        pointerDownOnBackdrop.current = false;
-      }}
+    <ModalDialog
+      className="insights-modal wide"
+      labelledBy={titleId}
+      onClose={onClose}
     >
-      <div className="insights-modal wide" onClick={(e) => e.stopPropagation()}>
-        <div className="insights-modal-head">
-          <div className="insights-modal-title-wrap">
-            <div className="insights-modal-title">
-              <AppGlyph app={appType} />
-              <span>{detail?.title ?? appName}</span>
-            </div>
-            <div className="insights-modal-sub">
-              <span>{appName}</span>
-              <span>·</span>
-              <code>{sessionId}</code>
-              {detail?.projectDir && (
-                <>
-                  <span>·</span>
-                  <span title={detail.projectDir}>{detail.projectDir}</span>
-                </>
-              )}
-              {detail?.gitBranch && (
-                <>
-                  <span>·</span>
-                  <span className="insights-branch-chip">
-                    <GitBranch size={11} />
-                    {detail.gitBranch}
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-          <div className="insights-modal-actions">
-            {detail?.resumeCommand && (
-              <button
-                type="button"
-                className="insights-copy-btn"
-                onClick={copyResume}
-                title={detail.resumeCommand}
-              >
-                {copied ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copied ? "已复制命令" : "复制恢复命令"}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="insights-modal-close"
-              onClick={onClose}
-              aria-label="关闭会话明细"
-            >
-              <X size={16} />
-            </button>
-          </div>
-        </div>
-
-        {query.isPending ? (
-          <div className="insights-empty">正在解析调用链与会话明细…</div>
-        ) : query.isError ? (
-          <div className="insights-empty">读取失败：{String(query.error)}</div>
-        ) : detail ? (
-          <>
-            <div className="insights-modal-bar">
-              <div className="insights-modal-stats">
-                <span className="insights-badge neutral">
-                  {tasks.length} 个任务 · {detail.totalTurns} 轮调用
-                </span>
-                <span className="insights-badge neutral">
-                  总费用 {fmtUsd(detail.totalCostUsd)}
-                </span>
-                <span className="insights-badge neutral">
-                  总 Token {fmtTokens(detail.totalTokens)}
-                </span>
-                {ctxSeries.length > 0 && (
-                  <span className="insights-badge neutral">
-                    峰值上下文 {fmtTokens(maxCtx)}
-                  </span>
-                )}
-                <span
-                  className={`insights-badge ${detail.traceSource === "transcript" ? "good" : "neutral"}`}
-                >
-                  <Activity size={11} />{" "}
-                  {detail.traceSource === "transcript"
-                    ? "完整调用链（含工具）"
-                    : "模型轮次瀑布"}
-                </span>
-              </div>
-
-              <div className="insights-pill-group subtle">
-                <button
-                  type="button"
-                  className={`insights-pill-btn${viewMode === "waterfall" ? " active" : ""}`}
-                  onClick={() => setViewMode("waterfall")}
-                >
-                  <ListTree size={13} />
-                  <span>调用链瀑布图</span>
-                </button>
-                <button
-                  type="button"
-                  className={`insights-pill-btn${viewMode === "turns" ? " active" : ""}`}
-                  onClick={() => setViewMode("turns")}
-                >
-                  <Table2 size={13} />
-                  <span>逐轮明细表</span>
-                </button>
-              </div>
-            </div>
-
-            {viewMode === "waterfall" ? (
-              tasks.length === 0 ? (
-                <div className="insights-empty">
-                  当前时间范围内没有可展示的调用链任务
-                </div>
-              ) : (
-                <div className="insights-wf-shell">
-                  {tasks.length > 1 && (
-                    <div className="insights-task-strip" role="tablist">
-                      {tasks.map((t) => {
-                        const active = activeTask?.index === t.index;
-                        return (
-                          <button
-                            key={t.index}
-                            type="button"
-                            role="tab"
-                            aria-selected={active}
-                            className={`insights-task-pill${active ? " active" : ""}`}
-                            onClick={() => setSelectedTaskIdx(t.index)}
-                            title={t.prompt ?? `任务 #${t.index}`}
-                          >
-                            <span className="insights-task-pill-top">
-                              <strong>#{t.index}</strong>
-                              <span>{fmtDurationMs(t.durationMs)}</span>
-                              {t.toolCalls > 0 && (
-                                <span className="muted">
-                                  {t.toolCalls} 工具
-                                </span>
-                              )}
-                              {t.errorCount > 0 && (
-                                <span className="insights-wf-err-text">!</span>
-                              )}
-                            </span>
-                            <span className="insights-task-pill-prompt">
-                              {t.prompt ?? `任务段 #${t.index}`}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {activeTask && (
-                    <TaskWaterfall
-                      task={activeTask}
-                      onHover={showModalTip}
-                      onLeave={() => setModalTip(null)}
-                    />
-                  )}
-                </div>
-              )
-            ) : (
+      <div className="insights-modal-head">
+        <div className="insights-modal-title-wrap">
+          <h2 id={titleId} className="insights-modal-title">
+            <AppGlyph app={appType} />
+            <span>{detail?.title ?? appName}</span>
+          </h2>
+          <div className="insights-modal-sub">
+            <span>{appName}</span>
+            <span>·</span>
+            <code>{sessionId}</code>
+            {detail?.projectDir && (
               <>
-                {ctxSeries.length >= 2 && (
-                  <div className="insights-modal-spark">
-                    <div className="insights-card-sub">
-                      上下文增长趋势（按轮次，悬浮查看单轮详情）
-                    </div>
-                    <svg
-                      className="insights-svg"
-                      viewBox="0 0 600 56"
-                      style={{ height: 56 }}
-                      onMouseLeave={() => {
-                        setCtxHoverIdx(null);
-                        setModalTip(null);
-                      }}
-                    >
-                      <polyline
-                        fill="none"
-                        stroke="var(--accent-cyan)"
-                        strokeWidth={2}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        points={ctxSeries
-                          .map(
-                            (v, i) =>
-                              `${((i / (ctxSeries.length - 1)) * 588 + 6).toFixed(1)},${(50 - (v / maxCtx) * 42).toFixed(1)}`,
-                          )
-                          .join(" ")}
-                      />
-                      {ctxHoverIdx != null && turns[ctxHoverIdx] && (
-                        <>
-                          <line
-                            x1={
-                              (ctxHoverIdx / (ctxSeries.length - 1)) * 588 + 6
-                            }
-                            y1={4}
-                            x2={
-                              (ctxHoverIdx / (ctxSeries.length - 1)) * 588 + 6
-                            }
-                            y2={52}
-                            stroke="var(--accent-cyan)"
-                            strokeWidth={1}
-                            strokeDasharray="2 2"
-                            opacity={0.7}
-                          />
-                          <circle
-                            cx={
-                              (ctxHoverIdx / (ctxSeries.length - 1)) * 588 + 6
-                            }
-                            cy={50 - (ctxSeries[ctxHoverIdx] / maxCtx) * 42}
-                            r={3.5}
-                            fill="var(--accent-cyan)"
-                            stroke="var(--surface)"
-                            strokeWidth={1.2}
-                          />
-                        </>
-                      )}
-                      {turns.map((t, i) => {
-                        const cx = (i / (ctxSeries.length - 1)) * 588 + 6;
-                        const band = 588 / Math.max(1, ctxSeries.length - 1);
-                        return (
-                          <rect
-                            key={t.requestId}
-                            x={Math.max(0, cx - band / 2)}
-                            y={0}
-                            width={band}
-                            height={56}
-                            fill="transparent"
-                            style={{ cursor: "crosshair" }}
-                            onMouseMove={(e) => {
-                              setCtxHoverIdx(i);
-                              showModalTip(
-                                e,
-                                `第 ${i + 1} 轮 · ${new Date(t.createdAt * 1000).toLocaleTimeString("zh-CN", { hour12: false })}`,
-                                [
-                                  `模型：${t.model}`,
-                                  `上下文体积：${fmtTokens(ctxSeries[i])}（新输入 ${fmtTokens(t.freshInput)} · 缓存读 ${fmtTokens(t.cacheReadTokens)}）`,
-                                  `输出：${fmtTokens(t.outputTokens)} · 费用：${fmtUsd(t.totalCostUsd)}`,
-                                ],
-                              );
-                            }}
-                          />
-                        );
-                      })}
-                    </svg>
-                  </div>
-                )}
-
-                <div className="insights-turns-wrap">
-                  <table className="insights-turns-table">
-                    <thead>
-                      <tr>
-                        <th>#</th>
-                        <th>时间</th>
-                        <th>模型</th>
-                        <th className="num">新输入</th>
-                        <th className="num">缓存读</th>
-                        <th className="num">输出</th>
-                        <th className="num">耗时</th>
-                        <th className="num">速度</th>
-                        <th className="num">费用</th>
-                        <th className="num">状态</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {turns.map((t, idx) => (
-                        <tr key={t.requestId}>
-                          <td className="num">{idx + 1}</td>
-                          <td>
-                            {new Date(t.createdAt * 1000).toLocaleTimeString(
-                              "zh-CN",
-                              { hour12: false },
-                            )}
-                          </td>
-                          <td className="model-cell" title={t.model}>
-                            {t.model}
-                          </td>
-                          <td className="num">{fmtTokens(t.freshInput)}</td>
-                          <td className="num">
-                            {fmtTokens(t.cacheReadTokens)}
-                          </td>
-                          <td className="num">{fmtTokens(t.outputTokens)}</td>
-                          <td className="num">
-                            {t.latencyMs > 0
-                              ? `${(t.latencyMs / 1000).toFixed(1)}s`
-                              : "—"}
-                          </td>
-                          <td className="num">
-                            {formatRequestSpeed({
-                              outputTokens: t.outputTokens,
-                              latencyMs: t.latencyMs,
-                              firstTokenMs: t.firstTokenMs,
-                              dataSource: t.dataSource,
-                            })}
-                          </td>
-                          <td className="num">{fmtUsd(t.totalCostUsd)}</td>
-                          <td className="num">
-                            <span
-                              className={`insights-status-code ${t.statusCode >= 200 && t.statusCode < 300 ? "ok" : "err"}`}
-                            >
-                              {t.statusCode || "ERR"}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <span>·</span>
+                <span title={detail.projectDir}>{detail.projectDir}</span>
               </>
             )}
-          </>
-        ) : null}
+            {detail?.gitBranch && (
+              <>
+                <span>·</span>
+                <span className="insights-branch-chip">
+                  <GitBranch size={11} />
+                  {detail.gitBranch}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+        <div className="insights-modal-actions">
+          {detail?.resumeCommand && (
+            <button
+              type="button"
+              className="insights-copy-btn"
+              onClick={copyResume}
+              title={detail.resumeCommand}
+            >
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copied ? "已复制命令" : "复制恢复命令"}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="insights-modal-close"
+            onClick={onClose}
+            aria-label="关闭会话明细"
+            data-dialog-autofocus
+          >
+            <X size={16} />
+          </button>
+        </div>
       </div>
+
+      {query.isPending ? (
+        <div className="insights-empty">正在解析调用链与会话明细…</div>
+      ) : query.isError ? (
+        <div className="insights-empty">读取失败：{String(query.error)}</div>
+      ) : detail ? (
+        <>
+          <div className="insights-modal-bar">
+            <div className="insights-modal-stats">
+              <span className="insights-badge neutral">
+                {tasks.length} 个任务 · {detail.totalTurns} 轮调用
+              </span>
+              <span className="insights-badge neutral">
+                总费用 {fmtUsd(detail.totalCostUsd)}
+              </span>
+              <span className="insights-badge neutral">
+                总 Token {fmtTokens(detail.totalTokens)}
+              </span>
+              {ctxSeries.length > 0 && (
+                <span className="insights-badge neutral">
+                  峰值上下文 {fmtTokens(maxCtx)}
+                </span>
+              )}
+              <span
+                className={`insights-badge ${detail.traceSource === "transcript" ? "good" : "neutral"}`}
+              >
+                <Activity size={11} />{" "}
+                {detail.traceSource === "transcript"
+                  ? "完整调用链（含工具）"
+                  : "模型轮次瀑布"}
+              </span>
+            </div>
+
+            <div className="insights-pill-group subtle">
+              <button
+                type="button"
+                className={`insights-pill-btn${viewMode === "waterfall" ? " active" : ""}`}
+                onClick={() => setViewMode("waterfall")}
+              >
+                <ListTree size={13} />
+                <span>调用链瀑布图</span>
+              </button>
+              <button
+                type="button"
+                className={`insights-pill-btn${viewMode === "turns" ? " active" : ""}`}
+                onClick={() => setViewMode("turns")}
+              >
+                <Table2 size={13} />
+                <span>逐轮明细表</span>
+              </button>
+            </div>
+          </div>
+
+          {viewMode === "waterfall" ? (
+            tasks.length === 0 ? (
+              <div className="insights-empty">
+                当前时间范围内没有可展示的调用链任务
+              </div>
+            ) : (
+              <div className="insights-wf-shell">
+                {tasks.length > 1 && (
+                  <div className="insights-task-strip" role="tablist">
+                    {tasks.map((t) => {
+                      const active = activeTask?.index === t.index;
+                      return (
+                        <button
+                          key={t.index}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          className={`insights-task-pill${active ? " active" : ""}`}
+                          onClick={() => setSelectedTaskIdx(t.index)}
+                          title={t.prompt ?? `任务 #${t.index}`}
+                        >
+                          <span className="insights-task-pill-top">
+                            <strong>#{t.index}</strong>
+                            <span>{fmtDurationMs(t.durationMs)}</span>
+                            {t.toolCalls > 0 && (
+                              <span className="muted">{t.toolCalls} 工具</span>
+                            )}
+                            {t.errorCount > 0 && (
+                              <span className="insights-wf-err-text">!</span>
+                            )}
+                          </span>
+                          <span className="insights-task-pill-prompt">
+                            {t.prompt ?? `任务段 #${t.index}`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {activeTask && (
+                  <TaskWaterfall
+                    task={activeTask}
+                    onHover={showModalTip}
+                    onLeave={() => setModalTip(null)}
+                  />
+                )}
+              </div>
+            )
+          ) : (
+            <>
+              {ctxSeries.length >= 2 && (
+                <div className="insights-modal-spark">
+                  <div className="insights-card-sub">
+                    上下文增长趋势（按轮次，悬浮查看单轮详情）
+                  </div>
+                  <svg
+                    className="insights-svg"
+                    viewBox="0 0 600 56"
+                    style={{ height: 56 }}
+                    onMouseLeave={() => {
+                      setCtxHoverIdx(null);
+                      setModalTip(null);
+                    }}
+                  >
+                    <polyline
+                      fill="none"
+                      stroke="var(--accent-cyan)"
+                      strokeWidth={2}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      points={ctxSeries
+                        .map(
+                          (v, i) =>
+                            `${((i / (ctxSeries.length - 1)) * 588 + 6).toFixed(1)},${(50 - (v / maxCtx) * 42).toFixed(1)}`,
+                        )
+                        .join(" ")}
+                    />
+                    {ctxHoverIdx != null && turns[ctxHoverIdx] && (
+                      <>
+                        <line
+                          x1={(ctxHoverIdx / (ctxSeries.length - 1)) * 588 + 6}
+                          y1={4}
+                          x2={(ctxHoverIdx / (ctxSeries.length - 1)) * 588 + 6}
+                          y2={52}
+                          stroke="var(--accent-cyan)"
+                          strokeWidth={1}
+                          strokeDasharray="2 2"
+                          opacity={0.7}
+                        />
+                        <circle
+                          cx={(ctxHoverIdx / (ctxSeries.length - 1)) * 588 + 6}
+                          cy={50 - (ctxSeries[ctxHoverIdx] / maxCtx) * 42}
+                          r={3.5}
+                          fill="var(--accent-cyan)"
+                          stroke="var(--surface)"
+                          strokeWidth={1.2}
+                        />
+                      </>
+                    )}
+                    {turns.map((t, i) => {
+                      const cx = (i / (ctxSeries.length - 1)) * 588 + 6;
+                      const band = 588 / Math.max(1, ctxSeries.length - 1);
+                      return (
+                        <rect
+                          key={t.requestId}
+                          x={Math.max(0, cx - band / 2)}
+                          y={0}
+                          width={band}
+                          height={56}
+                          fill="transparent"
+                          style={{ cursor: "crosshair" }}
+                          onMouseMove={(e) => {
+                            setCtxHoverIdx(i);
+                            showModalTip(
+                              e,
+                              `第 ${i + 1} 轮 · ${new Date(t.createdAt * 1000).toLocaleTimeString("zh-CN", { hour12: false })}`,
+                              [
+                                `模型：${t.model}`,
+                                `上下文体积：${fmtTokens(ctxSeries[i])}（新输入 ${fmtTokens(t.freshInput)} · 缓存读 ${fmtTokens(t.cacheReadTokens)}）`,
+                                `输出：${fmtTokens(t.outputTokens)} · 费用：${fmtUsd(t.totalCostUsd)}`,
+                              ],
+                            );
+                          }}
+                        />
+                      );
+                    })}
+                  </svg>
+                </div>
+              )}
+
+              <div className="insights-turns-wrap">
+                <table className="insights-turns-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>时间</th>
+                      <th>模型</th>
+                      <th className="num">新输入</th>
+                      <th className="num">缓存读</th>
+                      <th className="num">输出</th>
+                      <th className="num">耗时</th>
+                      <th className="num">速度</th>
+                      <th className="num">费用</th>
+                      <th className="num">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {turns.map((t, idx) => (
+                      <tr key={t.requestId}>
+                        <td className="num">{idx + 1}</td>
+                        <td>
+                          {new Date(t.createdAt * 1000).toLocaleTimeString(
+                            "zh-CN",
+                            { hour12: false },
+                          )}
+                        </td>
+                        <td className="model-cell" title={t.model}>
+                          {t.model}
+                        </td>
+                        <td className="num">{fmtTokens(t.freshInput)}</td>
+                        <td className="num">{fmtTokens(t.cacheReadTokens)}</td>
+                        <td className="num">{fmtTokens(t.outputTokens)}</td>
+                        <td className="num">
+                          {t.latencyMs > 0
+                            ? `${(t.latencyMs / 1000).toFixed(1)}s`
+                            : "—"}
+                        </td>
+                        <td className="num">
+                          {formatRequestSpeed({
+                            outputTokens: t.outputTokens,
+                            latencyMs: t.latencyMs,
+                            firstTokenMs: t.firstTokenMs,
+                            dataSource: t.dataSource,
+                          })}
+                        </td>
+                        <td className="num">{fmtUsd(t.totalCostUsd)}</td>
+                        <td className="num">
+                          <span
+                            className={`insights-status-code ${t.statusCode >= 200 && t.statusCode < 300 ? "ok" : "err"}`}
+                          >
+                            {t.statusCode || "ERR"}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </>
+      ) : null}
       {modalTip && (
         <div
           className="insights-tooltip"
@@ -754,6 +726,6 @@ export function SessionDetailModal({
           ))}
         </div>
       )}
-    </div>
+    </ModalDialog>
   );
 }

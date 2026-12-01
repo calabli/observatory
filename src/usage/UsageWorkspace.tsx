@@ -1,5 +1,5 @@
 import { MultiDeviceScanCoordinator, type ScanBatch } from "./multiDeviceScan";
-import { scanRevisionInterval } from "../native/usageEvents";
+import { scanRevisionInterval, useUsageRefresh } from "../native/usageEvents";
 import {
   bounds,
   dateInput,
@@ -10,6 +10,7 @@ import {
   type Range,
   saveView,
   type ScanFeedback,
+  usagePeers,
   type UsageScope,
 } from "./usageShared";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -120,6 +121,13 @@ function loadMultiScan(): ScanBatch | null {
   }
 }
 
+const USAGE_REVISION_KEYS = [
+  ["usage", "status"],
+  ["usage", "dashboard"],
+  ["usage", "cycle-history"],
+  ["usage", "insights"],
+] as const;
+
 function UsageWorkspaceImpl({
   interval,
   onRefreshReady,
@@ -128,6 +136,7 @@ function UsageWorkspaceImpl({
 }: Props) {
   const saved = useMemo(loadView, []);
   const qc = useQueryClient();
+  const refreshFromRevision = useUsageRefresh(USAGE_REVISION_KEYS);
   const [scope, setScope] = useState<UsageScope>(() => {
     if (isMobilePlatform()) return "multi";
     if (saved.scope === "multi" || saved.scope === "local") return saved.scope;
@@ -200,11 +209,8 @@ function UsageWorkspaceImpl({
   // are row-level writes too, so epoch covers them as well.
   useEffect(() => {
     if (scanRevision.data?.epoch === undefined) return;
-    void qc.invalidateQueries({ queryKey: ["usage", "status"] });
-    void qc.invalidateQueries({ queryKey: ["usage", "dashboard"] });
-    void qc.invalidateQueries({ queryKey: ["usage", "cycle-history"] });
-    void qc.invalidateQueries({ queryKey: ["usage", "insights"] });
-  }, [scanRevision.data?.epoch, qc]);
+    refreshFromRevision();
+  }, [scanRevision.data?.epoch, refreshFromRevision]);
   useEffect(() => {
     if (range !== "cycle") return;
     const tick = () => {
@@ -257,6 +263,7 @@ function UsageWorkspaceImpl({
     refetchInterval: () =>
       document.visibilityState === "visible" ? 10000 : false,
   });
+  const pairedPeers = useMemo(() => usagePeers(lan.data), [lan.data]);
   const [dayKey, syncDayKey] = useLocalDayKey();
   const period = useMemo(
     () =>
@@ -277,14 +284,9 @@ function UsageWorkspaceImpl({
   // distinct from the user's explicit selection of all devices.
   const activeDevices = useMemo(() => {
     if (selectedDevices === null || !lan.data) return selectedDevices;
-    const available = new Set([
-      "local",
-      ...lan.data.devices
-        .filter((d) => d.enabled && d.paired)
-        .map((d) => d.deviceId),
-    ]);
+    const available = new Set(["local", ...pairedPeers.map((d) => d.deviceId)]);
     return selectedDevices.filter((id) => available.has(id));
-  }, [selectedDevices, lan.data]);
+  }, [selectedDevices, lan.data, pairedPeers]);
   const noSelectedDevices = scope === "multi" && activeDevices?.length === 0;
   const filters: UsageFilters = {
     ...period,
@@ -382,9 +384,8 @@ function UsageWorkspaceImpl({
     ]) ?? [],
   );
   useEffect(() => {
-    if (scope === "multi")
-      void qc.invalidateQueries({ queryKey: ["usage", "dashboard"] });
-  }, [peerRevision, qc, scope]);
+    if (scope === "multi") refreshFromRevision();
+  }, [peerRevision, refreshFromRevision, scope]);
   // Device names for peer sync errors, read from a ref so the refresh
   // callback (and the timers keyed on it) is not rebuilt on every LAN poll.
   const peerNames = useRef(new Map<string, string>());
@@ -782,9 +783,7 @@ function UsageWorkspaceImpl({
         >
           <Monitor size={14} />
           多设备汇总
-          <span className="badge">
-            {1 + (lan.data?.devices.filter((d) => d.enabled).length ?? 0)}
-          </span>
+          <span className="badge">{1 + pairedPeers.length}</span>
         </button>
         <button
           className="usage-manage-device"
@@ -921,15 +920,9 @@ function UsageWorkspaceImpl({
                     deviceId: "local",
                     deviceName: `${lan.data?.local.deviceName ?? "本机"}（本机）`,
                   },
-                  ...(lan.data?.devices.filter((d) => d.enabled && d.paired) ??
-                    []),
+                  ...pairedPeers,
                 ].map((device) => {
-                  const all = [
-                    "local",
-                    ...(lan.data?.devices
-                      .filter((d) => d.enabled && d.paired)
-                      .map((d) => d.deviceId) ?? []),
-                  ];
+                  const all = ["local", ...pairedPeers.map((d) => d.deviceId)];
                   const current = activeDevices ?? all;
                   const checked = current.includes(device.deviceId);
                   return (
@@ -1047,6 +1040,9 @@ function UsageWorkspaceImpl({
           window={activeCycleWindow}
           offset={cycleOffset}
           summary={s}
+          quotaUnavailable={
+            !!(status.error || dashboard.error || noSelectedDevices)
+          }
           linkedAppName={
             !manualAppOverride &&
             activeCyclePlan.appType &&

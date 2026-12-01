@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useState } from "react";
+import { ModalDialog } from "../components/ModalDialog";
 import {
   buildHtmlReport,
   buildMarkdownReport,
@@ -18,8 +19,6 @@ export function ReportExportModal({
   const [mode, setMode] = useState<"html" | "markdown">("html");
   const [copied, setCopied] = useState(false);
   const titleId = useId();
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const pressedBackdrop = useRef(false);
 
   const reportOpts = useMemo(
     () => ({ data, rangeLabel, scopeLabel, sourceName, budget, dailyBudget }),
@@ -27,14 +26,6 @@ export function ReportExportModal({
   );
   const markdown = useMemo(() => buildMarkdownReport(reportOpts), [reportOpts]);
   const html = useMemo(() => buildHtmlReport(reportOpts), [reportOpts]);
-
-  useEffect(() => {
-    const el = dialogRef.current;
-    if (el && !el.open) el.showModal();
-    return () => {
-      if (el?.open) el.close();
-    };
-  }, []);
 
   const copyCurrent = () => {
     const content = mode === "html" ? html : markdown;
@@ -56,28 +47,10 @@ export function ReportExportModal({
   };
 
   return (
-    <dialog
-      ref={dialogRef}
+    <ModalDialog
       className="insights-modal wide report-modal"
-      aria-labelledby={titleId}
-      {...{ closedby: "any" }}
+      labelledBy={titleId}
       onClose={onClose}
-      onPointerDown={(e) => {
-        if (!("closedBy" in e.currentTarget))
-          pressedBackdrop.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (!pressedBackdrop.current || e.target !== e.currentTarget) return;
-        pressedBackdrop.current = false;
-        const rect = e.currentTarget.getBoundingClientRect();
-        if (
-          e.clientX < rect.left ||
-          e.clientX > rect.right ||
-          e.clientY < rect.top ||
-          e.clientY > rect.bottom
-        )
-          e.currentTarget.close();
-      }}
     >
       <div className="insights-modal-head">
         <div className="insights-modal-title-wrap">
@@ -165,6 +138,6 @@ export function ReportExportModal({
       ) : (
         <pre className="insights-report-pre">{markdown}</pre>
       )}
-    </dialog>
+    </ModalDialog>
   );
 }

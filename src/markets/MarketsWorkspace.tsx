@@ -1190,7 +1190,10 @@ export function MarketsWorkspace() {
           <button
             type="button"
             className="markets-pool-action-btn"
-            onClick={() => setEditorMode("edit")}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              setEditorMode("edit");
+            }}
             disabled={!config}
             title="增删或调整当前板块中的公司"
           >
@@ -1200,7 +1203,10 @@ export function MarketsWorkspace() {
           <button
             type="button"
             className="markets-pool-action-btn"
-            onClick={() => setEditorMode("create")}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              setEditorMode("create");
+            }}
             disabled={!config}
             title="新建自定义股票板块"
           >

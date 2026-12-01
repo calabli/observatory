@@ -12,6 +12,7 @@ import { trendTokens } from "../usage/chartData";
 import { presetRange, RANGE_PRESETS, TRAY_RANGES } from "../usage/timeRange";
 import { useLocalDayKey } from "../usage/useLocalDayKey";
 import type { Dashboard, LanStatus, NativeStatus } from "../usage/types";
+import { usagePeers } from "../usage/usageShared";
 import "./tray.css";
 
 type TrayData = Pick<Dashboard, "summary" | "byApp" | "trends">;
@@ -19,7 +20,7 @@ type TrayRange = (typeof TRAY_RANGES)[number];
 const intervals = (range: TrayRange) => {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  return presetRange(range, today, "now");
+  return presetRange(range, today, "open");
 };
 export function TrayPanel() {
   const [range, setRange] = useState<TrayRange>("today");
@@ -78,17 +79,12 @@ export function TrayPanel() {
     refetchInterval: visible ? 30000 : false,
     retry: false,
   });
-  const enabled = lan.data?.devices.filter((d) => d.enabled) ?? [];
-  useEffect(() => {
-    if (
-      lan.data &&
-      scope !== "all" &&
-      scope !== "local" &&
-      !lan.data.devices.some((d) => d.enabled && d.deviceId === scope)
-    )
-      setScope("all");
-  }, [lan.data, scope]);
+  const enabled = usagePeers(lan.data);
   const peer = enabled.find((d) => d.deviceId === scope);
+  useEffect(() => {
+    if (lan.data && scope !== "all" && scope !== "local" && !peer)
+      setScope("all");
+  }, [lan.data, peer, scope]);
   const selectedAvailable = scope === "all" || scope === "local" || !!peer;
   const stats = useQuery({
     queryKey: ["tray", "dashboard", scope, range, dayKey],

@@ -76,7 +76,12 @@ import { usageCall } from "./native/usageClient";
 import "./activity/activity.css";
 import { waveColor } from "./theme/wave";
 import { formatTokens } from "./usage/ui";
-import { countSyncFailures, type SyncResult } from "./usage/usageShared";
+import { trendTokens } from "./usage/chartData";
+import {
+  countSyncFailures,
+  usagePeers,
+  type SyncResult,
+} from "./usage/usageShared";
 // Loaded last so it overrides every page stylesheet imported above.
 import "./theme/widget.css";
 import "./theme/mobile.css";
@@ -642,9 +647,8 @@ function App() {
       .finally(() => setBusy(false));
   };
   const go = (p: Page) => setPage(p);
-  const lanDevices = overviewDevices.data?.devices ?? [];
-  const activeDevices = lanDevices.filter((x) => x.enabled);
-  const errorDevices = lanDevices.filter((x) => x.lastError).length;
+  const activeDevices = usagePeers(overviewDevices.data);
+  const errorDevices = activeDevices.filter((x) => x.lastError).length;
   const latestSync = activeDevices.reduce<number | null>(
     (acc, x) =>
       x.lastSyncAt && (acc === null || x.lastSyncAt > acc) ? x.lastSyncAt : acc,
@@ -665,7 +669,7 @@ function App() {
         })
       : "尚未同步";
   const weekTrends = overviewWeek.data?.trends ?? [];
-  const weekTokens = weekTrends.map((t) => t.totalTokens);
+  const weekTokens = weekTrends.map(trendTokens);
   const overview = (
     <>
       <div className="stats-grid">
@@ -750,7 +754,7 @@ function App() {
                 values={weekTokens}
                 titles={weekTrends.map(
                   (t) =>
-                    `${t.date.slice(5, 10)} · ${formatTokens(t.totalTokens)}`,
+                    `${t.date.slice(5, 10)} · ${formatTokens(trendTokens(t))}`,
                 )}
               />
               <div className="week-labels">
@@ -894,8 +898,8 @@ function App() {
               ],
               [
                 "多设备同步",
-                <Badge tone={lanDevices.length ? "good" : "blue"} key="lan">
-                  {lanDevices.length ? "真实数据" : "未配置设备"}
+                <Badge tone={activeDevices.length ? "good" : "blue"} key="lan">
+                  {activeDevices.length ? "真实数据" : "未配置设备"}
                 </Badge>,
               ],
               [
@@ -1530,7 +1534,7 @@ if (isTrayPanel) {
 }
 createRoot(document.getElementById("observatory-root")!).render(
   <QueryClientProvider client={queryClient}>
-    <UsageDataEvents />
+    {!isTopBar && <UsageDataEvents />}
     {isTrayPanel ? (
       <Suspense fallback={null}>
         <TrayPanel />
