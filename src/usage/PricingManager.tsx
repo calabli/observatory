@@ -193,27 +193,30 @@ export function PricingManager({
       value: ModelPricing;
       origin: PriceKey | null;
     }) => {
-      await usageCall("pricing_update", {
-        ...value,
-        providerId: value.providerId?.trim() || undefined,
-      });
-      // Editing a row's provider or model id saves it under a new key; remove the row
-      // it was edited from, so the old price does not linger next to the new one. The
-      // exception is giving a global price a provider: that adds a provider-specific
-      // override and the global default stays.
+      // Editing a row's provider or model id saves it under a new key and removes the
+      // previous key atomically in a single backend transaction. The exception is giving
+      // a global price a provider: that adds a provider-specific override and keeps the
+      // global default.
       const target = priceKeyOf(value);
       const addsOverride =
         origin?.providerId === "" && target.providerId !== "";
-      if (origin && !samePriceKey(origin, target) && !addsOverride) {
-        await usageCall("pricing_delete", {
-          modelId: origin.modelId,
-          providerId: origin.providerId || undefined,
-        });
-      }
+      const shouldReplaceOrigin =
+        origin != null && !samePriceKey(origin, target) && !addsOverride;
+      await usageCall("pricing_update", {
+        ...value,
+        providerId: value.providerId?.trim() || undefined,
+        ...(shouldReplaceOrigin
+          ? {
+              previousModelId: origin.modelId,
+              previousProviderId: origin.providerId || undefined,
+            }
+          : {}),
+      });
     },
     onSuccess: async (_r, { value }) => {
       const scoped = value.providerId?.trim();
       setEditing(null);
+      setEditingOrigin(null);
       setMessage(
         scoped
           ? `已保存平台「${scoped}」下 ${value.modelId} 的专属单价；如需更新已有历史费用，请点该行的重算按钮。`
@@ -769,6 +772,7 @@ export function PricingManager({
                 onClick={() => {
                   setFormError("");
                   setEditing(null);
+                  setEditingOrigin(null);
                 }}
               >
                 取消编辑

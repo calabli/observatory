@@ -12,7 +12,7 @@ const code = ts.transpileModule(source, {
     target: ts.ScriptTarget.ES2022,
   },
 }).outputText;
-const { mergeSparklinePoints } = await import(
+const { mergeSparklinePoints, scheduleSparklineRetries } = await import(
   "data:text/javascript;base64," + Buffer.from(code).toString("base64")
 );
 
@@ -48,4 +48,39 @@ test("visible and fresh symbols are kept even past the cap", () => {
   );
   assert.deepEqual(dropped, []);
   assert.equal(Object.keys(next).length, 3);
+});
+
+test("partial cache hit plus refused fetch keeps stale cooldown on returned symbols", () => {
+  const nextAt = new Map([
+    ["CACHED", 100],
+    ["REFUSED", 100],
+  ]);
+  const pause = scheduleSparklineRetries(
+    ["CACHED", "REFUSED"],
+    { CACHED: [1, 2] },
+    1,
+    0,
+    nextAt,
+    10_000,
+    { staleMs: 300_000, missingRetryMs: 60_000, backoffMs: 30_000 },
+  );
+  assert.equal(pause, 40_000);
+  assert.equal(nextAt.get("CACHED"), 310_000);
+  assert.equal(nextAt.has("REFUSED"), false);
+});
+
+test("non-refused missing symbols retry after missingRetryMs", () => {
+  const nextAt = new Map();
+  const pause = scheduleSparklineRetries(
+    ["HIT", "EMPTY"],
+    { HIT: [1] },
+    1,
+    1,
+    nextAt,
+    20_000,
+    { staleMs: 300_000, missingRetryMs: 60_000, backoffMs: 30_000 },
+  );
+  assert.equal(pause, null);
+  assert.equal(nextAt.get("HIT"), 320_000);
+  assert.equal(nextAt.get("EMPTY"), 80_000);
 });

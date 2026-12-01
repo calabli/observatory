@@ -73,16 +73,33 @@ const RESULT_CACHE_CAPACITY: usize = 16;
 
 /// Build the cache key. `epoch` must be read before the read snapshot is opened
 /// (it has to be the same value that is used for computing the result).
-/// A query without an end time uses "now" as its end (the trend is filled up to today), so the
-/// local date is part of the key and yesterday's trend is not returned after midnight.
+/// A query without an end time uses "now" as its end: ranges within 24 hours emit hourly
+/// buckets (so the key tracks the local hour), while longer or unbounded ranges emit daily
+/// buckets (so the key tracks the local date).
 fn result_key(db: &Database, epoch: u64, op: &str, args: &Value) -> ResultKey {
+    result_key_at(db, epoch, op, args, chrono::Local::now())
+}
+
+fn result_key_at(
+    db: &Database,
+    epoch: u64,
+    op: &str,
+    args: &Value,
+    now: chrono::DateTime<chrono::Local>,
+) -> ResultKey {
     let open_ended = args.get("endDate").is_none_or(Value::is_null);
-    let day = if open_ended {
-        chrono::Local::now().format("%Y-%m-%d").to_string()
+    let bucket = if open_ended {
+        let start = args.get("startDate").and_then(Value::as_i64);
+        let hourly = start.is_some_and(|s| now.timestamp().saturating_sub(s) <= 24 * 60 * 60);
+        if hourly {
+            now.format("%Y-%m-%dT%H").to_string()
+        } else {
+            now.format("%Y-%m-%d").to_string()
+        }
     } else {
         String::new()
     };
-    (db.instance_id, epoch, format!("{op}|{day}|{args}"))
+    (db.instance_id, epoch, format!("{op}|{bucket}|{args}"))
 }
 
 fn cached_result(key: &ResultKey) -> Option<Value> {
@@ -1183,11 +1200,27 @@ impl UsageBackend {
                 .await
             }
             "pricing_update" => {
+                let previous = args
+                    .get("previousModelId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|model_id| model_pricing::PricingKeyRef {
+                        provider_id: args
+                            .get("previousProviderId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        model_id: model_id.to_string(),
+                    });
                 let entry = serde_json::from_value(args)
                     .map_err(|e| AppError::InvalidInput(e.to_string()))?;
                 // Changing a price backfills historical costs (possibly a large batch UPDATE), so it has to leave the async thread.
-                self.call_blocking(move |db| to_json(model_pricing::update_model_pricing(db, entry)?))
-                    .await
+                self.call_blocking(move |db| {
+                    to_json(model_pricing::update_model_pricing_with_previous(
+                        db, entry, previous,
+                    )?)
+                })
+                .await
             }
             "pricing_batch" => {
                 let entries =
@@ -1272,6 +1305,8 @@ impl UsageBackend {
                 self.call_blocking(move |db| {
                     let mut warnings: Vec<String> = Vec::new();
                     let mut simulated_providers = std::collections::HashMap::<String, String>::new();
+                    let mut simulated_rollup_providers =
+                        crate::services::usage_costs::SimulatedRollupProviders::new();
                     let mut opencode_count = 0usize;
                     let mut codex_count = 0usize;
                     let mut kimi_count = 0usize;
@@ -1329,7 +1364,12 @@ impl UsageBackend {
                             Err(e) => warnings.push(format!("MiniMax Code: {e}")),
                         }
                         match db.remap_placeholder_rollup_providers(preview, &simulated_providers) {
-                            Ok(count) => rollup_count = count,
+                            Ok((count, map)) => {
+                                rollup_count = count;
+                                if preview {
+                                    simulated_rollup_providers.extend(map);
+                                }
+                            }
                             Err(e) => warnings.push(format!("日汇总平台: {e}")),
                         }
                     }
@@ -1364,12 +1404,13 @@ impl UsageBackend {
                     }
 
                     let costs = if recalculate_costs {
-                        db.recalculate_usage_costs_detailed(
+                        db.recalculate_usage_costs_detailed_with_rollups(
                             None,
                             None,
                             overwrite_existing_costs,
                             preview,
                             preview.then_some(&simulated_providers),
+                            preview.then_some(&simulated_rollup_providers),
                         )?
                     } else {
                         usage_stats::RecalculateCostBreakdown::default()
@@ -1817,4 +1858,51 @@ pub(crate) fn scan_database(
     session_usage::record_sync_completed(chrono::Utc::now().timestamp_millis());
     crate::activity::record_scan(db, &trigger, started, sources);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_ended_result_key_uses_hour_for_intraday_and_day_for_multiday() {
+        let db = Database::memory().unwrap();
+        let morning = chrono::Local
+            .with_ymd_and_hms(2026, 12, 1, 9, 15, 0)
+            .earliest()
+            .unwrap();
+        let noon = chrono::Local
+            .with_ymd_and_hms(2026, 12, 1, 12, 15, 0)
+            .earliest()
+            .unwrap();
+        let today_start = chrono::Local
+            .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let week_start = today_start - 6 * 24 * 60 * 60;
+
+        let today_args = json!({ "startDate": today_start });
+        assert_ne!(
+            result_key_at(&db, 1, "tray_dashboard", &today_args, morning),
+            result_key_at(&db, 1, "tray_dashboard", &today_args, noon),
+            "open-ended intraday query must roll over cache key when the hour changes"
+        );
+        let same_hour = chrono::Local
+            .with_ymd_and_hms(2026, 12, 1, 9, 45, 0)
+            .earliest()
+            .unwrap();
+        assert_eq!(
+            result_key_at(&db, 1, "tray_dashboard", &today_args, morning),
+            result_key_at(&db, 1, "tray_dashboard", &today_args, same_hour),
+            "open-ended intraday query hits cache within the same hour"
+        );
+
+        let week_args = json!({ "startDate": week_start });
+        assert_eq!(
+            result_key_at(&db, 1, "tray_dashboard", &week_args, morning),
+            result_key_at(&db, 1, "tray_dashboard", &week_args, noon),
+            "open-ended multi-day query stays cached across hours of the same day"
+        );
+    }
 }

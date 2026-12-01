@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { usageCall } from "../native/usageClient";
 import type { ChartPoint } from "./marketsShared";
-import { mergeSparklinePoints } from "./sparklineCache";
+import {
+  mergeSparklinePoints,
+  scheduleSparklineRetries,
+} from "./sparklineCache";
 
 /** Requests at most this many symbols per round, one round per interval. */
 const BATCH = 8;
@@ -33,6 +36,7 @@ export function useLazySparklines(
   rowsKey: string,
 ): Record<string, ChartPoint[]> {
   const [points, setPoints] = useState<Record<string, ChartPoint[]>>({});
+  const pointsRef = useRef<Record<string, ChartPoint[]>>({});
   const visible = useRef(new Set<string>());
   /** When each symbol may be requested again; absent means now. */
   const nextAt = useRef(new Map<string, number>());
@@ -84,30 +88,36 @@ export function useLazySparklines(
         const res = await usageCall<SparklinesResponse>("markets_sparklines", {
           symbols: due,
         });
+        const doneAt = Date.now();
         const items = res.items ?? {};
-        if (res.attempted > 0 && res.fetched === 0) {
-          // The sources refused the whole round: retry these after the pause.
-          for (const s of due) nextAt.current.delete(s);
-          pausedUntil = now + BACKOFF_MS;
-        } else {
-          for (const s of due) {
-            if (!(s in items)) nextAt.current.set(s, now + MISSING_RETRY_MS);
-          }
-        }
+        const nextPause = scheduleSparklineRetries(
+          due,
+          items,
+          res.attempted,
+          res.fetched,
+          nextAt.current,
+          doneAt,
+          {
+            staleMs: STALE_MS,
+            missingRetryMs: MISSING_RETRY_MS,
+            backoffMs: BACKOFF_MS,
+          },
+        );
+        if (nextPause != null) pausedUntil = nextPause;
         if (Object.keys(items).length > 0) {
-          setPoints((prev) => {
-            const { next, dropped } = mergeSparklinePoints(
-              prev,
-              items,
-              visible.current,
-            );
-            for (const s of dropped) nextAt.current.delete(s);
-            return next;
-          });
+          const { next, dropped } = mergeSparklinePoints(
+            pointsRef.current,
+            items,
+            visible.current,
+          );
+          pointsRef.current = next;
+          for (const s of dropped) nextAt.current.delete(s);
+          setPoints(next);
         }
       } catch {
+        const failAt = Date.now();
         for (const s of due) nextAt.current.delete(s);
-        pausedUntil = now + BACKOFF_MS;
+        pausedUntil = failAt + BACKOFF_MS;
       } finally {
         inFlight = false;
       }

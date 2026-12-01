@@ -208,27 +208,25 @@ fn backfill_pi_efforts_from_files(
         return Ok(0);
     }
 
-    let pending_count = pending.len();
+    let pending_hash =
+        crate::services::session_usage::pending_set_hash(pending.iter().map(String::as_str));
     let cutoff = chrono::Utc::now().timestamp();
     let scope = ChildScope::new(files, cutoff);
     let mut updates = std::collections::HashMap::<String, String>::new();
     // Files read in full by an earlier run are skipped while unchanged.
-    let mut memo = crate::services::session_usage::ScanMemo::load(
-        db,
-        "pi_effort_scanned_files",
-        pending.len(),
-    );
+    let mut memo =
+        crate::services::session_usage::ScanMemo::load(db, "pi_effort_scanned_files", pending_hash);
     let mut skipped = Vec::new();
 
     for file_path in files {
-        if memo.unchanged(file_path) {
-            skipped.push(file_path.as_path());
-            continue;
-        }
         let Ok(meta) = fs::symlink_metadata(file_path) else {
             continue;
         };
         if !meta.file_type().is_file() {
+            continue;
+        }
+        if memo.unchanged(file_path) {
+            skipped.push(file_path.as_path());
             continue;
         }
         let Ok(parsed) = parse_pi_file(
@@ -256,6 +254,7 @@ fn backfill_pi_efforts_from_files(
     }
 
     let mut changed = 0usize;
+    let mut updated_ids = HashSet::<&str>::new();
     if !updates.is_empty() {
         let mut conn = lock_conn!(db.conn);
         let tx = conn.transaction()?;
@@ -266,12 +265,22 @@ fn backfill_pi_efforts_from_files(
                    AND (reasoning_effort IS NULL OR reasoning_effort = '')",
             )?;
             for (request_id, effort) in &updates {
-                changed += stmt.execute(rusqlite::params![effort, request_id])?;
+                let rows = stmt.execute(rusqlite::params![effort, request_id])?;
+                if rows > 0 {
+                    changed += rows;
+                    updated_ids.insert(request_id.as_str());
+                }
             }
         }
         tx.commit()?;
     }
-    memo.save(db, &skipped, pending_count.saturating_sub(changed));
+    let remaining_hash = crate::services::session_usage::pending_set_hash(
+        pending
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !updated_ids.contains(id)),
+    );
+    memo.save(db, &skipped, remaining_hash);
     Ok(changed)
 }
 

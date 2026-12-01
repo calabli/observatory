@@ -20,7 +20,7 @@ use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -263,12 +263,39 @@ pub(crate) fn run_one_off_backfill(
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+/// Order-independent, deterministic 64-bit fingerprint of a set of pending `request_id`s.
+/// Unlike a plain row count, replacing pruned rows with newly imported rows of the same
+/// count still changes the hash and invalidates `ScanMemo`.
+pub(crate) fn pending_set_hash<'a>(ids: impl IntoIterator<Item = &'a str>) -> u64 {
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+    let mut sum: u64 = 0;
+    let mut xor: u64 = 0;
+    let mut count: u64 = 0;
+    for id in ids {
+        let h = fnv1a_64(id.as_bytes());
+        sum = sum.wrapping_add(h);
+        xor ^= h.rotate_left(17);
+        count = count.wrapping_add(1);
+    }
+    let mut out = fnv1a_64(&count.to_le_bytes());
+    out ^= sum.rotate_left(7);
+    out = out.wrapping_mul(0x100000001b3) ^ xor;
+    out
+}
+
 /// Remembers which log files an effort backfill has already read in full, keyed by path
 /// with the file's size and modification time, so later runs (and 一键修复's detection)
 /// only read new or changed files. A row whose effort could not be found in an unchanged
-/// file cannot be found there on the next run either. The memo also records how many rows
-/// were still missing an effort; when more are missing now (rows imported or cleared
-/// since), it is ignored and every file is read again.
+/// file cannot be found there on the next run either. The memo also stores a fingerprint
+/// of the pending `request_id` set; whenever the pending set changes (including count-neutral
+/// prune + import cycles), the memo is ignored and every file is read again.
 pub(crate) struct ScanMemo {
     key: &'static str,
     seen: HashMap<String, String>,
@@ -277,22 +304,24 @@ pub(crate) struct ScanMemo {
 
 #[derive(Default, Serialize, Deserialize)]
 struct ScanMemoState {
-    pending: usize,
+    #[serde(default)]
+    pending_hash: Option<u64>,
+    #[serde(default)]
     files: HashMap<String, String>,
 }
 
 impl ScanMemo {
-    pub(crate) fn load(db: &Database, key: &'static str, pending_now: usize) -> Self {
+    pub(crate) fn load(db: &Database, key: &'static str, pending_hash: u64) -> Self {
         let state: ScanMemoState = db
             .get_setting(key)
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        let seen = if pending_now > state.pending {
-            HashMap::new()
-        } else {
+        let seen = if state.pending_hash == Some(pending_hash) {
             state.files
+        } else {
+            HashMap::new()
         };
         Self {
             key,
@@ -322,16 +351,16 @@ impl ScanMemo {
     }
 
     /// Save the files read in this run plus the unchanged ones it skipped (files that no
-    /// longer exist drop out) and the rows still missing an effort. Written quietly: it
-    /// changes no statistics.
-    pub(crate) fn save(mut self, db: &Database, skipped: &[&Path], pending_after: usize) {
+    /// longer exist drop out) and the hash of the rows still missing an effort. Written
+    /// quietly: it changes no statistics.
+    pub(crate) fn save(mut self, db: &Database, skipped: &[&Path], remaining_hash: u64) {
         for path in skipped {
             if let Some((key, stamp)) = Self::stamp(path) {
                 self.next.insert(key, stamp);
             }
         }
         let state = ScanMemoState {
-            pending: pending_after,
+            pending_hash: Some(remaining_hash),
             files: self.next,
         };
         match serde_json::to_string(&state) {
@@ -1728,7 +1757,8 @@ fn backfill_claude_efforts_from_dir(
     };
 
     let mut updates = HashMap::<String, String>::new();
-    let mut memo = ScanMemo::load(db, "claude_effort_scanned_files", pending.len());
+    let pending_hash = pending_set_hash(pending.iter().map(String::as_str));
+    let mut memo = ScanMemo::load(db, "claude_effort_scanned_files", pending_hash);
     let files = collect_jsonl_files(dir);
     let mut skipped = Vec::new();
     for file_path in &files {
@@ -1793,6 +1823,7 @@ fn backfill_claude_efforts_from_dir(
     }
 
     let mut changed = 0usize;
+    let mut updated_ids = HashSet::<&str>::new();
     if !updates.is_empty() {
         let mut conn = lock_conn!(db.conn);
         let tx = conn.transaction()?;
@@ -1802,12 +1833,22 @@ fn backfill_claude_efforts_from_dir(
                  WHERE request_id = ?2 AND (reasoning_effort IS NULL OR reasoning_effort = '')",
             )?;
             for (request_id, effort) in &updates {
-                changed += stmt.execute(rusqlite::params![effort, request_id])?;
+                let rows = stmt.execute(rusqlite::params![effort, request_id])?;
+                if rows > 0 {
+                    changed += rows;
+                    updated_ids.insert(request_id.as_str());
+                }
             }
         }
         tx.commit()?;
     }
-    memo.save(db, &skipped, pending.len().saturating_sub(changed));
+    let remaining_hash = pending_set_hash(
+        pending
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !updated_ids.contains(id)),
+    );
+    memo.save(db, &skipped, remaining_hash);
     Ok(changed)
 }
 
@@ -1848,24 +1889,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scan_memo_skips_unchanged_files_until_more_rows_are_pending() {
+    fn scan_memo_skips_unchanged_files_until_pending_set_or_file_changes() {
         let db = Database::memory().expect("memory db");
         let dir = tempfile::tempdir().expect("temp dir");
         let file = dir.path().join("a.jsonl");
         fs::write(&file, "one\n").expect("write file");
 
-        let mut memo = ScanMemo::load(&db, "test_scan_memo", 3);
+        let set_a = pending_set_hash(["r1", "r2", "r3"]);
+        let set_a_reordered = pending_set_hash(["r3", "r1", "r2"]);
+        assert_eq!(set_a, set_a_reordered);
+
+        let mut memo = ScanMemo::load(&db, "test_scan_memo", set_a);
         assert!(!memo.unchanged(&file));
         memo.mark(&file);
-        memo.save(&db, &[], 3);
+        memo.save(&db, &[], set_a);
 
-        assert!(ScanMemo::load(&db, "test_scan_memo", 3).unchanged(&file));
-        assert!(ScanMemo::load(&db, "test_scan_memo", 2).unchanged(&file));
-        // More rows missing an effort than when the memo was saved: read everything again.
-        assert!(!ScanMemo::load(&db, "test_scan_memo", 4).unchanged(&file));
+        // Identical pending set (regardless of order) keeps the memo warm.
+        assert!(ScanMemo::load(&db, "test_scan_memo", set_a_reordered).unchanged(&file));
+        // Replacing one pending id with another (same count!) invalidates the memo.
+        let set_replaced_same_count = pending_set_hash(["r1", "r2", "r4"]);
+        assert!(!ScanMemo::load(&db, "test_scan_memo", set_replaced_same_count).unchanged(&file));
+        // Growing the pending set invalidates the memo.
+        let set_more = pending_set_hash(["r1", "r2", "r3", "r4"]);
+        assert!(!ScanMemo::load(&db, "test_scan_memo", set_more).unchanged(&file));
 
         fs::write(&file, "one\ntwo\n").expect("grow file");
-        assert!(!ScanMemo::load(&db, "test_scan_memo", 3).unchanged(&file));
+        assert!(!ScanMemo::load(&db, "test_scan_memo", set_a).unchanged(&file));
     }
 
     fn pricing_test_message(model: &str) -> ParsedAssistantUsage {

@@ -487,10 +487,19 @@ pub fn record_models_dev_sync_result(
     write_file_unlocked(&file)
 }
 
+/// Identifies an existing global or provider-scoped pricing row to remove atomically
+/// during an in-place key edit (model rename or provider move).
+#[derive(Debug, Clone)]
+pub struct PricingKeyRef {
+    pub provider_id: Option<String>,
+    pub model_id: String,
+}
+
 fn update_model_pricing_batch_inner(
     db: &Database,
     entries: Vec<ModelPricingInfo>,
     backfill_all: bool,
+    remove_previous: Option<PricingKeyRef>,
 ) -> Result<usize, AppError> {
     if entries.is_empty() {
         return Ok(0);
@@ -505,6 +514,18 @@ fn update_model_pricing_batch_inner(
             global_normalized.insert(entry.model_id.clone(), entry);
         }
     }
+    let remove_key = remove_previous.and_then(|prev| {
+        let model_id = prev.model_id.trim().to_ascii_lowercase();
+        if model_id.is_empty() {
+            return None;
+        }
+        let provider_id = normalize_provider_id(prev.provider_id.as_deref());
+        let same_as_target = match provider_id.as_ref() {
+            Some(pid) => provider_normalized.contains_key(&(pid.clone(), model_id.clone())),
+            None => global_normalized.contains_key(&model_id),
+        };
+        (!same_as_target).then_some((provider_id, model_id))
+    });
     let global_entries = global_normalized.into_values().collect::<Vec<_>>();
     let provider_entries = provider_normalized.into_values().collect::<Vec<_>>();
     let global_model_ids = global_entries
@@ -554,6 +575,17 @@ fn update_model_pricing_batch_inner(
                 file_provider_models.insert((pid, entry.model_id.clone()), entry.clone());
             }
         }
+        if let Some((ref prev_provider, ref prev_model)) = remove_key {
+            if let Some(pid) = prev_provider {
+                file_provider_models.remove(&(pid.clone(), prev_model.clone()));
+            } else {
+                file_models.remove(prev_model);
+                if !file.deleted_model_ids.contains(prev_model) {
+                    file.deleted_model_ids.push(prev_model.clone());
+                    file.deleted_model_ids.sort();
+                }
+            }
+        }
         file.models = file_models.into_values().collect();
         file.provider_models = file_provider_models.into_values().collect();
         file.deleted_model_ids
@@ -568,6 +600,19 @@ fn update_model_pricing_batch_inner(
         for entry in &provider_entries {
             if let Some(pid) = entry.provider_id.as_deref() {
                 changed += upsert_provider_pricing(&transaction, pid, entry)?;
+            }
+        }
+        if let Some((ref prev_provider, ref prev_model)) = remove_key {
+            if let Some(pid) = prev_provider {
+                transaction.execute(
+                    "DELETE FROM provider_model_pricing WHERE provider_id = ?1 AND model_id = ?2",
+                    params![pid, prev_model],
+                )?;
+            } else {
+                transaction.execute(
+                    "DELETE FROM model_pricing WHERE model_id = ?1",
+                    params![prev_model],
+                )?;
             }
         }
         write_file_unlocked(&file)?;
@@ -599,14 +644,22 @@ fn update_model_pricing_batch_inner(
 }
 
 pub fn update_model_pricing(db: &Database, entry: ModelPricingInfo) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, vec![entry], false)
+    update_model_pricing_batch_inner(db, vec![entry], false, None)
+}
+
+pub fn update_model_pricing_with_previous(
+    db: &Database,
+    entry: ModelPricingInfo,
+    previous: Option<PricingKeyRef>,
+) -> Result<usize, AppError> {
+    update_model_pricing_batch_inner(db, vec![entry], false, previous)
 }
 
 pub fn update_model_pricing_batch(
     db: &Database,
     entries: Vec<ModelPricingInfo>,
 ) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, entries, true)
+    update_model_pricing_batch_inner(db, entries, true, None)
 }
 
 pub fn delete_model_pricing_scoped(
@@ -1182,6 +1235,69 @@ mod tests {
                 .unwrap();
             assert_eq!(or_remaining, 0);
             assert_eq!(global_remaining, 1);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn atomic_pricing_update_renames_and_moves_provider_in_one_transaction() {
+        with_test_home(|db, path| {
+            update_model_pricing(
+                db,
+                ModelPricingInfo {
+                    provider_id: Some("openrouter".to_string()),
+                    model_id: "move-me".to_string(),
+                    display_name: "Move Me".to_string(),
+                    input_cost_per_million: "1".to_string(),
+                    output_cost_per_million: "2".to_string(),
+                    cache_read_cost_per_million: "0".to_string(),
+                    cache_creation_cost_per_million: "0".to_string(),
+                },
+            )
+            .expect("seed provider price");
+
+            // Atomically move from openrouter -> deepseek.
+            update_model_pricing_with_previous(
+                db,
+                ModelPricingInfo {
+                    provider_id: Some("deepseek".to_string()),
+                    model_id: "move-me".to_string(),
+                    display_name: "Move Me".to_string(),
+                    input_cost_per_million: "3".to_string(),
+                    output_cost_per_million: "4".to_string(),
+                    cache_read_cost_per_million: "0".to_string(),
+                    cache_creation_cost_per_million: "0".to_string(),
+                },
+                Some(PricingKeyRef {
+                    provider_id: Some("openrouter".to_string()),
+                    model_id: "move-me".to_string(),
+                }),
+            )
+            .expect("atomic provider move");
+
+            {
+                let conn = db.conn.lock().expect("lock db");
+                let old_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM provider_model_pricing WHERE provider_id = 'openrouter' AND model_id = 'move-me'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let new_price: String = conn
+                    .query_row(
+                        "SELECT input_cost_per_million FROM provider_model_pricing WHERE provider_id = 'deepseek' AND model_id = 'move-me'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(old_count, 0);
+                assert_eq!(new_price, "3");
+            }
+
+            let file_raw = fs::read_to_string(path).expect("read pricing file");
+            assert!(!file_raw.contains("\"openrouter\""));
+            assert!(file_raw.contains("\"deepseek\""));
         });
     }
 }

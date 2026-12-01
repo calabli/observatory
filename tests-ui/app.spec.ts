@@ -399,12 +399,10 @@ test("Editing a provider price under a new key removes the original row", async 
   await page.getByRole("button", { name: "保存价格" }).click();
   await expect
     .poll(() => calls.map((call) => call.op))
-    .toEqual(["pricing_update", "pricing_delete"]);
+    .toEqual(["pricing_update"]);
   expect(calls[0].args.providerId).toBe("deepseek");
-  expect(calls[1].args).toEqual({
-    modelId: "ui-test-model",
-    providerId: "openrouter",
-  });
+  expect(calls[0].args.previousModelId).toBe("ui-test-model");
+  expect(calls[0].args.previousProviderId).toBe("openrouter");
 });
 
 test("The effort filter says when older daily totals are left out", async ({

@@ -4,15 +4,52 @@
 
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
-use crate::services::sql_helpers::{INPUT_TOKEN_SEMANTICS_FRESH, INPUT_TOKEN_SEMANTICS_TOTAL};
+use crate::services::sql_helpers::{
+    is_cache_inclusive_app, INPUT_TOKEN_SEMANTICS_FRESH, INPUT_TOKEN_SEMANTICS_LEGACY,
+    INPUT_TOKEN_SEMANTICS_TOTAL,
+};
 use crate::services::usage_stats::{
     find_model_pricing_row_for_provider, is_placeholder_pricing_model, log_pricing_scope_matches,
     model_pricing_candidates, row_to_request_log_detail, should_try_pricing_prefix_match,
     RecalculateCostBreakdown, RequestLogDetail,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
+
+/// Simulated rollup provider remaps for dry-run previews:
+/// `(app_type, from_provider_id, model) -> to_provider_id`.
+pub(crate) type SimulatedRollupProviders = HashMap<(String, String, String), String>;
+
+fn parse_cost_decimal(raw: &str) -> rust_decimal::Decimal {
+    let trimmed = raw.trim();
+    rust_decimal::Decimal::from_str(trimmed)
+        .or_else(|_| rust_decimal::Decimal::from_scientific(trimmed))
+        .unwrap_or(rust_decimal::Decimal::ZERO)
+}
+
+/// Mirror `sql_helpers::fresh_input_sql` in Rust so merged daily rollups never mix
+/// TOTAL/LEGACY/FRESH `input_token_semantics`.
+fn normalize_rollup_fresh_input(
+    app_type: &str,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_creation_tokens: i64,
+    semantics: i64,
+) -> i64 {
+    if semantics == INPUT_TOKEN_SEMANTICS_FRESH || !is_cache_inclusive_app(app_type) {
+        return input_tokens;
+    }
+    if semantics == INPUT_TOKEN_SEMANTICS_TOTAL
+        && input_tokens >= cache_read_tokens.saturating_add(cache_creation_tokens)
+    {
+        return input_tokens - cache_read_tokens - cache_creation_tokens;
+    }
+    if semantics == INPUT_TOKEN_SEMANTICS_LEGACY && input_tokens >= cache_read_tokens {
+        return input_tokens - cache_read_tokens;
+    }
+    input_tokens
+}
 
 #[derive(Clone)]
 struct PricingInfo {
@@ -26,7 +63,10 @@ impl Database {
     /// Recalculate stored zero-cost usage rows once pricing becomes available.
     pub(crate) fn backfill_missing_usage_costs(&self) -> Result<u64, AppError> {
         let conn = lock_conn!(self.conn);
-        Ok(Self::recalculate_usage_costs_on_conn(&conn, None, None, false, false, None)?.total)
+        Ok(
+            Self::recalculate_usage_costs_on_conn(&conn, None, None, false, false, None, None)?
+                .total,
+        )
     }
 
     /// Only backfill the zero-cost rows that belong to the given model_id; it is used for the precise backfill after a single pricing update.
@@ -35,10 +75,16 @@ impl Database {
         model_id: &str,
     ) -> Result<u64, AppError> {
         let conn = lock_conn!(self.conn);
-        Ok(
-            Self::recalculate_usage_costs_on_conn(&conn, None, Some(model_id), false, false, None)?
-                .total,
-        )
+        Ok(Self::recalculate_usage_costs_on_conn(
+            &conn,
+            None,
+            Some(model_id),
+            false,
+            false,
+            None,
+            None,
+        )?
+        .total)
     }
 
     /// Only backfill zero-cost rows that belong to a specific `(provider_id, model_id)`.
@@ -54,6 +100,7 @@ impl Database {
             Some(model_id),
             false,
             false,
+            None,
             None,
         )?
         .total)
@@ -85,6 +132,27 @@ impl Database {
         preview: bool,
         simulated_providers: Option<&HashMap<String, String>>,
     ) -> Result<RecalculateCostBreakdown, AppError> {
+        self.recalculate_usage_costs_detailed_with_rollups(
+            provider_id,
+            model_id,
+            include_priced,
+            preview,
+            simulated_providers,
+            None,
+        )
+    }
+
+    /// Detailed breakdown variant that also accepts simulated daily-rollup provider remaps
+    /// during dry-run history-repair previews so provider-scoped rollup pricing matches execution.
+    pub(crate) fn recalculate_usage_costs_detailed_with_rollups(
+        &self,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        include_priced: bool,
+        preview: bool,
+        simulated_providers: Option<&HashMap<String, String>>,
+        simulated_rollup_providers: Option<&SimulatedRollupProviders>,
+    ) -> Result<RecalculateCostBreakdown, AppError> {
         let conn = lock_conn!(self.conn);
         Self::recalculate_usage_costs_on_conn(
             &conn,
@@ -93,6 +161,7 @@ impl Database {
             include_priced,
             preview,
             simulated_providers,
+            simulated_rollup_providers,
         )
     }
 
@@ -126,6 +195,7 @@ impl Database {
         Ok(count.max(0) as u64)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn recalculate_usage_costs_on_conn(
         conn: &Connection,
         only_provider_id: Option<&str>,
@@ -133,6 +203,7 @@ impl Database {
         include_priced: bool,
         preview: bool,
         simulated_providers: Option<&HashMap<String, String>>,
+        simulated_rollup_providers: Option<&SimulatedRollupProviders>,
     ) -> Result<RecalculateCostBreakdown, AppError> {
         let mut sql = String::from(
             "SELECT request_id, provider_id, NULL AS provider_name, app_type, model, request_model,
@@ -219,6 +290,7 @@ impl Database {
                 include_priced,
                 &mut pricing_cache,
                 true,
+                simulated_rollup_providers,
             )?;
             return Ok(RecalculateCostBreakdown {
                 detail_rows,
@@ -249,6 +321,7 @@ impl Database {
             include_priced,
             &mut pricing_cache,
             false,
+            None,
         )?;
         tx.commit()
             .map_err(|e| AppError::Database(format!("提交用量成本回填事务失败: {e}")))?;
@@ -267,6 +340,7 @@ impl Database {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn recalculate_rollup_costs_on_conn(
         conn: &Connection,
         only_provider_id: Option<&str>,
@@ -274,6 +348,7 @@ impl Database {
         include_priced: bool,
         pricing_cache: &mut HashMap<(String, String), PricingInfo>,
         preview: bool,
+        simulated_rollup_providers: Option<&SimulatedRollupProviders>,
     ) -> Result<u64, AppError> {
         let mut sql = String::from(
             "SELECT date, app_type, provider_id, model, request_model, pricing_model,
@@ -286,7 +361,9 @@ impl Database {
         if !include_priced {
             sql.push_str(" AND CAST(total_cost_usd AS REAL) <= 0");
         }
-        if only_provider_id.is_some() {
+        let filter_provider_in_sql =
+            only_provider_id.is_some() && simulated_rollup_providers.is_none();
+        if filter_provider_in_sql {
             sql.push_str(
                 " AND provider_id IN (SELECT DISTINCT provider_id FROM usage_daily_rollups
                                       WHERE LOWER(provider_id) = ?1)",
@@ -326,7 +403,8 @@ impl Database {
                     total_cost_usd: row.get(11)?,
                 })
             };
-            if let Some(pid) = only_provider_id {
+            if filter_provider_in_sql {
+                let pid = only_provider_id.unwrap_or_default();
                 stmt.query_map([pid], map_row)?
                     .collect::<Result<Vec<_>, _>>()?
             } else {
@@ -345,6 +423,23 @@ impl Database {
         for row in rows {
             if crate::services::model_pricing::is_non_billable_model(&row.model) {
                 continue;
+            }
+            let effective_provider = simulated_rollup_providers
+                .and_then(|sim| {
+                    sim.get(&(
+                        row.app_type.clone(),
+                        row.provider_id.clone(),
+                        row.model.clone(),
+                    ))
+                })
+                .map(String::as_str)
+                .unwrap_or(row.provider_id.as_str());
+            if !filter_provider_in_sql {
+                if let Some(pid) = only_provider_id {
+                    if effective_provider.to_ascii_lowercase() != pid {
+                        continue;
+                    }
+                }
             }
             if let Some(target) = target_candidates {
                 let matches = [
@@ -380,7 +475,7 @@ impl Database {
             };
 
             let Some(pricing) =
-                Self::get_model_pricing_cached(conn, pricing_cache, &row.provider_id, effective)?
+                Self::get_model_pricing_cached(conn, pricing_cache, effective_provider, effective)?
             else {
                 continue;
             };
@@ -406,16 +501,15 @@ impl Database {
                     * pricing.cache_creation)
                 / million;
             let multiplier =
-                match multipliers.entry((row.app_type.clone(), row.provider_id.clone())) {
+                match multipliers.entry((row.app_type.clone(), effective_provider.to_string())) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
-                        Self::latest_cost_multiplier(conn, &row.app_type, &row.provider_id)?,
+                        Self::latest_cost_multiplier(conn, &row.app_type, effective_provider)?,
                     ),
                 };
             let total = total * multiplier;
             let new_total = format!("{total:.6}");
-            let old_decimal = rust_decimal::Decimal::from_str(&row.total_cost_usd)
-                .unwrap_or(rust_decimal::Decimal::ZERO);
+            let old_decimal = parse_cost_decimal(&row.total_cost_usd);
             if format!("{old_decimal:.6}") == new_total {
                 continue;
             }
@@ -666,7 +760,9 @@ impl Database {
 
 /// Move the daily rollups of `(app_type, from_provider, from_model)` to
 /// `(to_provider, to_model)`, merging into rows that already exist under the new key.
-/// With `keep_old_model` the old model name is kept as `request_model` when that is
+/// Merged rows normalize `input_tokens` to fresh-input semantics (`INPUT_TOKEN_SEMANTICS_FRESH`)
+/// and accumulate `total_cost_usd` with fixed-point `Decimal` math (never SQLite scientific
+/// notation). With `keep_old_model` the old model name is kept as `request_model` when that is
 /// empty, the same way the detail rows are renamed. Returns the number of rows moved.
 pub(crate) fn move_rollup_rows(
     conn: &Connection,
@@ -680,45 +776,222 @@ pub(crate) fn move_rollup_rows(
     if from_provider == to_provider && from_model == to_model {
         return Ok(0);
     }
-    let request_model = if keep_old_model {
-        "COALESCE(NULLIF(request_model, ''), ?3)"
-    } else {
-        "request_model"
-    };
-    conn.execute(
-        &format!(
-            "INSERT INTO usage_daily_rollups (
-                date, app_type, provider_id, model, request_model, pricing_model,
-                request_count, success_count, input_tokens, output_tokens,
-                cache_read_tokens, cache_creation_tokens, input_token_semantics,
-                total_cost_usd, avg_latency_ms)
-            SELECT date, app_type, ?4, ?5, {request_model}, pricing_model,
-                request_count, success_count, input_tokens, output_tokens,
-                cache_read_tokens, cache_creation_tokens, input_token_semantics,
-                total_cost_usd, avg_latency_ms
-            FROM usage_daily_rollups
-            WHERE app_type = ?1 AND provider_id = ?2 AND model = ?3
-            ON CONFLICT(date, app_type, provider_id, model, request_model, pricing_model) DO UPDATE SET
-                request_count = usage_daily_rollups.request_count + excluded.request_count,
-                success_count = usage_daily_rollups.success_count + excluded.success_count,
-                input_tokens = usage_daily_rollups.input_tokens + excluded.input_tokens,
-                output_tokens = usage_daily_rollups.output_tokens + excluded.output_tokens,
-                cache_read_tokens = usage_daily_rollups.cache_read_tokens + excluded.cache_read_tokens,
-                cache_creation_tokens = usage_daily_rollups.cache_creation_tokens + excluded.cache_creation_tokens,
-                total_cost_usd = CAST(CAST(usage_daily_rollups.total_cost_usd AS REAL)
-                    + CAST(excluded.total_cost_usd AS REAL) AS TEXT),
-                avg_latency_ms = CAST(
-                    (usage_daily_rollups.avg_latency_ms * usage_daily_rollups.request_count
-                        + excluded.avg_latency_ms * excluded.request_count)
-                    / MAX(1, usage_daily_rollups.request_count + excluded.request_count)
-                    AS INTEGER)"
-        ),
-        params![app_type, from_provider, from_model, to_provider, to_model],
-    )?;
+
+    #[derive(Clone)]
+    struct MergedRollup {
+        request_count: i64,
+        success_count: i64,
+        fresh_input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_creation_tokens: i64,
+        total_cost: rust_decimal::Decimal,
+        weighted_latency_sum: i128,
+        raw_input_tokens: i64,
+        raw_semantics: i64,
+        merged: bool,
+    }
+
+    impl MergedRollup {
+        fn from_row(
+            app_type: &str,
+            row: &rusqlite::Row<'_>,
+            offset: usize,
+        ) -> rusqlite::Result<Self> {
+            let request_count: i64 = row.get(offset)?;
+            let success_count: i64 = row.get(offset + 1)?;
+            let input_tokens: i64 = row.get(offset + 2)?;
+            let output_tokens: i64 = row.get(offset + 3)?;
+            let cache_read_tokens: i64 = row.get(offset + 4)?;
+            let cache_creation_tokens: i64 = row.get(offset + 5)?;
+            let semantics: i64 = row.get(offset + 6)?;
+            let total_cost_usd: String = row.get(offset + 7)?;
+            let avg_latency_ms: i64 = row.get(offset + 8)?;
+            let fresh_input_tokens = normalize_rollup_fresh_input(
+                app_type,
+                input_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                semantics,
+            );
+            Ok(Self {
+                request_count,
+                success_count,
+                fresh_input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                total_cost: parse_cost_decimal(&total_cost_usd),
+                weighted_latency_sum: i128::from(avg_latency_ms) * i128::from(request_count),
+                raw_input_tokens: input_tokens,
+                raw_semantics: semantics,
+                merged: false,
+            })
+        }
+
+        fn merge(&mut self, other: Self) {
+            self.request_count = self.request_count.saturating_add(other.request_count);
+            self.success_count = self.success_count.saturating_add(other.success_count);
+            self.fresh_input_tokens = self
+                .fresh_input_tokens
+                .saturating_add(other.fresh_input_tokens);
+            self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+            self.cache_read_tokens = self
+                .cache_read_tokens
+                .saturating_add(other.cache_read_tokens);
+            self.cache_creation_tokens = self
+                .cache_creation_tokens
+                .saturating_add(other.cache_creation_tokens);
+            self.total_cost += other.total_cost;
+            self.weighted_latency_sum = self
+                .weighted_latency_sum
+                .saturating_add(other.weighted_latency_sum);
+            self.merged = true;
+        }
+
+        fn stored_input_and_semantics(&self) -> (i64, i64) {
+            if self.merged {
+                (self.fresh_input_tokens, INPUT_TOKEN_SEMANTICS_FRESH)
+            } else {
+                (self.raw_input_tokens, self.raw_semantics)
+            }
+        }
+
+        fn avg_latency_ms(&self) -> i64 {
+            let denom = i128::from(self.request_count.max(1));
+            (self.weighted_latency_sum / denom).clamp(0, i128::from(i64::MAX)) as i64
+        }
+
+        fn cost_string(&self) -> String {
+            format!("{:.6}", self.total_cost)
+        }
+    }
+
+    type TargetKey = (String, String, String); // (date, target_request_model, pricing_model)
+    let mut grouped: BTreeMap<TargetKey, MergedRollup> = BTreeMap::new();
+    let mut source_count = 0usize;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT date, request_model, pricing_model,
+                    request_count, success_count, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                    total_cost_usd, avg_latency_ms
+             FROM usage_daily_rollups
+             WHERE app_type = ?1 AND provider_id = ?2 AND model = ?3",
+        )?;
+        let rows = stmt.query_map(params![app_type, from_provider, from_model], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                MergedRollup::from_row(app_type, row, 3)?,
+            ))
+        })?;
+        for row in rows {
+            let (date, request_model, pricing_model, entry) = row?;
+            source_count += 1;
+            let target_request_model = if keep_old_model && request_model.is_empty() {
+                from_model.to_string()
+            } else {
+                request_model
+            };
+            grouped
+                .entry((date, target_request_model, pricing_model))
+                .and_modify(|existing| existing.merge(entry.clone()))
+                .or_insert(entry);
+        }
+    }
+    if source_count == 0 {
+        return Ok(0);
+    }
+
     let moved = conn.execute(
         "DELETE FROM usage_daily_rollups WHERE app_type = ?1 AND provider_id = ?2 AND model = ?3",
         params![app_type, from_provider, from_model],
     )?;
+
+    for ((date, request_model, pricing_model), incoming) in grouped {
+        let existing: Option<MergedRollup> = conn
+            .query_row(
+                "SELECT request_count, success_count, input_tokens, output_tokens,
+                        cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                        total_cost_usd, avg_latency_ms
+                 FROM usage_daily_rollups
+                 WHERE date = ?1 AND app_type = ?2 AND provider_id = ?3
+                   AND model = ?4 AND request_model = ?5 AND pricing_model = ?6",
+                params![
+                    date,
+                    app_type,
+                    to_provider,
+                    to_model,
+                    request_model,
+                    pricing_model
+                ],
+                |row| MergedRollup::from_row(app_type, row, 0),
+            )
+            .optional()?;
+
+        if let Some(mut target_row) = existing {
+            target_row.merge(incoming);
+            let (input_tokens, semantics) = target_row.stored_input_and_semantics();
+            conn.execute(
+                "UPDATE usage_daily_rollups
+                 SET request_count = ?1, success_count = ?2, input_tokens = ?3,
+                     output_tokens = ?4, cache_read_tokens = ?5, cache_creation_tokens = ?6,
+                     input_token_semantics = ?7, total_cost_usd = ?8, avg_latency_ms = ?9
+                 WHERE date = ?10 AND app_type = ?11 AND provider_id = ?12
+                   AND model = ?13 AND request_model = ?14 AND pricing_model = ?15",
+                params![
+                    target_row.request_count,
+                    target_row.success_count,
+                    input_tokens,
+                    target_row.output_tokens,
+                    target_row.cache_read_tokens,
+                    target_row.cache_creation_tokens,
+                    semantics,
+                    target_row.cost_string(),
+                    target_row.avg_latency_ms(),
+                    date,
+                    app_type,
+                    to_provider,
+                    to_model,
+                    request_model,
+                    pricing_model,
+                ],
+            )?;
+        } else {
+            let (input_tokens, semantics) = incoming.stored_input_and_semantics();
+            // Always format cost cleanly so no legacy scientific-notation text survives a move.
+            let cost = incoming.cost_string();
+            let avg_latency = incoming.avg_latency_ms();
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, request_model, pricing_model,
+                    request_count, success_count, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                    total_cost_usd, avg_latency_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    date,
+                    app_type,
+                    to_provider,
+                    to_model,
+                    request_model,
+                    pricing_model,
+                    incoming.request_count,
+                    incoming.success_count,
+                    input_tokens,
+                    incoming.output_tokens,
+                    incoming.cache_read_tokens,
+                    incoming.cache_creation_tokens,
+                    semantics,
+                    cost,
+                    avg_latency,
+                ],
+            )?;
+        }
+    }
+
     Ok(moved)
 }
 
@@ -755,10 +1028,11 @@ impl Database {
         &self,
         preview: bool,
         planned: &HashMap<String, String>,
-    ) -> Result<usize, AppError> {
+    ) -> Result<(usize, SimulatedRollupProviders), AppError> {
         let mut conn = lock_conn!(self.conn);
         let tx = conn.transaction()?;
         let mut moved = 0usize;
+        let mut simulated = SimulatedRollupProviders::new();
         for (app_type, placeholder, use_prefix) in PLACEHOLDER_PROVIDERS {
             let models: Vec<(String, i64)> = {
                 let mut stmt = tx.prepare(
@@ -824,16 +1098,28 @@ impl Database {
                 let Some(target) = target else {
                     continue;
                 };
-                moved += if preview {
-                    count.max(0) as usize
+                if preview {
+                    moved += count.max(0) as usize;
+                    simulated.insert(
+                        ((*app_type).to_string(), (*placeholder).to_string(), model),
+                        target,
+                    );
                 } else {
-                    move_rollup_rows(&tx, app_type, placeholder, &model, &target, &model, false)?
-                };
+                    moved += move_rollup_rows(
+                        &tx,
+                        app_type,
+                        placeholder,
+                        &model,
+                        &target,
+                        &model,
+                        false,
+                    )?;
+                }
             }
         }
         if !preview {
             tx.commit()?;
         }
-        Ok(moved)
+        Ok((moved, simulated))
     }
 }

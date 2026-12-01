@@ -1654,7 +1654,9 @@ impl Database {
         let end_ts = end_date.unwrap_or_else(|| Local::now().timestamp());
         let mut start_ts = start_date.unwrap_or_else(|| end_ts - 24 * 60 * 60);
 
-        if start_ts >= end_ts {
+        // Only invert backwards ranges (`start_ts > end_ts`). Exact midnight (`start_ts == end_ts`)
+        // should remain a single current-hour bucket rather than turning "today" into yesterday.
+        if start_ts > end_ts {
             start_ts = end_ts - 24 * 60 * 60;
         }
 
@@ -7833,8 +7835,18 @@ mod tests {
             )?;
         }
         let planned = HashMap::new();
-        assert_eq!(db.remap_placeholder_rollup_providers(true, &planned)?, 2);
-        assert_eq!(db.remap_placeholder_rollup_providers(false, &planned)?, 2);
+        let (preview_moved, simulated_rollups) =
+            db.remap_placeholder_rollup_providers(true, &planned)?;
+        assert_eq!(preview_moved, 2);
+        assert_eq!(
+            simulated_rollups.get(&(
+                "codex".to_string(),
+                "_codex_session".to_string(),
+                "gpt-6".to_string()
+            )),
+            Some(&"openai".to_string())
+        );
+        assert_eq!(db.remap_placeholder_rollup_providers(false, &planned)?.0, 2);
         let conn = lock_conn!(db.conn);
         let rows: Vec<(String, String, i64)> = conn
             .prepare("SELECT provider_id, model, request_count FROM usage_daily_rollups ORDER BY model, provider_id")?
@@ -7876,6 +7888,179 @@ mod tests {
             Some(day(20)),
             None
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn move_rollup_rows_normalizes_mixed_semantics_and_formats_small_costs() -> Result<(), AppError>
+    {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        // Existing target row uses FRESH semantics (2): input_tokens = 200 excludes cache_read = 500.
+        conn.execute(
+            "INSERT INTO usage_daily_rollups (
+                date, app_type, provider_id, model, request_model, pricing_model,
+                request_count, success_count, input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                total_cost_usd, avg_latency_ms
+             ) VALUES ('2026-01-01', 'codex', 'openai', 'gpt-6', '', '',
+                       1, 1, 200, 10, 500, 0, 2, '0.000005', 100)",
+            [],
+        )?;
+        // Source placeholder row uses TOTAL semantics (1): input_tokens = 1000 includes cache_read = 600 + cache_creation = 100 -> fresh = 300.
+        conn.execute(
+            "INSERT INTO usage_daily_rollups (
+                date, app_type, provider_id, model, request_model, pricing_model,
+                request_count, success_count, input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                total_cost_usd, avg_latency_ms
+             ) VALUES ('2026-01-01', 'codex', '_codex_session', 'gpt-6', '', '',
+                       2, 2, 1000, 20, 600, 100, 1, '0.000005', 250)",
+            [],
+        )?;
+        let moved = crate::services::usage_costs::move_rollup_rows(
+            &conn,
+            "codex",
+            "_codex_session",
+            "gpt-6",
+            "openai",
+            "gpt-6",
+            false,
+        )?;
+        assert_eq!(moved, 1);
+
+        let (reqs, input, cache_read, cache_write, semantics, cost, lat): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            String,
+            i64,
+        ) = conn.query_row(
+            "SELECT request_count, input_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_token_semantics, total_cost_usd, avg_latency_ms
+             FROM usage_daily_rollups
+             WHERE date = '2026-01-01' AND provider_id = 'openai' AND model = 'gpt-6'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+        assert_eq!(reqs, 3);
+        assert_eq!(input, 500, "200 fresh + (1000 - 600 - 100) fresh = 500");
+        assert_eq!(cache_read, 1100);
+        assert_eq!(cache_write, 100);
+        assert_eq!(semantics, INPUT_TOKEN_SEMANTICS_FRESH);
+        assert_eq!(
+            cost, "0.000010",
+            "must avoid SQLite scientific notation 1.0e-05"
+        );
+        assert_eq!(lat, 200);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_rollup_cost_recalc_uses_simulated_provider_remap() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            // Global price is $10/M input; openai-specific override is $5/M input.
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('sim-rollup-model', 'Sim Rollup', '10', '0', '0', '0')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_model_pricing (
+                    provider_id, model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('openai', 'sim-rollup-model', 'Sim Rollup', '5', '0', '0', '0')",
+                [],
+            )?;
+            // Detail row already attributed to openai (so placeholder rollup unambiguously maps to openai).
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                 ) VALUES ('det-1', 'openai', 'codex', 'sim-rollup-model', 0, 0, '0', 10, 200, 1700000000, 'codex_session')",
+                [],
+            )?;
+            // Placeholder rollup currently priced at global $10/M.
+            insert_rollup(
+                &conn,
+                "2026-01-01",
+                "codex",
+                "_codex_session",
+                "sim-rollup-model",
+                1,
+                1_000_000,
+                "10.000000",
+            )?;
+        }
+
+        let planned = HashMap::new();
+        let (preview_moved, simulated_rollups) =
+            db.remap_placeholder_rollup_providers(true, &planned)?;
+        assert_eq!(preview_moved, 1);
+        let preview_costs = db.recalculate_usage_costs_detailed_with_rollups(
+            None,
+            None,
+            true,
+            true,
+            Some(&planned),
+            Some(&simulated_rollups),
+        )?;
+        assert_eq!(
+            preview_costs.rollup_rows, 1,
+            "preview must detect the $10 -> $5 provider-scoped change on the remapped rollup"
+        );
+
+        let (real_moved, _) = db.remap_placeholder_rollup_providers(false, &planned)?;
+        assert_eq!(real_moved, 1);
+        let real_costs =
+            db.recalculate_usage_costs_detailed_with_rollups(None, None, true, false, None, None)?;
+        assert_eq!(real_costs.rollup_rows, preview_costs.rollup_rows);
+        let conn = lock_conn!(db.conn);
+        let final_cost: String = conn.query_row(
+            "SELECT total_cost_usd FROM usage_daily_rollups WHERE provider_id = 'openai' AND model = 'sim-rollup-model'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(final_cost, "5.000000");
+        Ok(())
+    }
+
+    #[test]
+    fn daily_trends_at_exact_midnight_keeps_today_instead_of_yesterday() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let midnight = local_ts(2026, 12, 1, 0, 0, 0);
+        let conn = lock_conn!(db.conn);
+        let trends = Database::daily_trends_impl(
+            &conn,
+            Some(midnight),
+            Some(midnight),
+            None,
+            None,
+            None,
+            false,
+        )?;
+        assert_eq!(trends.len(), 1);
+        assert!(
+            trends[0].date.starts_with("2026-12-01T00:"),
+            "expected 2026-12-01 00:00 bucket, got {}",
+            trends[0].date
+        );
         Ok(())
     }
 }

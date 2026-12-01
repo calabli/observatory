@@ -366,12 +366,23 @@ pub fn database(db: &Database) -> Result<Arc<Database>, AppError> {
     database_selected(db, true, None)
 }
 
-/// Whether any enabled paired device has a synced snapshot. Without one, the all-device
-/// projection holds only this machine's records, so totals can come from the local database
-/// instead of rebuilding the projection.
+/// Whether any enabled paired device has synced data (either a snapshot payload or legacy
+/// event/daily tables). Without any peer data, the all-device projection holds only this
+/// machine's records, so totals can come from the local database instead of rebuilding the
+/// projection.
 pub fn has_peer_snapshots(conn: &Connection) -> Result<bool, AppError> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lan_devices d JOIN lan_usage_snapshots s ON s.device_id = d.device_id WHERE d.enabled = 1 AND s.payload IS NOT NULL AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || d.device_id))",
+        "SELECT EXISTS(
+            SELECT 1 FROM lan_devices d
+            WHERE d.enabled = 1
+              AND d.device_id <> COALESCE((SELECT value FROM settings WHERE key = 'lan_device_id'), '')
+              AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || d.device_id)
+              AND (
+                  EXISTS (SELECT 1 FROM lan_usage_snapshots s WHERE s.device_id = d.device_id AND s.payload IS NOT NULL)
+                  OR EXISTS (SELECT 1 FROM lan_usage_events e WHERE e.device_id = d.device_id)
+                  OR EXISTS (SELECT 1 FROM lan_usage_daily y WHERE y.device_id = d.device_id)
+              )
+        )",
         [],
         |r| r.get(0),
     )
@@ -442,9 +453,14 @@ fn build_or_reuse(
             }
         }
     }
-    let mut cache = CACHE.lock().map_err(|e| AppError::Message(e.to_string()))?;
-    if let Some(cached) = cache.iter().find(|cached| cached.key == key) {
-        return Ok(cached.db.clone());
+    {
+        let mut cache = CACHE.lock().map_err(|e| AppError::Message(e.to_string()))?;
+        if let Some(index) = cache.iter().position(|cached| cached.key == key) {
+            let entry = cache.remove(index);
+            let hit = entry.db.clone();
+            cache.push(entry);
+            return Ok(hit);
+        }
     }
 
     // Device set filter: `None` means all enabled paired devices.
@@ -474,30 +490,50 @@ fn build_or_reuse(
         peer_fingerprint(read, &peer_rows)?,
     );
     let mut target = Connection::open_in_memory().map_err(sql_error)?;
-    {
+    let copied_from_cache = {
         let mut bases = PEER_BASES
             .lock()
             .map_err(|e| AppError::Message(e.to_string()))?;
-        let index = match bases.iter().position(|base| base.key == base_key) {
-            Some(index) => index,
-            None => {
-                let conn = build_peer_base(read, peer_rows)?;
-                // A base for the same selection with older peer data is never used again.
-                bases.retain(|base| {
-                    base.key.0 != base_key.0 || base.key.1 != base_key.1 || base.key.2 != base_key.2
-                });
-                if bases.len() >= PEER_BASE_CAPACITY {
-                    bases.remove(0);
-                }
-                bases.push(PeerBase {
-                    key: base_key,
-                    conn,
-                });
-                bases.len() - 1
+        if let Some(index) = bases.iter().position(|base| base.key == base_key) {
+            // Promote hit to MRU so the hottest peer selection is never evicted first.
+            let entry = bases.remove(index);
+            bases.push(entry);
+            let done = rusqlite::backup::Backup::new(&bases.last().unwrap().conn, &mut target)
+                .and_then(|backup| backup.step(-1))
+                .map_err(sql_error)?;
+            if done != rusqlite::backup::StepResult::Done {
+                return Err(AppError::Message("复制设备快照失败，请稍后重试".into()));
             }
-        };
+            true
+        } else {
+            false
+        }
+    };
+    if !copied_from_cache {
+        // Parse and import peer snapshots outside the global cache locks so concurrent
+        // projections for other device selections do not stall behind this build.
+        let built = build_peer_base(read, peer_rows)?;
+        let mut bases = PEER_BASES
+            .lock()
+            .map_err(|e| AppError::Message(e.to_string()))?;
+        if let Some(index) = bases.iter().position(|base| base.key == base_key) {
+            let entry = bases.remove(index);
+            bases.push(entry);
+        } else {
+            // A base for the same selection with older peer data is never used again.
+            bases.retain(|base| {
+                base.key.0 != base_key.0 || base.key.1 != base_key.1 || base.key.2 != base_key.2
+            });
+            if bases.len() >= PEER_BASE_CAPACITY {
+                bases.remove(0);
+            }
+            bases.push(PeerBase {
+                key: base_key,
+                conn: built,
+            });
+        }
         // One step of -1 pages copies the whole in-memory base at once.
-        let done = rusqlite::backup::Backup::new(&bases[index].conn, &mut target)
+        let done = rusqlite::backup::Backup::new(&bases.last().unwrap().conn, &mut target)
             .and_then(|backup| backup.step(-1))
             .map_err(sql_error)?;
         if done != rusqlite::backup::StepResult::Done {
@@ -565,6 +601,13 @@ fn build_or_reuse(
     tx.commit().map_err(sql_error)?;
     // The projection database is read-only, its write epoch is always 0.
     let projection = Arc::new(Database::detached(target));
+    let mut cache = CACHE.lock().map_err(|e| AppError::Message(e.to_string()))?;
+    if let Some(index) = cache.iter().position(|cached| cached.key == key) {
+        let entry = cache.remove(index);
+        let existing = entry.db.clone();
+        cache.push(entry);
+        return Ok(existing);
+    }
     // The old projection of the same database and the same device selection was evicted by a data change.
     cache.retain(|cached| cached.key.0 != key.0 || cached.key.3 != key.3 || cached.key.4 != key.4);
     // There are more device combinations now (the full tray projection plus various device subsets), so keep a few more of them to avoid rebuilding back and forth.
@@ -683,6 +726,110 @@ mod tests {
             )
             .unwrap();
         assert!(!has(&local));
+    }
+
+    #[test]
+    fn has_peer_snapshots_recognizes_legacy_peer_tables() {
+        let local = Database::memory().unwrap();
+        let peer_id = "legacy-peer-1";
+        let has = |db: &Database| db.with_read_connection(has_peer_snapshots).unwrap();
+        super::super::storage::register_device(&local, peer_id, "Legacy Peer", "127.0.0.1", 1)
+            .unwrap();
+        {
+            let conn = local.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, 'tok')",
+                [format!("lan_outgoing_token_v1:{peer_id}")],
+            )
+            .unwrap();
+        }
+        assert!(
+            !has(&local),
+            "paired peer without snapshot or legacy rows has no synced data yet"
+        );
+        {
+            let conn = local.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO lan_usage_daily (
+                    device_id, date, app_type, model, request_count, success_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_token_semantics, total_cost_usd, avg_latency_ms, synced_at
+                 ) VALUES (?1, '2026-01-01', 'codex', 'gpt-6', 1, 1, 10, 5, 0, 0, 1, '0.01', 100, 1)",
+                [peer_id],
+            )
+            .unwrap();
+        }
+        assert!(
+            has(&local),
+            "legacy lan_usage_daily peer must not be bypassed in all-device view"
+        );
+
+        // If the row belongs to the local device id itself, it must not count as a peer.
+        {
+            let conn = local.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('lan_device_id', ?1)",
+                [peer_id],
+            )
+            .unwrap();
+        }
+        assert!(
+            !has(&local),
+            "local device id must be excluded even if a stale lan_devices row exists"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn peer_base_cache_uses_lru_eviction() {
+        let local = Database::memory().unwrap();
+        seed(&local, "proxy");
+        let mut peer_ids = Vec::new();
+        for _ in 0..4 {
+            let peer = Database::memory().unwrap();
+            seed(&peer, "proxy");
+            let export = connect(&local, &peer);
+            peer_ids.push(export.device.device_id);
+        }
+
+        // Fill PEER_BASES with 4 selections: None (all), [p0], [p1], [p2].
+        let _ = database(&local).unwrap();
+        let _ = database_for_peer(&local, &peer_ids[0]).unwrap();
+        let _ = database_for_peer(&local, &peer_ids[1]).unwrap();
+        let _ = database_for_peer(&local, &peer_ids[2]).unwrap();
+
+        // Trigger a local write so `database(&local)` misses `CACHE` and hits `PEER_BASES` for `None`,
+        // promoting `None` to MRU while `[p0]` becomes the LRU entry.
+        local
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model, input_tokens, output_tokens, total_cost_usd, latency_ms, status_code, created_at, data_source)
+                 VALUES ('local-lru', 'shared', 'codex', 'raw-model', 1, 1, '1', 1, 200, 1714651300, 'proxy')",
+                [],
+            )
+            .unwrap();
+        let _ = database(&local).unwrap();
+
+        // Adding a 5th selection `[p3]` must evict `[p0]` (LRU), NOT `None` (hot).
+        let _ = database_for_peer(&local, &peer_ids[3]).unwrap();
+
+        let selections: Vec<Option<Vec<String>>> = PEER_BASES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|base| base.key.0 == local.instance_id)
+            .map(|base| base.key.2.clone())
+            .collect();
+        assert!(
+            selections.contains(&None),
+            "hot all-device base must survive LRU eviction"
+        );
+        assert!(
+            !selections.contains(&Some(vec![peer_ids[0].clone()])),
+            "least-recently-used single-peer base should be evicted first"
+        );
     }
 
     #[test]

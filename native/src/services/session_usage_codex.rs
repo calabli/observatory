@@ -1260,7 +1260,9 @@ fn backfill_codex_efforts_from_dir(
         }
     }
 
-    let pending_count = pending.len();
+    let pending_hash = crate::services::session_usage::pending_set_hash(
+        pending.iter().map(|(request_id, _)| request_id.as_str()),
+    );
     let rollout_index = build_rollout_index(&files);
     let mut effort_by_request_id = HashMap::<String, String>::new();
     let mut efforts_by_thread = HashMap::<String, std::collections::HashSet<String>>::new();
@@ -1271,7 +1273,7 @@ fn backfill_codex_efforts_from_dir(
     let mut memo = crate::services::session_usage::ScanMemo::load(
         db,
         "codex_effort_scanned_files",
-        pending.len(),
+        pending_hash,
     );
     let changed_threads: std::collections::HashSet<String> = files
         .iter()
@@ -1289,11 +1291,12 @@ fn backfill_codex_efforts_from_dir(
     for file in &files {
         let file_tid = thread_id_from_filename(file);
         let lead_tid = leading_thread_id_from_filename(file);
+        let is_unchanged = memo.unchanged(file);
         let thread_changed = [file_tid.as_deref(), lead_tid.as_deref()]
             .into_iter()
             .flatten()
             .any(|tid| changed_threads.contains(tid));
-        if memo.unchanged(file) && !thread_changed {
+        if is_unchanged && !thread_changed {
             skipped.push(file.as_path());
             continue;
         }
@@ -1305,6 +1308,11 @@ fn backfill_codex_efforts_from_dir(
                 .as_deref()
                 .is_some_and(|t| pending_threads.contains(t))
         {
+            // Keep already-memoized files of unrelated threads so they don't drop out of
+            // `seen` and falsely trigger `changed_threads` on the next run.
+            if is_unchanged {
+                skipped.push(file.as_path());
+            }
             continue;
         }
         let Ok(parsed) = parse_codex_file_with_index(file, file_tid, Some(&rollout_index)) else {
@@ -1352,8 +1360,8 @@ fn backfill_codex_efforts_from_dir(
     }
 
     let mut updates = Vec::<(String, String)>::new();
-    for (request_id, session_id) in pending {
-        let matched = effort_by_request_id.get(&request_id).cloned().or_else(|| {
+    for (request_id, session_id) in &pending {
+        let matched = effort_by_request_id.get(request_id).cloned().or_else(|| {
             session_id
                 .as_deref()
                 .and_then(|sid| efforts_by_thread.get(sid))
@@ -1361,7 +1369,7 @@ fn backfill_codex_efforts_from_dir(
                 .and_then(|set| set.iter().next().cloned())
         });
         if let Some(eff) = matched {
-            updates.push((eff, request_id));
+            updates.push((eff, request_id.clone()));
         }
     }
 
@@ -1370,6 +1378,7 @@ fn backfill_codex_efforts_from_dir(
     }
 
     let mut changed = 0usize;
+    let mut updated_ids = std::collections::HashSet::<&str>::new();
     if !updates.is_empty() {
         let mut conn = lock_conn!(db.conn);
         let tx = conn.transaction()?;
@@ -1379,12 +1388,22 @@ fn backfill_codex_efforts_from_dir(
                  WHERE request_id = ?2 AND (reasoning_effort IS NULL OR reasoning_effort = '')",
             )?;
             for (effort, request_id) in &updates {
-                changed += stmt.execute(rusqlite::params![effort, request_id])?;
+                let rows = stmt.execute(rusqlite::params![effort, request_id])?;
+                if rows > 0 {
+                    changed += rows;
+                    updated_ids.insert(request_id.as_str());
+                }
             }
         }
         tx.commit()?;
     }
-    memo.save(db, &skipped, pending_count.saturating_sub(changed));
+    let remaining_hash = crate::services::session_usage::pending_set_hash(
+        pending
+            .iter()
+            .map(|(request_id, _)| request_id.as_str())
+            .filter(|id| !updated_ids.contains(id)),
+    );
+    memo.save(db, &skipped, remaining_hash);
     Ok(changed)
 }
 
@@ -6832,5 +6851,74 @@ mod tests {
             .unwrap();
         assert_eq!(e1.as_deref(), Some("xhigh"));
         assert_eq!(e2.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn codex_effort_scan_memo_retains_unchanged_files_across_thread_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions/2026/11/29");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let tid_a = "019aaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa";
+        let tid_b = "019bbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb";
+        let file_a = sessions_dir.join(format!("rollout-2026-11-29T00-00-00-{tid_a}.jsonl"));
+        let file_b1 = sessions_dir.join(format!("rollout-2026-11-29T00-00-01-{tid_b}.jsonl"));
+        let file_b2 = sessions_dir.join(format!("rollout-2026-11-29T00-00-02-{tid_b}.jsonl"));
+        std::fs::write(
+            &file_a,
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid_a}\"}}}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &file_b1,
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid_b}\"}}}}\n"),
+        )
+        .unwrap();
+
+        let db = Database::memory().unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                total_cost_usd, latency_ms, status_code, session_id, created_at, data_source
+             ) VALUES
+             ('codex_session:thread-v1:{tid_a}:1', 'openai', 'codex', 'gpt-6.2-astra', 'gpt-6.2-astra',
+              10, 5, 0, 0, '0', '0', '0', '0', '0', 10, 200, '{tid_a}', 1700000005, 'codex_session');"
+        ))
+        .unwrap();
+
+        // Seed memo as if both file_a and file_b1 were already scanned while tid_a remained pending.
+        let pending_hash = crate::services::session_usage::pending_set_hash([format!(
+            "codex_session:thread-v1:{tid_a}:1"
+        )
+        .as_str()]);
+        let mut seed_memo = crate::services::session_usage::ScanMemo::load(
+            &db,
+            "codex_effort_scanned_files",
+            pending_hash,
+        );
+        seed_memo.mark(&file_a);
+        seed_memo.mark(&file_b1);
+        seed_memo.save(&db, &[], pending_hash);
+
+        // Now add a second file for thread B (so `changed_threads` includes tid_b while tid_b is NOT in `pending_threads`).
+        std::fs::write(
+            &file_b2,
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid_b}\"}}}}\n"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            backfill_codex_efforts_from_dir(&db, Some(dir.path()), false).unwrap(),
+            0
+        );
+        // Unchanged `file_b1` must still be retained in the saved ScanMemo!
+        let reloaded = crate::services::session_usage::ScanMemo::load(
+            &db,
+            "codex_effort_scanned_files",
+            pending_hash,
+        );
+        assert!(reloaded.unchanged(&file_a));
+        assert!(reloaded.unchanged(&file_b1));
     }
 }

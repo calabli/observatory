@@ -26,3 +26,31 @@ export function mergeSparklinePoints<T>(
   }
   return { next, dropped };
 }
+
+/**
+ * Updates per-symbol retry timestamps after one `markets_sparklines` round completes.
+ * Symbols that returned points always keep their full `staleMs` cooldown even when
+ * remaining uncached symbols in the same batch were refused by upstream sources.
+ * Returns the next `pausedUntil` timestamp when upstream refused the round, or `null`.
+ */
+export function scheduleSparklineRetries(
+  due: readonly string[],
+  items: Readonly<Record<string, unknown>>,
+  attempted: number,
+  fetched: number,
+  nextAt: Map<string, number>,
+  doneAt: number,
+  opts: { staleMs: number; missingRetryMs: number; backoffMs: number },
+): number | null {
+  const refused = attempted > 0 && fetched === 0;
+  for (const s of due) {
+    if (s in items) {
+      nextAt.set(s, doneAt + opts.staleMs);
+    } else if (refused) {
+      nextAt.delete(s);
+    } else {
+      nextAt.set(s, doneAt + opts.missingRetryMs);
+    }
+  }
+  return refused ? doneAt + opts.backoffMs : null;
+}
