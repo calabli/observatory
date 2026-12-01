@@ -906,8 +906,10 @@ export function TopBar() {
     ) : null;
 
   if (config.mode === "notch") {
+    // The grid gaps (8px each side) plus this width leave a small margin
+    // around the hardware notch so no text touches its edges.
     const notchGapWidth = displayInfo.hasNotch
-      ? Math.max(132, Math.round(displayInfo.notchWidth))
+      ? Math.max(132, Math.round(displayInfo.notchWidth)) + 4
       : 0;
     const notchBarHeight = displayInfo.hasNotch
       ? Math.max(32, Math.round(displayInfo.menuBarHeight))

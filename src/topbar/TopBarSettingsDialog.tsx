@@ -311,7 +311,7 @@ export function TopBarSettingsDialog({
             >
               <strong>贴合屏幕最顶部</strong>
               <small>
-                紧贴物理顶边（刘海屏的悬浮胶囊自动避让摄像头紧贴刘海下沿）
+                紧贴物理顶边，会盖住菜单栏：横条模式下菜单栏无法点击（刘海屏的悬浮胶囊自动避让到刘海下沿）
               </small>
             </button>
             <button

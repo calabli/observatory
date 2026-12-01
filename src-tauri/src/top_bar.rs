@@ -30,8 +30,10 @@ fn default_range() -> String {
 fn default_display_mode() -> String {
     "primary".into()
 }
+/// Below the menu bar by default: docking at the screen top puts the strip (and the floating
+/// capsule on displays without a notch) over the system menu bar, whose items then can't be clicked.
 fn default_top_position() -> String {
-    "screen-top".into()
+    "below-menubar".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1256,6 +1258,8 @@ mod tests {
         assert_eq!(cfg.scope, "all");
         assert_eq!(cfg.range, "today");
         assert_eq!(cfg.display_mode, "primary");
+        // Missing or unknown positions sit below the menu bar so the menu bar stays clickable.
+        assert_eq!(cfg.top_position, "below-menubar");
         assert_eq!(cfg.drag_offset_x, 2000.0);
         assert!(cfg.modules.menubar_text);
         assert!(cfg.modules.cost);

@@ -82,7 +82,7 @@ export const DEFAULT_TOP_BAR_CONFIG: TopBarConfig = {
   range: "today",
   displayMode: "primary",
   monitorId: "",
-  topPosition: "screen-top",
+  topPosition: "below-menubar",
   hoverExpand: true,
   autoFade: false,
   dragOffsetX: 0,

@@ -247,9 +247,11 @@ html.top-bar-window #observatory-root {
 
 .tb-notch-head {
   width: 100%;
-  display: flex;
+  /* Equal outer columns keep the middle gap centred under the hardware notch
+     whatever the two wings hold (the window itself is centred on the screen). */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   white-space: nowrap;
   font-size: 12px;
@@ -260,6 +262,14 @@ html.top-bar-window #observatory-root {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+}
+
+.tb-notch-head > .tb-notch-wing:first-child {
+  justify-self: end;
+}
+
+.tb-notch-head > .tb-notch-wing:last-child {
+  justify-self: start;
 }
 
 .tb-notch-gap {

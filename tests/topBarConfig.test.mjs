@@ -49,7 +49,7 @@ test("normalizeTopBarConfig falls back cleanly on invalid or partial input", () 
   assert.equal(multiSpecific.topPosition, "below-menubar");
   assert.equal(
     normalizeTopBarConfig({ topPosition: "bottom" }).topPosition,
-    "screen-top",
+    "below-menubar",
   );
 });
 
