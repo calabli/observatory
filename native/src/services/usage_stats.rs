@@ -541,7 +541,7 @@ fn folded_app_type_sql(column: &str) -> String {
     format!("CASE WHEN {column} = 'claude-desktop' THEN 'claude' ELSE {column} END")
 }
 
-fn app_type_filter_sql(column: &str, exact: bool) -> String {
+pub(crate) fn app_type_filter_sql(column: &str, exact: bool) -> String {
     if exact {
         column.to_owned()
     } else {
@@ -1199,6 +1199,7 @@ impl Database {
         conn: &Connection,
         start_date: Option<i64>,
         end_date: Option<i64>,
+        app_type: Option<&str>,
     ) -> Result<UsageSpeedSummary, AppError> {
         let mut conditions = vec![effective_usage_log_filter_for_range(
             conn, "l", start_date, end_date,
@@ -1211,6 +1212,10 @@ impl Database {
         if let Some(end) = end_date {
             conditions.push("l.created_at <= ?".to_string());
             params_vec.push(Box::new(end));
+        }
+        if let Some(app) = app_type {
+            conditions.push(format!("{} = ?", app_type_filter_sql("l.app_type", false)));
+            params_vec.push(Box::new(app.to_string()));
         }
         let where_clause = format!("WHERE {}", conditions.join(" AND "));
         let exact_cond = speed_eligible_sql("l");
@@ -8133,7 +8138,7 @@ mod tests {
                     ('s1', 'openai', 'codex', 'gpt-5', 100, 500, 0, 0, '0.01', 10000, NULL, 200, ?1, 'codex_session')",
                 params![now],
             )?;
-            let speed = Database::usage_speed_on_conn(&conn, Some(now - 60), Some(now + 60))?;
+            let speed = Database::usage_speed_on_conn(&conn, Some(now - 60), Some(now + 60), None)?;
             assert_eq!(speed.speed_output_tokens, 400);
             assert_eq!(speed.speed_generation_ms, 4000);
             assert_eq!(speed.est_speed_output_tokens, 500);

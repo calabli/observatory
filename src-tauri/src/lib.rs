@@ -2,7 +2,7 @@ mod top_bar;
 
 use observatory_usage_core::api::UsageBackend;
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +11,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 #[cfg(desktop)]
-use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 /// The statistics engine singleton. The OnceCell guarantees it is initialized
 /// only once: when the startup warm-up and the first frontend request race,
@@ -631,14 +631,19 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
 #[tauri::command]
 async fn usage_call(
     state: tauri::State<'_, BackendState>,
+    app: tauri::AppHandle,
     operation: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    backend(&state)
+    let result = backend(&state)
         .await?
         .call(&operation, args)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if operation == "usage_cycles_save" {
+        let _ = app.emit("usage-cycles-changed", ());
+    }
+    Ok(result)
 }
 
 /// Whether a window hides instead of closing when it is asked to close.

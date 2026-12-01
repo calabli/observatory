@@ -187,12 +187,24 @@ impl UsageBackend {
         use rusqlite::OptionalExtension;
         let now = chrono::Local::now().timestamp();
         db.with_read_connection(|conn| {
-            let hour =
-                Database::usage_summary_impl(conn, Some(now - 3600), Some(now), app, None, None, false)?;
+            let hour = Database::usage_summary_impl(
+                conn,
+                Some(now - 3600),
+                Some(now),
+                app,
+                None,
+                None,
+                false,
+            )?;
             let latest = conn
                 .query_row(
-                    "SELECT app_type, model, created_at FROM proxy_request_logs WHERE created_at <= ?1 ORDER BY created_at DESC LIMIT 1",
-                    [now],
+                    &format!(
+                        "SELECT app_type, model, created_at FROM proxy_request_logs
+                     WHERE created_at <= ?1 AND (?2 IS NULL OR {} = ?2)
+                     ORDER BY created_at DESC LIMIT 1",
+                        usage_stats::app_type_filter_sql("app_type", false)
+                    ),
+                    rusqlite::params![now, app],
                     |r| {
                         Ok(json!({
                             "appType": r.get::<_, String>(0)?,
@@ -894,7 +906,7 @@ impl UsageBackend {
                     let multi = q.multi_device && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
                     let db = if let Some(peer) = peer { lan_usage::projection::database_for_peer(db, &peer)? } else { Self::query_database(db, multi)? };
                     let (start, end) = (q.filters.start_date, q.filters.end_date);
-                    // An app filter (a usage cycle tied to one app) narrows the summary and the trend.
+                    // A usage cycle tied to one app uses that filter for every aggregate.
                     let app = q.filters.app_type.clone().filter(|a| !a.is_empty());
                     let include_live = args
                         .get("includeLive")
@@ -914,14 +926,20 @@ impl UsageBackend {
                             let summary = Database::usage_summary_impl(
                                 conn, start, end, app.as_deref(), None, None, false,
                             )?;
-                            let by_app =
-                                Database::usage_summary_by_app_on_conn(conn, start, end, None, None)?;
+                            let by_app = match app.as_deref() {
+                                Some(app) if summary.total_requests > 0 => vec![usage_stats::UsageSummaryByApp {
+                                    app_type: app.to_owned(),
+                                    summary: summary.clone(),
+                                }],
+                                Some(_) => Vec::new(),
+                                None => Database::usage_summary_by_app_on_conn(conn, start, end, None, None)?,
+                            };
                             let trends = Database::daily_trends_impl(
                                 conn, start, end, app.as_deref(), None, None, false,
                             )?;
                             let mut value = json!({"summary":summary,"byApp":by_app,"trends":trends});
                             if include_speed {
-                                value["speed"] = json!(Database::usage_speed_on_conn(conn, start, end)?);
+                                value["speed"] = json!(Database::usage_speed_on_conn(conn, start, end, app.as_deref())?);
                             }
                             Ok::<_, AppError>(value)
                         })?;
@@ -2037,9 +2055,10 @@ mod tests {
         assert_eq!(live["latest"]["appType"], "claude");
         assert_eq!(live["latest"]["model"], "claude-opus-4-7");
         assert_eq!(live["latest"]["createdAt"], now - 60);
-        // An app filter narrows the hourly figure (the newest record stays global).
+        // Narrowing the scope also picks the newest record for the specified app.
         let codex = UsageBackend::live_usage(&db, Some("codex")).unwrap();
         assert_eq!(codex["lastHour"]["totalRequests"], 0);
+        assert_eq!(codex["latest"]["createdAt"], now - 7200);
     }
 
     #[test]
@@ -2056,5 +2075,34 @@ mod tests {
         let stored = db.get_setting("top_bar_config_v1").unwrap().unwrap();
         let parsed: Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(parsed["mode"], "notch");
+    }
+
+    #[tokio::test]
+    async fn tray_dashboard_uses_one_app_scope_for_cost_breakdown_and_speed() {
+        let db = Arc::new(Database::memory().unwrap());
+        let now = chrono::Local::now().timestamp();
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO proxy_request_logs
+             (request_id, provider_id, app_type, model, output_tokens, latency_ms, first_token_ms, status_code, is_streaming, created_at, total_cost_usd)
+             VALUES ('claude', 'p', 'claude', 'm', 1200, 2100, 100, 200, 1, ?1, '4'),
+                    ('codex', 'p', 'codex', 'm', 2400, 4100, 100, 200, 1, ?2, '6')",
+            rusqlite::params![now - 60, now - 30],
+        ).unwrap();
+        let result = UsageBackend::with_database(db)
+            .call(
+                "tray_dashboard",
+                json!({
+                    "startDate": now - 3600, "endDate": now, "appType": "claude",
+                    "includeSpeed": true, "includeLive": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["summary"]["totalRequests"], 1);
+        assert_eq!(result["byApp"].as_array().unwrap().len(), 1);
+        assert_eq!(result["byApp"][0]["appType"], "claude");
+        assert_eq!(result["byApp"][0]["summary"], result["summary"]);
+        assert_eq!(result["speed"]["speedOutputTokens"], 1200);
+        assert_eq!(result["live"]["latest"]["appType"], "claude");
     }
 }

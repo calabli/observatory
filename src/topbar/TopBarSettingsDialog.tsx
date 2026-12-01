@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Monitor, RefreshCw, RotateCcw } from "lucide-react";
 import { UsageDialog } from "../usage/ui";
 import {
   DEFAULT_TOP_BAR_CONFIG,
   normalizeTopBarConfig,
+  supportsTopBarModule,
   type TopBarConfig,
   type TopBarDensity,
   type TopBarDisplayInfo,
@@ -114,7 +116,16 @@ export function TopBarSettingsDialog({
 }) {
   const [config, setConfig] = useState<TopBarConfig>(DEFAULT_TOP_BAR_CONFIG);
   const configRef = useRef<TopBarConfig>(DEFAULT_TOP_BAR_CONFIG);
+  const confirmedConfigRef = useRef<TopBarConfig>(DEFAULT_TOP_BAR_CONFIG);
   const [loaded, setLoaded] = useState(false);
+  const configQuery = useQuery({
+    queryKey: ["top-bar-config"],
+    queryFn: loadTopBarConfig,
+    enabled: !loaded,
+    retry: true,
+    retryDelay: 3000,
+    gcTime: 0,
+  });
   const [displayInfo, setDisplayInfo] = useState<TopBarDisplayInfo | null>(
     null,
   );
@@ -129,14 +140,17 @@ export function TopBarSettingsDialog({
   }, []);
 
   useEffect(() => {
+    if (!configQuery.data || configRef.current !== DEFAULT_TOP_BAR_CONFIG)
+      return;
+    confirmedConfigRef.current = configQuery.data;
+    configRef.current = configQuery.data;
+    setConfig(configQuery.data);
+    setLoaded(true);
+    onConfigChangeRef.current?.(configQuery.data);
+  }, [configQuery.data]);
+
+  useEffect(() => {
     let active = true;
-    void loadTopBarConfig().then((cfg) => {
-      if (!active) return;
-      configRef.current = cfg;
-      setConfig(cfg);
-      setLoaded(true);
-      onConfigChangeRef.current?.(cfg);
-    });
     void getTopBarDisplayInfo().then((info) => {
       if (active) setDisplayInfo(info);
     });
@@ -149,10 +163,13 @@ export function TopBarSettingsDialog({
           const fnConfig = await listen<unknown>(
             "top-bar-config-changed",
             (event) => {
-              if (!active || hasPendingTopBarConfigSave()) return;
+              if (!active) return;
               const next = normalizeTopBarConfig(event.payload);
+              confirmedConfigRef.current = next;
+              if (hasPendingTopBarConfigSave()) return;
               configRef.current = next;
               setConfig(next);
+              setLoaded(true);
               onConfigChangeRef.current?.(next);
             },
           );
@@ -183,6 +200,7 @@ export function TopBarSettingsDialog({
 
   const commit = useCallback(
     (updater: (prev: TopBarConfig) => TopBarConfig) => {
+      if (configRef.current === DEFAULT_TOP_BAR_CONFIG) return;
       setError(null);
       const previous = configRef.current;
       const next = normalizeTopBarConfig(updater(previous));
@@ -191,14 +209,19 @@ export function TopBarSettingsDialog({
       onConfigChangeRef.current?.(next);
       void saveAndSyncTopBarConfig(next, previous)
         .then((saved) => {
+          confirmedConfigRef.current = saved;
           if (configRef.current !== next) return;
           configRef.current = saved;
           setConfig(saved);
           onConfigChangeRef.current?.(saved);
         })
         .catch((err) => {
-          if (configRef.current === next)
-            setError(err instanceof Error ? err.message : String(err));
+          if (configRef.current !== next) return;
+          const confirmed = confirmedConfigRef.current;
+          configRef.current = confirmed;
+          setConfig(confirmed);
+          onConfigChangeRef.current?.(confirmed);
+          setError(err instanceof Error ? err.message : String(err));
         });
     },
     [],
@@ -263,7 +286,8 @@ export function TopBarSettingsDialog({
 
   return (
     <UsageDialog title="顶部用量信息栏" close={close} wide>
-      <div className="tb-settings">
+      {/* Every option waits for the saved settings: an edit before then would be lost. */}
+      <fieldset className="tb-settings" disabled={!loaded}>
         {/* Master switch */}
         <div className="tb-setting-banner">
           <div>
@@ -278,7 +302,6 @@ export function TopBarSettingsDialog({
             aria-checked={config.enabled}
             aria-label="启用顶部用量信息栏"
             className="tb-switch"
-            disabled={!loaded}
             onClick={() =>
               commit((prev) => ({ ...prev, enabled: !prev.enabled }))
             }
@@ -522,19 +545,25 @@ export function TopBarSettingsDialog({
             <span>自由勾选常驻指标</span>
           </div>
           <div className="tb-mod-grid">
-            {MODULE_OPTIONS.map((mod) => (
-              <label key={mod.key} className="tb-check-item">
-                <span>
-                  {mod.label}
-                  <small>{mod.desc}</small>
-                </span>
-                <input
-                  type="checkbox"
-                  checked={config.modules[mod.key]}
-                  onChange={() => toggleModule(mod.key)}
-                />
-              </label>
-            ))}
+            {MODULE_OPTIONS.map((mod) => {
+              const supported = supportsTopBarModule(config, mod.key);
+              return (
+                <label key={mod.key} className="tb-check-item">
+                  <span>
+                    {mod.label}
+                    <small>
+                      {supported ? mod.desc : "当前布局或密度下不常驻显示"}
+                    </small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={config.modules[mod.key]}
+                    disabled={!supported}
+                    onChange={() => toggleModule(mod.key)}
+                  />
+                </label>
+              );
+            })}
           </div>
         </div>
 
@@ -593,10 +622,14 @@ export function TopBarSettingsDialog({
 
         {/* Footer */}
         <div className="tb-settings-foot">
-          <span>
+          <span role="status">
             {error
               ? `保存失败：${error}`
-              : "所有修改自动保存并实时同步到顶部信息栏与托盘菜单"}
+              : !loaded
+                ? configQuery.failureCount > 0
+                  ? "设置读取失败，正在重试"
+                  : "正在读取设置"
+                : "所有修改自动保存并实时同步到顶部信息栏与托盘菜单"}
           </span>
           <div style={{ display: "inline-flex", gap: "8px" }}>
             {config.mode === "floating" && config.dragOffsetX !== 0 && (
@@ -623,7 +656,7 @@ export function TopBarSettingsDialog({
             </button>
           </div>
         </div>
-      </div>
+      </fieldset>
     </UsageDialog>
   );
 }

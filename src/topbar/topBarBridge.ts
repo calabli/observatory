@@ -16,12 +16,8 @@ const DEFAULT_DISPLAY_INFO: TopBarDisplayInfo = {
 };
 
 export async function loadTopBarConfig(): Promise<TopBarConfig> {
-  try {
-    const raw = await usageCall<unknown>("top_bar_config_get");
-    return normalizeTopBarConfig(raw);
-  } catch {
-    return normalizeTopBarConfig(null);
-  }
+  const raw = await usageCall<unknown>("top_bar_config_get");
+  return normalizeTopBarConfig(raw);
 }
 
 let saveQueue = Promise.resolve();

@@ -462,6 +462,16 @@ test("The auto-hiding top bar tucks into a strip and slides out on hover", async
   await page.mouse.move(5, 400);
   await expect(strip).toBeVisible({ timeout: 3_000 });
   await expect(bar).toHaveCount(0);
+
+  await strip.focus();
+  await strip.press("Enter");
+  const expand = page.getByRole("button", { name: "展开详情" });
+  await expect(expand).toBeFocused();
+  await expand.press("Space");
+  await expect(page.getByRole("button", { name: "收起详情" })).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
 });
 
 test("The top bar shows the hourly spend and what ran last", async ({
@@ -509,32 +519,278 @@ test("The top bar switches quota cycles at an intraday reset", async ({
 }) => {
   const reset = await page.evaluate(() => new Date(2026, 11, 1, 12).getTime());
   await page.clock.install({ time: new Date(reset - 5000) });
-  const cutoffs: number[] = [];
+  const ranges: { startDate: number; endDate: number; appType?: string }[] = [];
   await page.route("**/__observatory/usage", async (route) => {
     const { op, args } = route.request().postDataJSON();
     if (op === "top_bar_config_get") {
       await route.fulfill({
         json: {
-          result: { enabled: true, mode: "floating", range: "cycle" },
+          result: {
+            enabled: true,
+            mode: "floating",
+            range: "cycle",
+            modules: { quota: true },
+          },
         },
       });
     } else if (op === "usage_cycles_get") {
       await route.fulfill({
         json: {
           result: [
-            { id: "monthly", type: "monthly", monthDay: 1, time: "12:00" },
+            {
+              id: "monthly",
+              type: "monthly",
+              monthDay: 1,
+              time: "12:00",
+              appType: "claude",
+            },
           ],
         },
       });
     } else {
-      if (op === "tray_dashboard") cutoffs.push(args.endDate);
+      if (op === "tray_dashboard") ranges.push(args);
       await route.fallback();
     }
   });
   await page.goto("/?surface=top-bar");
-  await expect.poll(() => cutoffs.at(-1)).toBe(reset / 1000 - 1);
+  await expect
+    .poll(() => ranges.some((r) => r.appType === "claude"))
+    .toBe(true);
+  expect(ranges.every((r) => r.endDate < reset / 1000)).toBe(true);
+  expect(ranges.every((r) => r.appType === "claude")).toBe(true);
+  const beforeReset = ranges.length;
   await page.clock.runFor(6000);
-  await expect.poll(() => cutoffs.at(-1)).toBeGreaterThan(reset / 1000);
+  await expect
+    .poll(() =>
+      ranges
+        .slice(beforeReset)
+        .some((r) => r.startDate === reset / 1000 && r.appType === "claude"),
+    )
+    .toBe(true);
+  const now = await page.evaluate(() => Math.floor(Date.now() / 1000));
+  expect(ranges.slice(beforeReset).every((r) => r.endDate <= now)).toBe(true);
+});
+
+test("The top bar keeps its quota figure across clock ticks", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const summary = {
+    totalCost: "84.32",
+    totalRequests: 412,
+    realTotalTokens: 52000000,
+    totalInputTokens: 0,
+    totalCacheReadTokens: 0,
+    totalCacheCreationTokens: 0,
+  };
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: {
+          result: { enabled: true, mode: "floating", modules: { quota: true } },
+        },
+      });
+    } else if (op === "usage_cycles_get") {
+      await route.fulfill({
+        json: {
+          result: [
+            {
+              id: "w",
+              type: "weekly",
+              appType: "claude",
+              quotaMetric: "cost",
+              quotaLimit: 200,
+            },
+          ],
+        },
+      });
+    } else if (op === "tray_dashboard") {
+      // A slow reply, so an emptied query would be visible while it loads.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await route.fulfill({
+        json: { result: { summary, byApp: [], trends: [] } },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.goto("/?surface=top-bar");
+  const quota = page.locator(".tb-quota-inline > span").nth(1);
+  await expect(quota).toHaveText("42%");
+  const seen = new Set<string>();
+  for (let tick = 0; tick < 2; tick++) {
+    await page.clock.runFor(31_000);
+    for (let i = 0; i < 10; i++) {
+      seen.add((await quota.textContent()) ?? "");
+      await page.waitForTimeout(80);
+    }
+  }
+  expect([...seen]).toEqual(["42%"]);
+});
+
+test("The top bar recovers from a failed first configuration read", async ({
+  page,
+}) => {
+  let configReads = 0;
+  await page.clock.install();
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op !== "top_bar_config_get") {
+      await route.fallback();
+      return;
+    }
+    configReads++;
+    if (configReads === 1) {
+      await route.fulfill({ status: 500, json: { error: "Temporary error" } });
+    } else {
+      await route.fulfill({
+        json: { result: { enabled: true, mode: "floating", range: "7d" } },
+      });
+    }
+  });
+  await page.goto("/?surface=top-bar");
+  await expect(page.getByText("设置读取失败，正在重试")).toBeVisible();
+  const usage = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/__observatory/usage") &&
+      request.postDataJSON()?.op === "tray_dashboard",
+  );
+  await page.clock.runFor(3000);
+  await usage;
+  await expect(page.getByTitle("点击切换时间范围")).toHaveText("7天");
+  await expect(page.getByText("设置读取失败，正在重试")).toHaveCount(0);
+});
+
+test("The floating and strip top bars keep details reachable at narrow widths", async ({
+  page,
+}) => {
+  let mode = "floating";
+  const summary = {
+    totalCost: "6529.45",
+    totalRequests: 2411,
+    realTotalTokens: 52000000,
+    totalInputTokens: 12000,
+    totalCacheReadTokens: 4,
+    totalCacheCreationTokens: 0,
+  };
+  const now = Math.floor(Date.now() / 1000);
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: {
+          result: {
+            enabled: true,
+            mode,
+            density: "full",
+            hoverExpand: false,
+            modules: { quota: true, speed: true },
+          },
+        },
+      });
+    } else if (op === "tray_dashboard") {
+      await route.fulfill({
+        json: {
+          result: {
+            summary,
+            byApp: [{ appType: "claude", summary }],
+            trends: [],
+            live: {
+              lastHour: { totalCost: "123.45", totalRequests: 42 },
+              latest: {
+                appType: "claude",
+                model: "claude-opus-4-7-extended-context",
+                createdAt: now - 20,
+              },
+              now,
+            },
+          },
+        },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.setViewportSize({ width: 640, height: 500 });
+  await page.goto("/?surface=top-bar");
+  await expect(page.locator(".tb-pill")).toContainText("$6,529.45");
+  const metrics = page.locator(".tb-floating-metrics");
+  await expect
+    .poll(() =>
+      metrics.evaluate((element) => element.scrollWidth - element.clientWidth),
+    )
+    .toBeGreaterThan(0);
+  const expand = page.getByRole("button", { name: "展开详情" });
+  await expect(expand).toBeInViewport({ ratio: 1 });
+  await expand.click();
+  await expect(page.getByRole("button", { name: "收起详情" })).toBeInViewport({
+    ratio: 1,
+  });
+
+  mode = "strip";
+  await page.setViewportSize({ width: 800, height: 500 });
+  await page.reload();
+  await expect(page.locator(".tb-strip")).toContainText("$6,529.45");
+  await expect(expand).toBeInViewport({ ratio: 1 });
+  await expand.click();
+  await expect(page.getByRole("button", { name: "收起详情" })).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+});
+
+test("The notch top bar has a keyboard-operable details button", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    if (route.request().postDataJSON().op !== "top_bar_config_get") {
+      await route.fallback();
+      return;
+    }
+    await route.fulfill({
+      json: { result: { enabled: true, mode: "notch", hoverExpand: false } },
+    });
+  });
+  await page.goto("/?surface=top-bar");
+  const expand = page.getByRole("button", { name: "展开详情" });
+  await expect(expand).toHaveClass("tb-notch-head");
+  await page.keyboard.press("Tab");
+  await expect(expand).toBeFocused();
+  await expand.press("Space");
+  await expect(page.getByRole("button", { name: "收起详情" })).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+});
+
+test("Top bar settings restore failed edits and explain notch module limits", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: { result: { enabled: true, mode: "notch", autoHide: false } },
+      });
+    } else if (op === "top_bar_config_save") {
+      await route.fulfill({ status: 500, json: { error: "保存不可用" } });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.getByRole("button", { name: "顶部用量信息栏设置" }).click();
+  const dialog = page.getByRole("dialog", { name: "顶部用量信息栏" });
+  await expect(
+    dialog.getByRole("checkbox", { name: /工具占比彩条/ }),
+  ).toBeDisabled();
+  await expect(
+    dialog.getByRole("checkbox", { name: /估算费用/ }),
+  ).toBeEnabled();
+  const autoHide = dialog.getByRole("checkbox", { name: /自动隐藏/ });
+  await autoHide.check();
+  await expect(dialog.getByRole("status")).toContainText("保存失败");
+  await expect(autoHide).not.toBeChecked();
 });
 
 test("The top bar saves quick range changes in order", async ({ page }) => {
@@ -611,4 +867,264 @@ test("The top bar labels a rolling quota by its window length", async ({
   await expect(page.locator(".tb-pill").getByTitle("距离周期重置")).toHaveCount(
     0,
   );
+});
+
+test("The top bar reloads quotas after a desktop cycle-change event", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    let limit = 10;
+    const callbacks = new Map<number, () => void>();
+    let nextId = 0;
+    window.addEventListener("change-test-quota", () => {
+      limit = 20;
+      window.dispatchEvent(new Event("usage-cycles-changed"));
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        transformCallback(callback: () => void) {
+          const id = ++nextId;
+          callbacks.set(id, callback);
+          return id;
+        },
+        async invoke(
+          command: string,
+          args: { event: string; handler: number; operation: string },
+        ) {
+          if (command === "plugin:event|listen") {
+            const callback = callbacks.get(args.handler);
+            if (callback) window.addEventListener(args.event, callback);
+            return args.handler;
+          }
+          if (command === "top_bar_display_info")
+            return { hasNotch: false, monitors: [] };
+          if (command !== "usage_call") return;
+          switch (args.operation) {
+            case "top_bar_config_get":
+              return {
+                enabled: true,
+                mode: "floating",
+                modules: { quota: true },
+              };
+            case "usage_cycles_get":
+              return [
+                {
+                  id: "monthly",
+                  type: "monthly",
+                  quotaMetric: "cost",
+                  quotaLimit: limit,
+                },
+              ];
+            case "tray_dashboard":
+              return {
+                summary: {
+                  totalCost: "4",
+                  totalRequests: 1,
+                  realTotalTokens: 100,
+                },
+                byApp: [],
+                trends: [],
+              };
+            case "lan_status":
+              return { devices: [] };
+            default:
+              return { sources: [] };
+          }
+        },
+      },
+    });
+  });
+  await page.goto("/?surface=top-bar");
+  const quota = page.locator(".tb-pill .tb-quota-inline");
+  await expect(quota).toContainText("40%");
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("change-test-quota")),
+  );
+  await expect(quota).toContainText("20%");
+});
+
+test("The top bar shows unknown quota usage when the quota request fails", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: {
+          result: {
+            enabled: true,
+            mode: "floating",
+            hoverExpand: false,
+            modules: { quota: true },
+          },
+        },
+      });
+    } else if (op === "usage_cycles_get") {
+      await route.fulfill({
+        json: {
+          result: [
+            {
+              id: "claude",
+              type: "monthly",
+              appType: "claude",
+              quotaMetric: "cost",
+              quotaLimit: 10,
+            },
+          ],
+        },
+      });
+    } else if (op === "tray_dashboard" && args.appType === "claude") {
+      await route.fulfill({
+        status: 500,
+        json: { error: "Quota unavailable" },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.goto("/?surface=top-bar");
+  const quota = page.locator(".tb-pill .tb-quota-inline");
+  await expect(quota).toHaveAttribute("title", "额度数据暂不可用");
+  await expect(quota).toContainText("额度不可用");
+  await page.getByRole("button", { name: "展开详情" }).click();
+  await expect(page.locator(".tb-quota-box")).toContainText("额度数据暂不可用");
+  await expect(page.getByText("节奏正常")).toHaveCount(0);
+});
+
+test("The top bar restores the last saved range when a shortcut save fails", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: { result: { enabled: true, mode: "floating", range: "today" } },
+      });
+    } else if (op === "top_bar_config_save") {
+      if (args.range === "30d")
+        await route.fulfill({ status: 500, json: { error: "Save failed" } });
+      else await route.fulfill({ json: { result: args } });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.goto("/?surface=top-bar");
+  const range = page.getByTitle("点击切换时间范围");
+  await expect(range).toHaveText("今日");
+  await range.click();
+  await expect(range).toHaveText("7天");
+  await range.click();
+  await expect(page.locator(".tb-pill").getByRole("status")).toHaveText(
+    "设置保存失败",
+  );
+  await expect(range).toHaveText("7天");
+});
+
+test("The top bar shows total expense shares and counts paired peers", async ({
+  page,
+}) => {
+  const summary = { totalCost: "100", totalRequests: 5, realTotalTokens: 500 };
+  const expenses = [
+    ["codex", "40"],
+    ["claude", "20"],
+    ["gemini", "15"],
+    ["pi", "15"],
+    ["agy", "10"],
+  ];
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    let result: unknown;
+    if (op === "top_bar_config_get") {
+      result = {
+        enabled: true,
+        mode: "floating",
+        scope: "all",
+        density: "full",
+        hoverExpand: false,
+      };
+    } else if (op === "tray_dashboard") {
+      result = {
+        summary,
+        byApp: expenses.map(([appType, totalCost]) => ({
+          appType,
+          summary: { ...summary, totalCost },
+        })),
+        trends: [],
+      };
+    } else if (op === "lan_status") {
+      result = {
+        local: { deviceId: "local" },
+        devices: [
+          { deviceId: "peer", enabled: true, paired: true },
+          { deviceId: "unpaired", enabled: true, paired: false },
+          { deviceId: "disabled", enabled: false, paired: true },
+          { deviceId: "local", enabled: true, paired: true },
+        ],
+      };
+    } else {
+      await route.fallback();
+      return;
+    }
+    await route.fulfill({ json: { result } });
+  });
+  await page.goto("/?surface=top-bar");
+  const bar = page.locator(".tb-pill");
+  await expect(bar.locator(".tb-appbar")).toHaveAttribute(
+    "title",
+    /其他 \$10\.00/,
+  );
+  await expect(bar.locator(".tb-appbar > span").last()).toHaveAttribute(
+    "style",
+    /width:\s*10(?:\.0)?%/,
+  );
+  await expect(bar).toContainText("40%");
+  await bar.getByRole("button", { name: "展开详情" }).click();
+  await expect(
+    page.getByText("全部设备 · 2 台", { exact: true }).first(),
+  ).toBeVisible();
+  const other = page.locator(".tb-app-row").filter({ hasText: "其他" });
+  await expect(other).toContainText("10%");
+  await expect(other).toContainText("$10.00");
+});
+
+test("The top bar reports partial, failed, and successful refreshes", async ({
+  page,
+}) => {
+  let attempt = 0;
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: {
+          result: { enabled: true, mode: "floating", hoverExpand: false },
+        },
+      });
+    } else if (op === "sync") {
+      attempt++;
+      if (attempt === 2) {
+        await route.fulfill({ status: 500, json: { error: "引擎不可用" } });
+      } else {
+        await route.fulfill({
+          json: {
+            result: {
+              scan: { errors: [] },
+              peers: attempt === 1 ? [{ error: "远端设备超时" }] : [],
+            },
+          },
+        });
+      }
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.goto("/?surface=top-bar");
+  await page.getByRole("button", { name: "展开详情" }).click();
+  const refresh = page.getByRole("button", { name: "刷新", exact: true });
+  const result = page.locator(".tb-sync-status");
+  await refresh.click();
+  await expect(result).toHaveText("同步未全部完成（1 项失败）");
+  await refresh.click();
+  await expect(result).toHaveText("刷新失败 · 引擎不可用");
+  await refresh.click();
+  await expect(result).toHaveText("同步完成");
 });

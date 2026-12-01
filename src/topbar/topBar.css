@@ -112,7 +112,9 @@ html.top-bar-window #observatory-root {
 .tb-hot {
   background: rgba(127, 127, 127, 0.22);
   border-radius: 0 0 3px 3px;
-  cursor: default;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
 }
 
 /* In notch mode on a notched screen the strip is the notch itself. */
@@ -144,9 +146,9 @@ html.top-bar-window #observatory-root {
 
 /* Floating Touch Bar Capsule (persistent morphing shell) */
 .tb-pill {
-  min-width: 240px;
+  min-width: min(240px, 100%);
   width: max-content;
-  max-width: 1480px;
+  max-width: min(1480px, 100%);
   padding: 0 10px;
   border-radius: 17px;
   display: flex;
@@ -167,7 +169,7 @@ html.top-bar-window #observatory-root {
 }
 
 .tb-pill.is-open {
-  min-width: 460px;
+  min-width: min(460px, 100%);
   padding: 0 12px 12px;
   border-radius: 18px;
 }
@@ -198,6 +200,25 @@ html.top-bar-window #observatory-root {
   align-items: center;
   gap: 9px;
   white-space: nowrap;
+  min-inline-size: 0;
+}
+
+.tb-floating-head > .tb-icon-btn,
+.tb-floating-head-items > :not(.tb-floating-metrics),
+.tb-floating-metrics > * {
+  flex: none;
+}
+
+.tb-floating-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-inline-size: 0;
+  overflow: hidden;
+}
+
+.tb-floating-metrics:empty {
+  display: none;
 }
 
 /* Full-width Ultra-thin Strip (persistent morphing shell) */
@@ -236,6 +257,16 @@ html.top-bar-window #observatory-root {
   align-items: center;
   gap: 9px;
   min-width: 0;
+}
+
+.tb-strip > .tb-chip,
+.tb-strip-controls,
+.tb-strip-group > * {
+  flex: none;
+}
+
+.tb-strip-group:not(.tb-strip-controls) {
+  overflow: hidden;
 }
 
 .tb-strip-drawer {
@@ -294,6 +325,22 @@ html.top-bar-window #observatory-root {
   white-space: nowrap;
   font-size: 12px;
   cursor: pointer;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+}
+
+/* One focus ring for every top bar control; flush-edged ones draw it inside. */
+#observatory-root .tb-root button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--tb-fg, #f5f7fb) 55%, transparent);
+  outline-offset: 2px;
+}
+
+#observatory-root .tb-root .tb-hot:focus-visible,
+#observatory-root .tb-root .tb-notch-head:focus-visible {
+  outline-offset: -2px;
 }
 
 .tb-notch-wing {
@@ -333,6 +380,10 @@ html.top-bar-window #observatory-root {
   grid-template-rows: 1fr;
   opacity: 1;
   transform: translateY(0) scale(1);
+}
+
+.tb-collapse[hidden] {
+  display: none;
 }
 
 .tb-collapse-clip {
@@ -494,6 +545,17 @@ html.top-bar-window #observatory-root {
 
 .tb-muted {
   color: var(--tb-muted);
+}
+
+.tb-save-error {
+  color: #f59e0b;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tb-save-error:empty {
+  position: absolute;
 }
 
 .tb-num {
@@ -779,6 +841,7 @@ html.top-bar-window #observatory-root {
 .tb-quota-head {
   display: flex;
   justify-content: space-between;
+  gap: 8px;
   font-size: 11px;
 }
 
@@ -804,6 +867,16 @@ html.top-bar-window #observatory-root {
   gap: 5px;
 }
 
+.tb-settings:disabled > :not(.tb-settings-foot) {
+  opacity: 0.55;
+}
+
+.tb-sync-status:not(:empty) {
+  margin-top: 6px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 .tb-spin {
   animation: tbSpin 0.8s linear infinite;
 }
@@ -819,6 +892,10 @@ html.top-bar-window #observatory-root {
 
 /* Settings Dialog Styles (inside main window) */
 .tb-settings {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 14px;

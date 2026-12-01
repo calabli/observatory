@@ -218,15 +218,21 @@ export function nextTopBarRange(current: TopBarRange): TopBarRange {
   return TOP_BAR_RANGE_ORDER[(idx + 1) % TOP_BAR_RANGE_ORDER.length];
 }
 
+export function supportsTopBarModule(
+  config: Pick<TopBarConfig, "mode" | "density">,
+  key: keyof TopBarModules,
+): boolean {
+  if (key === "menubarText") return true;
+  if (key === "cost" || key === "tokens" || key === "wave") return true;
+  if (config.density === "compact") return false;
+  return config.mode !== "notch" || key === "pace" || key === "quota";
+}
+
 export function shouldShowTopBarModule(
   config: TopBarConfig,
   key: Exclude<keyof TopBarModules, "menubarText">,
 ): boolean {
-  if (!config.modules[key]) return false;
-  if (config.density === "compact") {
-    return key === "cost" || key === "tokens" || key === "wave";
-  }
-  return true;
+  return config.modules[key] && supportsTopBarModule(config, key);
 }
 
 export function computeSpeedTokensPerSec(
