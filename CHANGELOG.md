@@ -6,6 +6,11 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.33] - 2026-12-01
+
+- Windows & cross-platform effort backfill: normalized `ScanMemo` file-path keys via `Path::components` so mixed `/` and `\` separators map consistently to `fs::read_dir` paths on Windows, fixing the `codex_effort_scan_memo_retains_unchanged_files_across_thread_filters` check that blocked `v0.1.31` / `v0.1.32`.
+- Includes all changes since `v0.1.30`: the Touch Bar / Dynamic Notch top usage bar (`top-bar`) with three live-switchable layouts, three materials, customizable modules, macOS menu bar summary text, multi-monitor placement, KVO-safe top-edge docking, and spring expand/collapse animations (`v0.1.32`), plus daily rollup Decimal merge fixes, legacy peer snapshot detection, LRU projection caching, intraday hour-bucket cache keys, pending-set `ScanMemo` hashing, and atomic model-pricing edits (`v0.1.31`).
+
 ## [0.1.32] - 2026-12-01
 
 - Top Usage Bar (Touch Bar / Dynamic Notch): added an always-on-top, non-activating desktop usage bar (`top-bar`) with three live-switchable layouts in Settings — **Floating Touch Bar Capsule** (draggable horizontally), **Dynamic Notch Island** (auto-detects MacBook hardware notch width and height via `NSScreen`), and **Ultra-thin Top Strip** — plus three materials (**OLED Black**, **Dark Glass**, **Light Glass**), three information densities (**Compact / Standard / Full**), and smooth two-phase spring expand/collapse animations with unified bar-to-drawer width sync.
