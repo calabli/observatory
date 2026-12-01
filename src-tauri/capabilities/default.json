@@ -2,7 +2,7 @@
   "identifier": "main",
   "description": "Observatory main window (desktop)",
   "platforms": ["macOS", "windows", "linux"],
-  "windows": ["main", "tray-panel"],
+  "windows": ["main", "tray-panel", "top-bar", "top-bar-*"],
   "permissions": [
     "core:default",
     "core:window:allow-set-theme",

@@ -1,3 +1,5 @@
+mod top_bar;
+
 use observatory_usage_core::api::UsageBackend;
 use std::sync::Arc;
 use tauri::Manager;
@@ -9,7 +11,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 #[cfg(desktop)]
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
 
 /// The statistics engine singleton. The OnceCell guarantees it is initialized
 /// only once: when the startup warm-up and the first frontend request race,
@@ -36,6 +38,8 @@ async fn backend(state: &BackendState) -> Result<Arc<UsageBackend>, String> {
 
 #[cfg(desktop)]
 struct TrayReady(AtomicBool);
+#[cfg(desktop)]
+struct TopBarToggleMenuItem(std::sync::Mutex<Option<MenuItem<tauri::Wry>>>);
 #[cfg(target_os = "macos")]
 struct PendingFullscreenHide(AtomicBool);
 
@@ -237,6 +241,218 @@ fn tray_action(_action: &str) -> Result<(), String> {
 }
 
 #[cfg(desktop)]
+fn update_top_bar_toggle_label(app: &tauri::AppHandle, enabled: bool) {
+    if let Ok(guard) = app.state::<TopBarToggleMenuItem>().0.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(if enabled {
+                "隐藏顶部信息栏"
+            } else {
+                "显示顶部信息栏"
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_macos_menubar_title(app: &tauri::AppHandle) {
+    let (show_text, multi_device) = {
+        let state = app.state::<top_bar::TopBarState>();
+        let Ok(guard) = state.0.lock() else {
+            return;
+        };
+        (
+            guard.config.modules.menubar_text,
+            guard.config.scope == "all",
+        )
+    };
+    let Some(tray) = app.tray_by_id("observatory-tray") else {
+        return;
+    };
+    if !show_text {
+        let _ = tray.set_title(None::<&str>);
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(backend) = handle.state::<BackendState>().0.get().cloned() else {
+            return;
+        };
+        let summary = tauri::async_runtime::spawn_blocking(move || {
+            backend.today_summary_for_scope(multi_device)
+        })
+        .await;
+        if let Ok(Ok(summary)) = summary {
+            let still_enabled = handle
+                .state::<top_bar::TopBarState>()
+                .0
+                .lock()
+                .ok()
+                .is_some_and(|g| g.config.modules.menubar_text);
+            if let Some(tray) = handle.tray_by_id("observatory-tray") {
+                if still_enabled {
+                    let title = top_bar::format_menubar_title(
+                        &summary.total_cost,
+                        summary.real_total_tokens,
+                    );
+                    let _ = tray.set_title(Some(title));
+                } else {
+                    let _ = tray.set_title(None::<&str>);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(desktop)]
+fn persist_top_bar_config_async(app: &tauri::AppHandle, config: top_bar::TopBarConfig) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Ok(encoded) = serde_json::to_string(&config) else {
+            return;
+        };
+        if let Ok(backend) = backend(&handle.state::<BackendState>()).await {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                backend.save_top_bar_config_json(&encoded)
+            })
+            .await;
+        }
+    });
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn top_bar_sync(app: tauri::AppHandle, config: top_bar::TopBarConfig) -> Result<(), String> {
+    let sanitized = config.sanitized();
+    {
+        let state = app.state::<top_bar::TopBarState>();
+        let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+        if guard.config.mode != sanitized.mode {
+            let default_h = top_bar::default_height_for_mode(&sanitized.mode);
+            for geom in guard.windows.values_mut() {
+                geom.expanded = false;
+                geom.content_height = default_h;
+            }
+        }
+        guard.config = sanitized.clone();
+    }
+    update_top_bar_toggle_label(&app, sanitized.enabled);
+    top_bar::apply_window_layout(&app);
+    #[cfg(target_os = "macos")]
+    refresh_macos_menubar_title(&app);
+    top_bar::emit_config(&app, &sanitized);
+    Ok(())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+fn top_bar_sync(_config: top_bar::TopBarConfig) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn top_bar_resize(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    width: f64,
+    height: f64,
+    expanded: bool,
+) -> Result<(), String> {
+    if !top_bar::is_top_bar_label(window.label()) {
+        return Ok(());
+    }
+    top_bar::apply_single_window_resize(&app, window.label(), width, height, expanded);
+    Ok(())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+fn top_bar_resize(_width: f64, _height: f64, _expanded: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn top_bar_set_offset(app: tauri::AppHandle, offset_x: f64) -> Result<(), String> {
+    if !offset_x.is_finite() {
+        return Ok(());
+    }
+    {
+        let state = app.state::<top_bar::TopBarState>();
+        let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+        guard.config.drag_offset_x = offset_x.clamp(-2000.0, 2000.0);
+    }
+    top_bar::apply_window_layout(&app);
+    Ok(())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+fn top_bar_set_offset(_offset_x: f64) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn top_bar_display_info(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> top_bar::TopBarDisplayInfo {
+    top_bar::detect_display_info_for_window(&app, window.label())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+fn top_bar_display_info() -> top_bar::TopBarDisplayInfo {
+    top_bar::TopBarDisplayInfo::default()
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn top_bar_action(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    action: &str,
+) -> Result<(), String> {
+    let label = window.label();
+    if !top_bar::is_top_bar_label(label) && label != "main" && label != "tray-panel" {
+        return Err("不允许的窗口".into());
+    }
+    match action {
+        "open" => {
+            show_window(&app);
+        }
+        "settings" => {
+            show_window(&app);
+            let _ = app.emit("open-top-bar-settings", ());
+        }
+        "hide" => {
+            let updated = {
+                let state = app.state::<top_bar::TopBarState>();
+                let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+                guard.config.enabled = false;
+                for geom in guard.windows.values_mut() {
+                    geom.expanded = false;
+                }
+                guard.config.clone()
+            };
+            update_top_bar_toggle_label(&app, false);
+            top_bar::apply_window_layout(&app);
+            top_bar::emit_config(&app, &updated);
+            persist_top_bar_config_async(&app, updated);
+        }
+        _ => return Err("未知操作".into()),
+    }
+    Ok(())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+fn top_bar_action(_action: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
 fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     // Create the panel up front so its page has loaded by the first tray click;
     // `ensure_tray_panel` still recreates it on demand if it is ever gone.
@@ -244,6 +460,18 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         eprintln!("Tray panel could not be created; the tray will open the main window.");
     }
     let open = MenuItem::with_id(app, "open", "打开观测台", true, None::<&str>)?;
+    let top_bar_toggle =
+        MenuItem::with_id(app, "top-bar-toggle", "显示顶部信息栏", true, None::<&str>)?;
+    let top_bar_settings = MenuItem::with_id(
+        app,
+        "top-bar-settings",
+        "顶部信息栏设置…",
+        true,
+        None::<&str>,
+    )?;
+    if let Ok(mut slot) = app.state::<TopBarToggleMenuItem>().0.lock() {
+        *slot = Some(top_bar_toggle.clone());
+    }
     let heading = MenuItem::with_id(app, "heading", "本机 · 今日用量", false, None::<&str>)?;
     let cost = MenuItem::with_id(app, "cost", "今日估算费用：读取中…", false, None::<&str>)?;
     let requests = MenuItem::with_id(app, "requests", "今日请求：读取中…", false, None::<&str>)?;
@@ -254,7 +482,16 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
         &[
-            &open, &sep1, &heading, &cost, &requests, &tokens, &sep2, &quit,
+            &open,
+            &top_bar_toggle,
+            &top_bar_settings,
+            &sep1,
+            &heading,
+            &cost,
+            &requests,
+            &tokens,
+            &sep2,
+            &quit,
         ],
     )?;
     let dark = tray_is_dark(app.handle());
@@ -266,6 +503,27 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_window(app),
+            "top-bar-toggle" => {
+                let updated = {
+                    let state = app.state::<top_bar::TopBarState>();
+                    let Ok(mut guard) = state.0.lock() else {
+                        return;
+                    };
+                    guard.config.enabled = !guard.config.enabled;
+                    for geom in guard.windows.values_mut() {
+                        geom.expanded = false;
+                    }
+                    guard.config.clone()
+                };
+                update_top_bar_toggle_label(app, updated.enabled);
+                top_bar::apply_window_layout(app);
+                top_bar::emit_config(app, &updated);
+                persist_top_bar_config_async(app, updated);
+            }
+            "top-bar-settings" => {
+                show_window(app);
+                let _ = app.emit("open-top-bar-settings", ());
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -285,7 +543,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let handle = app.handle().clone();
     #[cfg(target_os = "windows")]
     let mut tray_dark = dark;
-    let mut last_summary_key: Option<(u64, i64)> = None;
+    let mut last_summary_key: Option<((u64, i64), bool, bool)> = None;
     std::thread::spawn(move || loop {
         // Recheck on the tray's existing refresh cycle, even when only the
         // Windows shell theme changes and no window theme event is emitted.
@@ -300,14 +558,23 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 tray_dark = dark;
             }
         }
+        let (menubar_text, multi_device) = handle
+            .state::<top_bar::TopBarState>()
+            .0
+            .lock()
+            .ok()
+            .map(|g| (g.config.modules.menubar_text, g.config.scope == "all"))
+            .unwrap_or((false, false));
         let backend = handle.state::<BackendState>().0.get().cloned();
         let ready = backend.is_some();
-        let cache_key = backend.as_ref().map(|b| b.today_cache_key());
+        let cache_key = backend
+            .as_ref()
+            .map(|b| (b.today_cache_key(), menubar_text, multi_device));
         if ready && cache_key == last_summary_key {
             std::thread::sleep(std::time::Duration::from_secs(30));
             continue;
         }
-        match backend.map(|backend| backend.today_summary()) {
+        match backend.as_ref().map(|backend| backend.today_summary()) {
             Some(Ok(summary)) => {
                 last_summary_key = cache_key;
                 let usd = summary.total_cost.parse::<f64>().ok();
@@ -321,6 +588,25 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     "观测台 · 今日 {amount} · {} 次请求",
                     summary.total_requests
                 )));
+                #[cfg(target_os = "macos")]
+                {
+                    if menubar_text {
+                        let title_summary = if multi_device {
+                            backend
+                                .as_ref()
+                                .and_then(|b| b.today_summary_for_scope(true).ok())
+                                .unwrap_or(summary)
+                        } else {
+                            summary
+                        };
+                        let _ = tray.set_title(Some(top_bar::format_menubar_title(
+                            &title_summary.total_cost,
+                            title_summary.real_total_tokens,
+                        )));
+                    } else {
+                        let _ = tray.set_title(None::<&str>);
+                    }
+                }
             }
             Some(Err(_)) => {
                 last_summary_key = None;
@@ -328,6 +614,10 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 let _ = requests.set_text("今日请求：—");
                 let _ = tokens.set_text("今日 Token：—");
                 let _ = tray.set_tooltip(Some("观测台 · 今日用量读取失败"));
+                #[cfg(target_os = "macos")]
+                if !menubar_text {
+                    let _ = tray.set_title(None::<&str>);
+                }
             }
             None => {
                 let _ = cost.set_text("今日用量未就绪，请打开观测台查看");
@@ -362,6 +652,7 @@ fn hides_on_close(label: &str, tray_ready: bool) -> bool {
     match label {
         "main" => tray_ready,
         "tray-panel" => true,
+        other if top_bar::is_top_bar_label(other) => true,
         _ => false,
     }
 }
@@ -377,7 +668,9 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_window(app);
         }))
-        .manage(TrayReady(AtomicBool::new(false)));
+        .manage(TrayReady(AtomicBool::new(false)))
+        .manage(TopBarToggleMenuItem(std::sync::Mutex::new(None)))
+        .manage(top_bar::TopBarState::default());
 
     #[cfg(target_os = "macos")]
     let builder = builder.manage(PendingFullscreenHide(AtomicBool::new(false)));
@@ -402,8 +695,35 @@ pub fn run() {
         // arrives earlier, it waits for the same initialization to finish.
         let handle = app.handle().clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(e) = backend(&handle.state::<BackendState>()).await {
-                eprintln!("后台初始化统计引擎失败: {e}");
+            match backend(&handle.state::<BackendState>()).await {
+                Ok(engine) => {
+                    #[cfg(desktop)]
+                    {
+                        let cfg = tauri::async_runtime::spawn_blocking(move || {
+                            let raw = engine.top_bar_config_json().ok().flatten();
+                            top_bar::TopBarConfig::from_json_str(raw.as_deref())
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if let Ok(mut guard) = handle.state::<top_bar::TopBarState>().0.lock() {
+                            guard.config = cfg.clone();
+                        }
+                        update_top_bar_toggle_label(&handle, cfg.enabled);
+                        if cfg.enabled {
+                            top_bar::apply_window_layout(&handle);
+                        }
+                        top_bar::start_display_watcher(handle.clone());
+                        #[cfg(target_os = "macos")]
+                        if cfg.modules.menubar_text {
+                            refresh_macos_menubar_title(&handle);
+                        }
+                    }
+                    #[cfg(mobile)]
+                    let _ = engine;
+                }
+                Err(e) => {
+                    eprintln!("后台初始化统计引擎失败: {e}");
+                }
             }
         });
         Ok(())
@@ -432,7 +752,15 @@ pub fn run() {
     });
 
     builder
-        .invoke_handler(tauri::generate_handler![usage_call, tray_action])
+        .invoke_handler(tauri::generate_handler![
+            usage_call,
+            tray_action,
+            top_bar_sync,
+            top_bar_resize,
+            top_bar_set_offset,
+            top_bar_display_info,
+            top_bar_action
+        ])
         .run(tauri::generate_context!())
         .expect("Unable to start Observatory");
 }
@@ -447,6 +775,9 @@ mod tests {
         // would take the shortcut away for the rest of the session.
         assert!(hides_on_close("tray-panel", false));
         assert!(hides_on_close("tray-panel", true));
+        assert!(hides_on_close("top-bar", false));
+        assert!(hides_on_close("top-bar", true));
+        assert!(hides_on_close("top-bar-1", true));
     }
 
     #[test]

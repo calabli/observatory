@@ -26,6 +26,7 @@ import {
   Network,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelTop,
   Radio,
   Radar,
   RefreshCw,
@@ -116,9 +117,17 @@ const ActivityLog = lazy(() =>
 const DeviceManager = lazy(() =>
   import("./usage/DeviceManager").then((m) => ({ default: m.DeviceManager })),
 );
-// The tray panel is its own window; the main window never needs its code.
+// The tray panel and top bar are their own windows; the main window never needs their code.
 const TrayPanel = lazy(() =>
   import("./tray/TrayPanel").then((m) => ({ default: m.TrayPanel })),
+);
+const TopBar = lazy(() =>
+  import("./topbar/TopBar").then((m) => ({ default: m.TopBar })),
+);
+const TopBarSettingsDialog = lazy(() =>
+  import("./topbar/TopBarSettingsDialog").then((m) => ({
+    default: m.TopBarSettingsDialog,
+  })),
 );
 const ConfigGuideDialog = lazy(() =>
   import("./components/ConfigGuideDialog").then((m) => ({
@@ -417,8 +426,59 @@ function App() {
   const [guideOpen, setGuideOpen] = useState(false);
   const [repairOpen, setRepairOpen] = useState(false);
   const [pricingOpen, setPricingOpen] = useState(false);
+  const [topBarSettingsOpen, setTopBarSettingsOpen] = useState(false);
+  const [topBarEnabled, setTopBarEnabled] = useState(false);
   const [updateTarget, setUpdateTarget] = useState<HTMLDivElement | null>(null);
   const [updateAvailable, setUpdateAvailable] = useState(false);
+
+  useEffect(() => {
+    if (IS_ANDROID) return;
+    let active = true;
+    void usageCall<unknown>("top_bar_config_get")
+      .then((raw) => {
+        if (!active || !raw || typeof raw !== "object") return;
+        const enabled = (raw as { enabled?: unknown }).enabled;
+        if (typeof enabled === "boolean") setTopBarEnabled(enabled);
+      })
+      .catch(() => {});
+
+    let unlistenOpen: (() => void) | null = null;
+    let unlistenChanged: (() => void) | null = null;
+    if (window.__TAURI_INTERNALS__) {
+      void import("@tauri-apps/api/event")
+        .then(async ({ listen }) => {
+          const fnOpen = await listen("open-top-bar-settings", () => {
+            if (active) setTopBarSettingsOpen(true);
+          });
+          const fnChanged = await listen<unknown>(
+            "top-bar-config-changed",
+            (event) => {
+              if (
+                !active ||
+                !event.payload ||
+                typeof event.payload !== "object"
+              )
+                return;
+              const enabled = (event.payload as { enabled?: unknown }).enabled;
+              if (typeof enabled === "boolean") setTopBarEnabled(enabled);
+            },
+          );
+          if (active) {
+            unlistenOpen = fnOpen;
+            unlistenChanged = fnChanged;
+          } else {
+            fnOpen();
+            fnChanged();
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+      unlistenOpen?.();
+      unlistenChanged?.();
+    };
+  }, []);
   const [page, setPage] = useState<Page>(() =>
     isMobilePlatform() ? "markets" : "overview",
   );
@@ -1123,6 +1183,23 @@ function App() {
           >
             <Wrench size={16} />
           </button>
+          {!IS_ANDROID && (
+            <button
+              className="sidebar-action"
+              aria-label="顶部用量信息栏设置"
+              title={
+                topBarEnabled
+                  ? "顶部用量信息栏（已启用）"
+                  : "顶部用量信息栏设置"
+              }
+              onClick={() => setTopBarSettingsOpen(true)}
+            >
+              <PanelTop size={16} />
+              {topBarEnabled && (
+                <span className="about-update-dot" aria-label="已启用" />
+              )}
+            </button>
+          )}
           <button
             className="sidebar-action"
             aria-label="关于观测台"
@@ -1232,6 +1309,14 @@ function App() {
               setRepairOpen(false);
               setGuideOpen(true);
             }}
+          />
+        </Suspense>
+      )}
+      {topBarSettingsOpen && (
+        <Suspense fallback={null}>
+          <TopBarSettingsDialog
+            close={() => setTopBarSettingsOpen(false)}
+            onConfigChange={(cfg) => setTopBarEnabled(cfg.enabled)}
           />
         </Suspense>
       )}
@@ -1432,17 +1517,25 @@ function App() {
     </div>
   );
 }
-const isTrayPanel =
-  new URLSearchParams(window.location.search).get("surface") === "tray";
+const surface = new URLSearchParams(window.location.search).get("surface");
+const isTrayPanel = surface === "tray";
+const isTopBar = surface === "top-bar";
 if (isTrayPanel) {
   document.documentElement.classList.add("tray-window");
   document.body.classList.add("tray-window");
+} else if (isTopBar) {
+  document.documentElement.classList.add("top-bar-window");
+  document.body.classList.add("top-bar-window");
 }
 createRoot(document.getElementById("observatory-root")!).render(
   <QueryClientProvider client={queryClient}>
     {isTrayPanel ? (
       <Suspense fallback={null}>
         <TrayPanel />
+      </Suspense>
+    ) : isTopBar ? (
+      <Suspense fallback={null}>
+        <TopBar />
       </Suspense>
     ) : (
       <App />

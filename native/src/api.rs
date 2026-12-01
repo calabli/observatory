@@ -146,6 +146,13 @@ impl UsageBackend {
     }
 
     pub fn today_summary(&self) -> Result<usage_stats::UsageSummary, AppError> {
+        self.today_summary_for_scope(false)
+    }
+
+    pub fn today_summary_for_scope(
+        &self,
+        multi_device: bool,
+    ) -> Result<usage_stats::UsageSummary, AppError> {
         if self.db.get_setting("usage_initial_import_error")?.is_some() {
             return Err(AppError::Message("历史用量导入未完成".into()));
         }
@@ -155,13 +162,26 @@ impl UsageBackend {
             .and_hms_opt(0, 0, 0)
             .and_then(|time| chrono::Local.from_local_datetime(&time).earliest())
             .ok_or_else(|| AppError::Message("无法确定今日开始时间".into()))?;
-        self.db.get_usage_summary(
+        let use_multi = multi_device
+            && self
+                .db
+                .with_read_connection(lan_usage::projection::has_peer_snapshots)?;
+        let target_db = Self::query_database(&self.db, use_multi)?;
+        target_db.get_usage_summary(
             Some(midnight.timestamp()),
             Some(now.timestamp()),
             None,
             None,
             None,
         )
+    }
+
+    pub fn top_bar_config_json(&self) -> Result<Option<String>, AppError> {
+        self.db.get_setting("top_bar_config_v1")
+    }
+
+    pub fn save_top_bar_config_json(&self, raw: &str) -> Result<(), AppError> {
+        self.db.set_setting_quietly("top_bar_config_v1", raw)
     }
     pub fn open() -> Result<Self, AppError> {
         let home = crate::config::get_app_config_dir();
@@ -845,6 +865,10 @@ impl UsageBackend {
                     if let Some(hit) = cached_result(&key) {
                         return Ok(hit);
                     }
+                    let include_speed = args
+                        .get("includeSpeed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     // The three aggregates are collected into the same read snapshot, so a background scan cannot slip in between them and make the numbers inconsistent.
                     let value = db.with_read_connection(|conn| {
                         let summary =
@@ -853,7 +877,16 @@ impl UsageBackend {
                             Database::usage_summary_by_app_on_conn(conn, start, end, None, None)?;
                         let trends =
                             Database::daily_trends_impl(conn, start, end, None, None, None, false)?;
-                        Ok::<_, AppError>(json!({"summary":summary,"byApp":by_app,"trends":trends}))
+                        if include_speed {
+                            let speed = Database::usage_speed_on_conn(conn, start, end)?;
+                            Ok::<_, AppError>(
+                                json!({"summary":summary,"byApp":by_app,"trends":trends,"speed":speed}),
+                            )
+                        } else {
+                            Ok::<_, AppError>(
+                                json!({"summary":summary,"byApp":by_app,"trends":trends}),
+                            )
+                        }
                     })?;
                     store_result(key, &value);
                     Ok(value)
@@ -1002,6 +1035,32 @@ impl UsageBackend {
                 to_json(snapshot)
             }
             "status" => self.call_blocking(move |db| Self::status_impl(db)).await,
+            "top_bar_config_get" => {
+                self.call_blocking(move |db| {
+                    let raw = db.get_setting("top_bar_config_v1")?;
+                    let parsed = raw
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .filter(Value::is_object)
+                        .unwrap_or(Value::Null);
+                    Ok(parsed)
+                })
+                .await
+            }
+            "top_bar_config_save" => {
+                if !args.is_object() {
+                    return Err(AppError::InvalidInput(
+                        "Top bar config must be a JSON object".into(),
+                    ));
+                }
+                let encoded = serde_json::to_string(&args)
+                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                let saved = args.clone();
+                self.call_blocking(move |db| {
+                    db.set_setting_quietly("top_bar_config_v1", &encoded)?;
+                    Ok(saved)
+                })
+                .await
+            }
             "preferences_save" => {
                 let interval = args
                     .get("refreshInterval")
@@ -1904,5 +1963,21 @@ mod tests {
             result_key_at(&db, 1, "tray_dashboard", &week_args, noon),
             "open-ended multi-day query stays cached across hours of the same day"
         );
+    }
+
+    #[test]
+    fn saving_top_bar_config_quietly_leaves_data_epoch_unchanged() {
+        let db = Database::memory().unwrap();
+        let before = db.data_epoch();
+        db.set_setting_quietly("top_bar_config_v1", r#"{"enabled":true,"mode":"notch"}"#)
+            .unwrap();
+        assert_eq!(
+            db.data_epoch(),
+            before,
+            "saving top bar UI preferences must not advance data_epoch"
+        );
+        let stored = db.get_setting("top_bar_config_v1").unwrap().unwrap();
+        let parsed: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(parsed["mode"], "notch");
     }
 }

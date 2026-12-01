@@ -149,6 +149,16 @@ pub struct ProviderStats {
     pub est_first_token_median_ms: Option<u64>,
 }
 
+/// Overall output-speed numerator/denominator across detail logs in a time range.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSpeedSummary {
+    pub speed_output_tokens: u64,
+    pub speed_generation_ms: u64,
+    pub est_speed_output_tokens: u64,
+    pub est_speed_duration_ms: u64,
+}
+
 /// The threshold for counting the speed: a request whose output is below this number (a tool call for example) does not count as speed, otherwise 15 tokens in 0.1 seconds produce an absurd number.
 pub const SPEED_MIN_OUTPUT_TOKENS: i64 = 100;
 
@@ -1185,6 +1195,49 @@ impl Database {
             false,
         )
     }
+    pub(crate) fn usage_speed_on_conn(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+    ) -> Result<UsageSpeedSummary, AppError> {
+        let mut conditions = vec![effective_usage_log_filter_for_range(
+            conn, "l", start_date, end_date,
+        )?];
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(start) = start_date {
+            conditions.push("l.created_at >= ?".to_string());
+            params_vec.push(Box::new(start));
+        }
+        if let Some(end) = end_date {
+            conditions.push("l.created_at <= ?".to_string());
+            params_vec.push(Box::new(end));
+        }
+        let where_clause = format!("WHERE {}", conditions.join(" AND "));
+        let exact_cond = speed_eligible_sql("l");
+        let est_cond = speed_estimate_eligible_sql("l");
+        let sql = format!(
+            "SELECT
+                COALESCE(SUM(CASE WHEN {exact_cond} THEN l.output_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {exact_cond} THEN l.latency_ms - l.first_token_ms ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {est_cond} THEN l.output_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {est_cond} THEN l.latency_ms ELSE 0 END), 0)
+             FROM proxy_request_logs l
+             {where_clause}"
+        );
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            params_vec.iter().map(|p| p.as_ref()).collect();
+        let (exact_tok, exact_ms, est_tok, est_ms): (i64, i64, i64, i64) =
+            conn.query_row(&sql, params_refs.as_slice(), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        Ok(UsageSpeedSummary {
+            speed_output_tokens: exact_tok.max(0) as u64,
+            speed_generation_ms: exact_ms.max(0) as u64,
+            est_speed_output_tokens: est_tok.max(0) as u64,
+            est_speed_duration_ms: est_ms.max(0) as u64,
+        })
+    }
+
     pub(crate) fn usage_summary_impl(
         conn: &Connection,
         start_date: Option<i64>,
@@ -8061,6 +8114,31 @@ mod tests {
             "expected 2026-12-01 00:00 bucket, got {}",
             trends[0].date
         );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_speed_on_conn_separates_exact_and_estimated_speed() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = local_ts(2026, 12, 1, 12, 0, 0);
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, first_token_ms, status_code, created_at, data_source
+                 ) VALUES
+                    ('p1', 'anthropic', 'claude', 'claude-sonnet-4-6', 100, 400, 0, 0, '0.01', 5000, 1000, 200, ?1, 'proxy'),
+                    ('s1', 'openai', 'codex', 'gpt-5', 100, 500, 0, 0, '0.01', 10000, NULL, 200, ?1, 'codex_session')",
+                params![now],
+            )?;
+            let speed = Database::usage_speed_on_conn(&conn, Some(now - 60), Some(now + 60))?;
+            assert_eq!(speed.speed_output_tokens, 400);
+            assert_eq!(speed.speed_generation_ms, 4000);
+            assert_eq!(speed.est_speed_output_tokens, 500);
+            assert_eq!(speed.est_speed_duration_ms, 10000);
+        }
         Ok(())
     }
 }
