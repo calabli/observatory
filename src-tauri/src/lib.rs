@@ -558,6 +558,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 tray_dark = dark;
             }
         }
+        let changes_seen = usage_change_count();
         let (menubar_text, multi_device) = handle
             .state::<top_bar::TopBarState>()
             .0
@@ -571,7 +572,9 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
             .as_ref()
             .map(|b| (b.today_cache_key(), menubar_text, multi_device));
         if ready && cache_key == last_summary_key {
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            // New usage wakes this at once (the menu bar text follows within a
+            // second); the timeout still catches the date rolling over.
+            wait_for_usage_change(changes_seen, std::time::Duration::from_secs(30));
             continue;
         }
         match backend.as_ref().map(|backend| backend.today_summary()) {
@@ -651,6 +654,28 @@ async fn usage_call(
 /// atomic load, so checking every second costs nothing; bursts of writes (a
 /// sync round) produce at most one event per second.
 #[cfg(desktop)]
+static USAGE_SIGNAL: (std::sync::Mutex<u64>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// How many usage changes have been announced; pass it to [`wait_for_usage_change`].
+#[cfg(desktop)]
+fn usage_change_count() -> u64 {
+    USAGE_SIGNAL.0.lock().map(|count| *count).unwrap_or(0)
+}
+
+/// Sleeps until a change after `seen` is announced or `timeout` passes. Reading
+/// `seen` before checking the data means a change in between is never missed.
+#[cfg(desktop)]
+fn wait_for_usage_change(seen: u64, timeout: std::time::Duration) {
+    let (lock, signal) = &USAGE_SIGNAL;
+    let Ok(guard) = lock.lock() else {
+        std::thread::sleep(timeout);
+        return;
+    };
+    let _ = signal.wait_timeout_while(guard, timeout, |count| *count == seen);
+}
+
+#[cfg(desktop)]
 fn watch_usage_data(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut last: Option<u64> = None;
@@ -661,6 +686,11 @@ fn watch_usage_data(app: tauri::AppHandle) {
             };
             let epoch = backend.data_epoch();
             if last.is_some_and(|seen| seen != epoch) {
+                let (lock, signal) = &USAGE_SIGNAL;
+                if let Ok(mut count) = lock.lock() {
+                    *count = count.wrapping_add(1);
+                }
+                signal.notify_all();
                 let _ = app.emit("usage-data-changed", ());
             }
             last = Some(epoch);

@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
+import { scanRevisionInterval } from "../native/usageEvents";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarClock,
@@ -177,8 +178,7 @@ function SubscriptionWorkspaceImpl() {
       usageCall<{ revision: number; epoch: number }>("scan_revision"),
     // Stop polling while the window is hidden/minimized: this is the only
     // resident background poll in the whole project.
-    refetchInterval: () =>
-      document.visibilityState === "visible" ? 2000 : false,
+    refetchInterval: scanRevisionInterval,
     retry: false,
   });
   // Every background scan increments revision (even when there is no new

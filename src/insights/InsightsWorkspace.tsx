@@ -3,6 +3,7 @@ import {
   type NativeStatus,
   type SourceStatus,
 } from "../usage/types";
+import { scanRevisionInterval } from "../native/usageEvents";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -99,8 +100,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
     queryKey: ["usage", "scan-revision"],
     queryFn: () =>
       usageCall<{ revision: number; epoch: number }>("scan_revision"),
-    refetchInterval: () =>
-      document.visibilityState === "visible" ? 2000 : false,
+    refetchInterval: scanRevisionInterval,
     retry: false,
   });
   const [dayKey, syncDayKey] = useLocalDayKey();

@@ -1,4 +1,5 @@
 import { MultiDeviceScanCoordinator, type ScanBatch } from "./multiDeviceScan";
+import { scanRevisionInterval } from "../native/usageEvents";
 import {
   bounds,
   dateInput,
@@ -189,8 +190,7 @@ function UsageWorkspaceImpl({
     queryFn: () =>
       usageCall<{ revision: number; epoch: number }>("scan_revision"),
     enabled: !!status.data,
-    refetchInterval: () =>
-      document.visibilityState === "visible" ? 2000 : false,
+    refetchInterval: scanRevisionInterval,
     retry: false,
   });
   // The invalidation gate uses epoch (it changes only on any local row-level

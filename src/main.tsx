@@ -7,6 +7,7 @@ import React, {
   useState,
   type ReactNode,
 } from "react";
+import { UsageDataEvents } from "./native/usageEvents";
 import { createRoot } from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -1529,6 +1530,7 @@ if (isTrayPanel) {
 }
 createRoot(document.getElementById("observatory-root")!).render(
   <QueryClientProvider client={queryClient}>
+    <UsageDataEvents />
     {isTrayPanel ? (
       <Suspense fallback={null}>
         <TrayPanel />

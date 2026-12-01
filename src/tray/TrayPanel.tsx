@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { USAGE_PUSHED } from "../native/usageEvents";
 import { waveColor } from "../theme/wave";
 import { useQuery } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
@@ -98,7 +99,8 @@ export function TrayPanel() {
         ...(peer ? { deviceId: peer.deviceId } : {}),
       }),
     enabled: visible && !!status.data && !!lan.data && selectedAvailable,
-    refetchInterval: visible ? 30000 : false,
+    // New data arrives by the shell's change signal; this poll is a fallback.
+    refetchInterval: visible ? (USAGE_PUSHED ? 120_000 : 30000) : false,
     refetchOnWindowFocus: true,
     retry: false,
   });
