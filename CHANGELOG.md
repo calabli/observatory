@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.38] - 2026-12-01
+
+- Top bar updates instantly: the desktop app now tells the bar as soon as new usage is recorded, so figures and the latest request refresh within about a second instead of on the next poll. Regular polling remains only as a fallback (every minute, every two minutes while auto-hidden), which also means less background work.
+- Top bar details: the tool cost panel shows each tool's request and token counts, and a total line for cost, requests and tokens.
+- Internal: the top bar component is split into a data hook, shared metric pieces, the details panel and one view per mode, so the three modes keep the same metrics and order.
+
 ## [0.1.37] - 2026-12-01
 
 - Top bar quotas: the quota figure (and every figure in the cycle range) no longer blanks to "—" every 30 seconds. A cycle tied to one app now limits the cost breakdown, speed and latest request to that app as well, and an open bar reloads quotas as soon as cycles are saved.
