@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.34] - 2026-12-01
+
+- Top bar on Windows: turning the bar on from the settings or the tray menu no longer hangs; the bar window is now created on a background thread (Windows deadlocks when a window is created inside a synchronous command or an event handler).
+- Top bar notch mode: the gap for the camera notch stays centred whatever each side shows, with a small margin, so figures are no longer hidden behind the notch.
+- Top bar position: new setups default to just below the menu bar, since docking at the screen top covers the system menu bar (fully in strip mode); the settings now say so. Saved settings are unchanged.
+
 ## [0.1.33] - 2026-12-01
 
 - Windows & cross-platform effort backfill: normalized `ScanMemo` file-path keys via `Path::components` so mixed `/` and `\` separators map consistently to `fs::read_dir` paths on Windows, fixing the `codex_effort_scan_memo_retains_unchanged_files_across_thread_filters` check that blocked `v0.1.31` / `v0.1.32`.
