@@ -191,8 +191,8 @@ impl UsageBackend {
                 Database::usage_summary_impl(conn, Some(now - 3600), Some(now), app, None, None, false)?;
             let latest = conn
                 .query_row(
-                    "SELECT app_type, model, created_at FROM proxy_request_logs ORDER BY created_at DESC LIMIT 1",
-                    [],
+                    "SELECT app_type, model, created_at FROM proxy_request_logs WHERE created_at <= ?1 ORDER BY created_at DESC LIMIT 1",
+                    [now],
                     |r| {
                         Ok(json!({
                             "appType": r.get::<_, String>(0)?,
@@ -2019,8 +2019,9 @@ mod tests {
             .execute(
                 "INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model, input_tokens, output_tokens, total_cost_usd, latency_ms, status_code, created_at, data_source)
                  VALUES ('old', 'p', 'codex', 'gpt-5', 1, 1, '5', 1, 200, ?1, 'proxy'),
-                        ('new', 'p', 'claude', 'claude-opus-4-7', 1, 1, '2', 1, 200, ?2, 'proxy')",
-                rusqlite::params![now - 7200, now - 60],
+                        ('new', 'p', 'claude', 'claude-opus-4-7', 1, 1, '2', 1, 200, ?2, 'proxy'),
+                        ('future', 'p', 'codex', 'gpt-5', 1, 1, '9', 1, 200, ?3, 'proxy')",
+                rusqlite::params![now - 7200, now - 60, now + 3600],
             )
             .unwrap();
         let live = UsageBackend::live_usage(&db, None).unwrap();

@@ -175,6 +175,26 @@ impl TopBarConfig {
             .map(Self::sanitized)
             .unwrap_or_default()
     }
+
+    #[cfg(desktop)]
+    pub fn apply_patch(
+        &mut self,
+        mut patch: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        let mut config = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
+        let fields = config.as_object_mut().ok_or("无效的信息栏设置")?;
+        if let Some(modules) = patch.remove("modules") {
+            let modules = modules.as_object().ok_or("无效的信息栏模块设置")?;
+            let current = fields
+                .get_mut("modules")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or("无效的信息栏模块设置")?;
+            current.extend(modules.clone());
+        }
+        fields.extend(patch);
+        *self = serde_json::from_value(config).map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -266,7 +286,7 @@ pub struct TopBarRuntime {
     pub config: TopBarConfig,
     pub windows: HashMap<String, WindowGeometry>,
     pub active_monitor_idx: Option<usize>,
-    pub monitor_signature: Vec<String>,
+    monitor_signature: Vec<ResolvedMonitor>,
 }
 
 #[cfg(desktop)]
@@ -427,7 +447,7 @@ pub fn compute_top_bar_rect(
 }
 
 #[cfg(desktop)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct ResolvedMonitor {
     info: TopBarMonitorInfo,
     monitor_x: i32,
@@ -1052,7 +1072,6 @@ pub fn apply_window_layout(app: &tauri::AppHandle) {
     }
 
     let monitors: Vec<TopBarMonitorInfo> = resolved.iter().map(|m| m.info.clone()).collect();
-    let signature: Vec<String> = monitors.iter().map(|m| m.id.clone()).collect();
     let cursor_idx = if config.display_mode == "active" {
         monitor_index_at_cursor(app, &resolved)
     } else {
@@ -1067,7 +1086,7 @@ pub fn apply_window_layout(app: &tauri::AppHandle) {
         if let Some(idx) = cursor_idx {
             guard.active_monitor_idx = Some(idx);
         }
-        guard.monitor_signature = signature;
+        guard.monitor_signature.clone_from(&resolved);
         guard.active_monitor_idx
     };
 
@@ -1261,8 +1280,7 @@ pub fn start_display_watcher(app: tauri::AppHandle) {
             let mut topology_changed = false;
             if check_topology {
                 cached = resolve_monitors(&app);
-                let sig: Vec<String> = cached.iter().map(|m| m.info.id.clone()).collect();
-                topology_changed = !sig.is_empty() && sig != prev_sig;
+                topology_changed = !cached.is_empty() && cached != prev_sig;
             }
             let cursor_changed = check_cursor && {
                 let cur = monitor_index_at_cursor(&app, &cached);
@@ -1315,6 +1333,61 @@ mod tests {
                 menu_bar_height: 25.0,
             },
         ]
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn monitor_geometry_changes_without_a_new_display_id() {
+        let monitor = ResolvedMonitor {
+            info: sample_monitors().remove(0),
+            monitor_x: 0,
+            monitor_y: 0,
+            monitor_w: 3024,
+            monitor_h: 1964,
+            #[cfg(not(target_os = "macos"))]
+            work_x: 0,
+            #[cfg(not(target_os = "macos"))]
+            work_y: 0,
+            #[cfg(not(target_os = "macos"))]
+            work_w: 3024,
+            #[cfg(not(target_os = "macos"))]
+            work_h: 1964,
+            #[cfg(target_os = "macos")]
+            cocoa_frame: (0.0, 0.0, 1512.0, 982.0),
+            #[cfg(target_os = "macos")]
+            cocoa_visible: (0.0, 0.0, 1512.0, 945.0),
+        };
+        let mut moved = monitor.clone();
+        #[cfg(target_os = "macos")]
+        {
+            moved.cocoa_visible.3 = 982.0;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            moved.work_y = 50;
+            moved.work_h -= 50;
+        }
+        assert_eq!(monitor.info.id, moved.info.id);
+        assert_ne!(monitor, moved);
+
+        let mut scaled = monitor.clone();
+        scaled.info.scale_factor = 1.5;
+        assert_ne!(monitor, scaled);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn config_edits_preserve_other_windows_changes() {
+        let mut cfg = TopBarConfig::default();
+        let mut edit = |value: serde_json::Value| {
+            cfg.apply_patch(value.as_object().unwrap().clone()).unwrap();
+        };
+        edit(serde_json::json!({"enabled": true, "range": "7d", "modules": {"cost": false}}));
+        edit(serde_json::json!({"range": "30d", "modules": {"quota": true}}));
+        assert!(cfg.enabled);
+        assert_eq!(cfg.range, "30d");
+        assert!(!cfg.modules.cost);
+        assert!(cfg.modules.quota);
     }
 
     #[test]

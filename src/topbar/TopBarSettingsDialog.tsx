@@ -18,6 +18,7 @@ import {
 import {
   getTopBarDisplayInfo,
   loadTopBarConfig,
+  hasPendingTopBarConfigSave,
   saveAndSyncTopBarConfig,
 } from "./topBarBridge";
 import "./topBar.css";
@@ -95,7 +96,7 @@ const MODULE_OPTIONS: {
   {
     key: "live",
     label: "实时状态",
-    desc: "最近一次请求的工具、模型与时间，2 分钟内显示为进行中",
+    desc: "最近一次请求的工具、模型与时间，2 分钟内高亮显示",
   },
   {
     key: "menubarText",
@@ -148,7 +149,7 @@ export function TopBarSettingsDialog({
           const fnConfig = await listen<unknown>(
             "top-bar-config-changed",
             (event) => {
-              if (!active) return;
+              if (!active || hasPendingTopBarConfigSave()) return;
               const next = normalizeTopBarConfig(event.payload);
               configRef.current = next;
               setConfig(next);
@@ -183,13 +184,22 @@ export function TopBarSettingsDialog({
   const commit = useCallback(
     (updater: (prev: TopBarConfig) => TopBarConfig) => {
       setError(null);
-      const next = normalizeTopBarConfig(updater(configRef.current));
+      const previous = configRef.current;
+      const next = normalizeTopBarConfig(updater(previous));
       configRef.current = next;
       setConfig(next);
       onConfigChangeRef.current?.(next);
-      void saveAndSyncTopBarConfig(next).catch((err) => {
-        setError(err instanceof Error ? err.message : String(err));
-      });
+      void saveAndSyncTopBarConfig(next, previous)
+        .then((saved) => {
+          if (configRef.current !== next) return;
+          configRef.current = saved;
+          setConfig(saved);
+          onConfigChangeRef.current?.(saved);
+        })
+        .catch((err) => {
+          if (configRef.current === next)
+            setError(err instanceof Error ? err.message : String(err));
+        });
     },
     [],
   );

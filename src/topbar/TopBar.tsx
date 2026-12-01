@@ -52,6 +52,7 @@ import {
 import {
   getTopBarDisplayInfo,
   loadTopBarConfig,
+  hasPendingTopBarConfigSave,
   resizeTopBarWindow,
   runTopBarAction,
   saveAndSyncTopBarConfig,
@@ -295,7 +296,7 @@ export function TopBar() {
           const fnConfig = await listen<unknown>(
             "top-bar-config-changed",
             (event) => {
-              if (!active) return;
+              if (!active || hasPendingTopBarConfigSave()) return;
               const next = normalizeTopBarConfig(event.payload);
               const prev = configRef.current;
               configRef.current = next;
@@ -397,9 +398,24 @@ export function TopBar() {
   }, [cyclesQuery.data]);
 
   const cycleWindow = useMemo(() => {
-    void dayKey;
-    return computeCycleWindow(activePlan, new Date(), 0);
-  }, [activePlan, dayKey]);
+    return computeCycleWindow(activePlan, new Date(nowMs), 0);
+  }, [activePlan, nowMs]);
+  const cycleEndMs = cycleWindow.end.getTime();
+
+  useEffect(() => {
+    if (visible && config.enabled) setNowMs(Date.now());
+  }, [visible, config.enabled, hiddenNow, dayKey]);
+
+  useEffect(() => {
+    if (!visible || !config.enabled) return;
+    const refreshMs = hiddenNow ? 60_000 : 30_000;
+    const delay =
+      activePlan.type === "rolling"
+        ? refreshMs
+        : Math.min(refreshMs, Math.max(0, cycleEndMs - Date.now()));
+    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [visible, config.enabled, hiddenNow, activePlan.type, cycleEndMs, nowMs]);
 
   const queryBounds = useMemo(() => {
     void dayKey;
@@ -426,7 +442,7 @@ export function TopBar() {
       dayKey,
       needSpeed,
       needLive,
-      config.range === "cycle" ? cycleWindow.startDate : 0,
+      queryBounds,
     ],
     queryFn: () =>
       usageCall<TopBarData>("tray_dashboard", {
@@ -449,6 +465,7 @@ export function TopBar() {
       activePlan.id,
       activePlan.appType,
       cycleWindow.startDate,
+      cycleWindow.endDate,
       dayKey,
     ],
     queryFn: () =>
@@ -547,14 +564,11 @@ export function TopBar() {
     ? Math.max(0, Math.floor(nowMs / 1000) - latest.createdAt)
     : null;
   const liveActive = latestAgo !== null && latestAgo < LIVE_ACTIVE_SECONDS;
-  const resetMs = cycleWindow.endDate * 1000 - nowMs;
-
-  useEffect(() => {
-    if (!visible || !config.enabled || hiddenNow) return;
-    setNowMs(Date.now());
-    const t = window.setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => window.clearInterval(t);
-  }, [visible, config.enabled, hiddenNow, stats.dataUpdatedAt]);
+  const resetMs = cycleEndMs - nowMs;
+  const rollingLabel =
+    activePlan.type === "rolling"
+      ? `滚动 ${activePlan.rollingHours} 小时`
+      : null;
 
   const enabledPeerCount =
     lan.data?.devices.filter((d) => d.enabled).length ?? 0;
@@ -566,10 +580,17 @@ export function TopBar() {
   );
 
   const updateConfig = useCallback((patch: Partial<TopBarConfig>) => {
-    const next = normalizeTopBarConfig({ ...configRef.current, ...patch });
+    const previous = configRef.current;
+    const next = normalizeTopBarConfig({ ...previous, ...patch });
     configRef.current = next;
     setConfig(next);
-    void saveAndSyncTopBarConfig(next).catch(() => {});
+    void saveAndSyncTopBarConfig(next, previous)
+      .then((saved) => {
+        if (configRef.current !== next) return;
+        configRef.current = saved;
+        setConfig(saved);
+      })
+      .catch(() => {});
   }, []);
 
   const handleManualSync = useCallback(async () => {
@@ -821,10 +842,7 @@ export function TopBar() {
         <span className="tb-live-pip" />
         {sourceName(latest.appType)}
         {withModel && latest.model ? ` · ${shortModelName(latest.model)}` : ""}
-        <span className="tb-muted">
-          {" "}
-          {liveActive ? "进行中" : formatAgo(latestAgo ?? 0)}
-        </span>
+        <span className="tb-muted"> {formatAgo(latestAgo ?? 0)}</span>
       </span>
     ) : null;
 
@@ -1007,9 +1025,8 @@ export function TopBar() {
             <div className="tb-quota-head">
               <span className="tb-muted">{activePlan.name}</span>
               <span className="tb-num">
-                {cyclePace.hasQuota
-                  ? `${quotaPct}% · ${formatCountdown(resetMs)}后重置`
-                  : `剩 ${formatCountdown(resetMs)}`}
+                {cyclePace.hasQuota && `${quotaPct}% · `}
+                {rollingLabel ?? `距重置 ${formatCountdown(resetMs)}`}
               </span>
             </div>
             {cyclePace.hasQuota && (
@@ -1305,8 +1322,11 @@ export function TopBar() {
                     />
                   </span>
                   <span>{quotaPct}%</span>
-                  <span className="tb-muted" title="距离周期重置">
-                    {formatShortCountdown(resetMs)}
+                  <span
+                    className="tb-muted"
+                    title={rollingLabel ?? "距离周期重置"}
+                  >
+                    {rollingLabel ?? formatShortCountdown(resetMs)}
                   </span>
                 </span>
               )}
@@ -1456,8 +1476,11 @@ export function TopBar() {
                     />
                   </span>
                   <span>{quotaPct}%</span>
-                  <span className="tb-muted" title="距离周期重置">
-                    {formatShortCountdown(resetMs)}
+                  <span
+                    className="tb-muted"
+                    title={rollingLabel ?? "距离周期重置"}
+                  >
+                    {rollingLabel ?? formatShortCountdown(resetMs)}
                   </span>
                 </span>
               </>

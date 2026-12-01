@@ -304,48 +304,60 @@ fn refresh_macos_menubar_title(app: &tauri::AppHandle) {
 }
 
 #[cfg(desktop)]
-fn persist_top_bar_config_async(app: &tauri::AppHandle, config: top_bar::TopBarConfig) {
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let Ok(encoded) = serde_json::to_string(&config) else {
-            return;
-        };
-        if let Ok(backend) = backend(&handle.state::<BackendState>()).await {
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                backend.save_top_bar_config_json(&encoded)
-            })
-            .await;
-        }
-    });
-}
+static TOP_BAR_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(desktop)]
-#[tauri::command]
-fn top_bar_sync(app: tauri::AppHandle, config: top_bar::TopBarConfig) -> Result<(), String> {
-    let sanitized = config.sanitized();
+async fn update_top_bar_config(
+    app: &tauri::AppHandle,
+    edit: impl FnOnce(&mut top_bar::TopBarConfig) -> Result<(), String> + Send + 'static,
+) -> Result<top_bar::TopBarConfig, String> {
+    let _save = TOP_BAR_CONFIG_LOCK.lock().await;
+    let engine = backend(&app.state::<BackendState>()).await?;
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let raw = engine.top_bar_config_json().map_err(|e| e.to_string())?;
+        let mut config = top_bar::TopBarConfig::from_json_str(raw.as_deref());
+        edit(&mut config)?;
+        let config = config.sanitized();
+        let encoded = serde_json::to_string(&config).map_err(|e| e.to_string())?;
+        engine
+            .save_top_bar_config_json(&encoded)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(config)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     {
         let state = app.state::<top_bar::TopBarState>();
         let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-        if guard.config.mode != sanitized.mode {
-            let default_h = top_bar::default_height_for_mode(&sanitized.mode);
+        if guard.config.mode != saved.mode || guard.config.enabled != saved.enabled {
+            let default_h = top_bar::default_height_for_mode(&saved.mode);
             for geom in guard.windows.values_mut() {
                 geom.expanded = false;
                 geom.content_height = default_h;
             }
         }
-        guard.config = sanitized.clone();
+        guard.config = saved.clone();
     }
-    update_top_bar_toggle_label(&app, sanitized.enabled);
-    top_bar::schedule_window_layout(&app);
+    update_top_bar_toggle_label(app, saved.enabled);
+    top_bar::schedule_window_layout(app);
     #[cfg(target_os = "macos")]
-    refresh_macos_menubar_title(&app);
-    top_bar::emit_config(&app, &sanitized);
-    Ok(())
+    refresh_macos_menubar_title(app);
+    top_bar::emit_config(app, &saved);
+    Ok(saved)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn top_bar_sync(
+    app: tauri::AppHandle,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> Result<top_bar::TopBarConfig, String> {
+    update_top_bar_config(&app, |config| config.apply_patch(patch)).await
 }
 
 #[cfg(mobile)]
 #[tauri::command]
-fn top_bar_sync(_config: top_bar::TopBarConfig) -> Result<(), String> {
+fn top_bar_sync(_patch: serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
@@ -409,7 +421,7 @@ fn top_bar_display_info() -> top_bar::TopBarDisplayInfo {
 
 #[cfg(desktop)]
 #[tauri::command]
-fn top_bar_action(
+async fn top_bar_action(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     action: &str,
@@ -427,19 +439,11 @@ fn top_bar_action(
             let _ = app.emit("open-top-bar-settings", ());
         }
         "hide" => {
-            let updated = {
-                let state = app.state::<top_bar::TopBarState>();
-                let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-                guard.config.enabled = false;
-                for geom in guard.windows.values_mut() {
-                    geom.expanded = false;
-                }
-                guard.config.clone()
-            };
-            update_top_bar_toggle_label(&app, false);
-            top_bar::schedule_window_layout(&app);
-            top_bar::emit_config(&app, &updated);
-            persist_top_bar_config_async(&app, updated);
+            update_top_bar_config(&app, |config| {
+                config.enabled = false;
+                Ok(())
+            })
+            .await?;
         }
         _ => return Err("未知操作".into()),
     }
@@ -504,21 +508,17 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_window(app),
             "top-bar-toggle" => {
-                let updated = {
-                    let state = app.state::<top_bar::TopBarState>();
-                    let Ok(mut guard) = state.0.lock() else {
-                        return;
-                    };
-                    guard.config.enabled = !guard.config.enabled;
-                    for geom in guard.windows.values_mut() {
-                        geom.expanded = false;
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = update_top_bar_config(&app, |config| {
+                        config.enabled = !config.enabled;
+                        Ok(())
+                    })
+                    .await
+                    {
+                        eprintln!("保存顶部信息栏设置失败: {error}");
                     }
-                    guard.config.clone()
-                };
-                update_top_bar_toggle_label(app, updated.enabled);
-                top_bar::schedule_window_layout(app);
-                top_bar::emit_config(app, &updated);
-                persist_top_bar_config_async(app, updated);
+                });
             }
             "top-bar-settings" => {
                 show_window(app);
@@ -699,6 +699,7 @@ pub fn run() {
                 Ok(engine) => {
                     #[cfg(desktop)]
                     {
+                        let _load = TOP_BAR_CONFIG_LOCK.lock().await;
                         let cfg = tauri::async_runtime::spawn_blocking(move || {
                             let raw = engine.top_bar_config_json().ok().flatten();
                             top_bar::TopBarConfig::from_json_str(raw.as_deref())

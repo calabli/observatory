@@ -501,5 +501,114 @@ test("The top bar shows the hourly spend and what ran last", async ({
   const live = bar.locator(".tb-live-text");
   await expect(live).toHaveClass(/is-active/);
   await expect(live).toContainText("opus-4-7");
-  await expect(live).toContainText("进行中");
+  await expect(live).toContainText("刚刚");
+});
+
+test("The top bar switches quota cycles at an intraday reset", async ({
+  page,
+}) => {
+  const reset = await page.evaluate(() => new Date(2026, 11, 1, 12).getTime());
+  await page.clock.install({ time: new Date(reset - 5000) });
+  const cutoffs: number[] = [];
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: {
+          result: { enabled: true, mode: "floating", range: "cycle" },
+        },
+      });
+    } else if (op === "usage_cycles_get") {
+      await route.fulfill({
+        json: {
+          result: [
+            { id: "monthly", type: "monthly", monthDay: 1, time: "12:00" },
+          ],
+        },
+      });
+    } else {
+      if (op === "tray_dashboard") cutoffs.push(args.endDate);
+      await route.fallback();
+    }
+  });
+  await page.goto("/?surface=top-bar");
+  await expect.poll(() => cutoffs.at(-1)).toBe(reset / 1000 - 1);
+  await page.clock.runFor(6000);
+  await expect.poll(() => cutoffs.at(-1)).toBeGreaterThan(reset / 1000);
+});
+
+test("The top bar saves quick range changes in order", async ({ page }) => {
+  let saved = { enabled: true, mode: "floating", range: "today" };
+  let finishFirst = () => {};
+  const firstSave = new Promise<void>((resolve) => {
+    finishFirst = resolve;
+  });
+  const saves: string[] = [];
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "top_bar_config_save") {
+      saves.push(args.range);
+      if (args.range === "7d") await firstSave;
+      saved = args;
+      await route.fulfill({ json: { result: saved } });
+    } else if (op === "top_bar_config_get") {
+      await route.fulfill({ json: { result: saved } });
+    } else {
+      await route.fallback();
+    }
+  });
+  try {
+    await page.goto("/?surface=top-bar");
+    const range = page.getByTitle("点击切换时间范围");
+    await expect(range).toHaveText("今日");
+    await range.click();
+    await expect.poll(() => saves).toEqual(["7d"]);
+    await range.click();
+    await expect(range).toHaveText("30天");
+    expect(saves).toEqual(["7d"]);
+    finishFirst();
+    await expect.poll(() => saved.range).toBe("30d");
+    await page.reload();
+    await expect(range).toHaveText("30天");
+  } finally {
+    finishFirst();
+  }
+});
+
+test("The top bar labels a rolling quota by its window length", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "top_bar_config_get") {
+      await route.fulfill({
+        json: {
+          result: { enabled: true, mode: "floating", modules: { quota: true } },
+        },
+      });
+    } else if (op === "usage_cycles_get") {
+      await route.fulfill({
+        json: {
+          result: [
+            {
+              id: "rolling",
+              type: "rolling",
+              rollingHours: 5,
+              quotaMetric: "cost",
+              quotaLimit: 10,
+            },
+          ],
+        },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.goto("/?surface=top-bar");
+  await expect(
+    page.locator(".tb-pill").getByTitle("滚动 5 小时"),
+  ).toBeVisible();
+  await expect(page.locator(".tb-pill").getByTitle("距离周期重置")).toHaveCount(
+    0,
+  );
 });

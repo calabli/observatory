@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.36] - 2026-12-01
+
+- Top bar: added hourly spend, a projected end-of-day cost for today's range, and the latest recorded tool and model with its activity time. Records dated in the future are excluded from recent activity.
+- Top bar quotas: fixed-cycle usage switches at the configured reset time. Rolling plans show their window length and update as time advances.
+- Top bar settings: rapid edits save in order, desktop windows save only the fields they edit, and changes to display scale or available work area reposition the bar.
+
 ## [0.1.35] - 2026-12-01
 
 - Top bar auto-hide: a new **自动隐藏** setting tucks the bar into a thin strip where it sits (in notch mode on a notched screen, a black area that disappears into the notch). Resting the pointer on the strip slides the bar out; it tucks away about a second after the pointer leaves, and waits for an open details panel to close first.
