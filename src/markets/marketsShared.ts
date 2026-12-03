@@ -176,7 +176,14 @@ export interface AthMarketCapInfo {
   note: string;
 }
 
-export type MarketFilter = "ALL" | "US" | "TW" | "CN" | "HK" | "GLOBAL";
+export type MarketFilter =
+  | "ALL"
+  | "US"
+  | "TW"
+  | "CN"
+  | "HK"
+  | "CRYPTO"
+  | "GLOBAL";
 
 export type ChartRange =
   | "1d"
@@ -216,6 +223,7 @@ export const MARKET_META: Record<string, { label: string; short: string }> = {
   TW: { label: "台股", short: "TW" },
   CN: { label: "A 股", short: "CN" },
   HK: { label: "港股", short: "HK" },
+  CRYPTO: { label: "虚拟货币", short: "CRYPTO" },
   GLOBAL: { label: "全球", short: "GL" },
 };
 
@@ -234,13 +242,20 @@ export const CURRENCY_SYM: Record<string, string> = {
   CHF: "CHF ",
 };
 
+function priceDecimalsFor(absVal: number): number {
+  if (absVal >= 1 || absVal === 0) return 2;
+  if (absVal >= 0.01) return 4;
+  if (absVal >= 0.0001) return 6;
+  return 8;
+}
+
 export function fmtPrice(
   v: number | null | undefined,
   currency?: string,
 ): string {
   if (v == null || !Number.isFinite(v)) return "—";
   const prefix = currency ? (CURRENCY_SYM[currency] ?? "") : "";
-  const decimals = v >= 1000 ? 2 : v >= 1 ? 2 : 4;
+  const decimals = priceDecimalsFor(Math.abs(v));
   return `${prefix}${v.toLocaleString("en-US", {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
@@ -250,11 +265,24 @@ export function fmtPrice(
 export function fmtSigned(v: number | null | undefined, suffix = ""): string {
   if (v == null || !Number.isFinite(v)) return "—";
   const sign = v > 0 ? "+" : "";
-  return `${sign}${v.toFixed(2)}${suffix}`;
+  const decimals = suffix === "" ? priceDecimalsFor(Math.abs(v)) : 2;
+  return `${sign}${v.toFixed(decimals)}${suffix}`;
+}
+
+export function fmtAxisPrice(v: number): string {
+  if (!Number.isFinite(v)) return "—";
+  const abs = Math.abs(v);
+  if (abs >= 100) return v.toFixed(1);
+  return v.toFixed(priceDecimalsFor(abs));
+}
+
+export function shortCryptoTicker(symbol: string): string {
+  return symbol.trim().replace(/-(USD|USDT|USDC)$/i, "");
 }
 
 export function fmtVolume(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v) || v <= 0) return "—";
+  if (v >= 1_000_000_000_000) return `${(v / 1_000_000_000_000).toFixed(2)}T`;
   if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`;
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
   if (v >= 10_000) return `${(v / 10_000).toFixed(1)}万`;
@@ -430,6 +458,8 @@ export function isEquitySymbol(symbol: string | null | undefined): boolean {
     upper.startsWith("^") ||
     upper.includes("=") ||
     upper.endsWith("-USD") ||
+    upper.endsWith("-USDT") ||
+    upper.endsWith("-USDC") ||
     CN_INDEX_SYMBOLS.has(upper)
   ) {
     return false;
@@ -752,6 +782,8 @@ export function benchmarkForMarket(market: string): {
       return { symbol: "^HSI", name: "恒生指数" };
     case "TW":
       return { symbol: "^TWII", name: "台湾加权" };
+    case "CRYPTO":
+      return { symbol: "BTC-USD", name: "比特币" };
     default:
       return { symbol: "^GSPC", name: "标普500" };
   }
@@ -761,7 +793,7 @@ export function trendTone(
   change: number | null | undefined,
   scheme: "cn" | "us",
 ): "up" | "down" | "flat" {
-  if (change == null || Math.abs(change) < 1e-6) return "flat";
+  if (change == null || Math.abs(change) < 1e-12) return "flat";
   const positive = change > 0;
   if (scheme === "cn") {
     return positive ? "up" : "down";
@@ -775,7 +807,7 @@ export function toneColor(tone: "up" | "down" | "flat"): string {
   return "var(--muted)";
 }
 
-export const MARKET_ORDER = ["US", "TW", "CN", "HK", "GLOBAL"];
+export const MARKET_ORDER = ["US", "TW", "CN", "HK", "CRYPTO", "GLOBAL"];
 
 export const GROUP_HEADER_H = 24;
 

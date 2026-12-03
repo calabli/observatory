@@ -21,6 +21,15 @@ const {
   removeCompanyFromPoolEdit,
   formatPoolLabel,
   isEquitySymbol,
+  fmtPrice,
+  fmtSigned,
+  fmtAxisPrice,
+  fmtVolume,
+  shortCryptoTicker,
+  trendTone,
+  benchmarkForMarket,
+  MARKET_META,
+  MARKET_ORDER,
   fmtFinancialValue,
   fmtFinancialPeriod,
   resolveCurrentMarketCap,
@@ -300,4 +309,60 @@ test("calcFloatingTooltipPos flips sides near right edge and clamps inside chart
     tipH: 130,
   });
   assert.ok(narrow.left >= 6 && narrow.left + 210 <= 314);
+});
+
+test("crypto formatting, precision, benchmark overlay, and non-equity detection work cleanly", () => {
+  assert.equal(isEquitySymbol("BTC-USD"), false);
+  assert.equal(isEquitySymbol("ETH-USDT"), false);
+  assert.equal(isEquitySymbol("SOL-USDC"), false);
+
+  assert.equal(fmtPrice(95420.5, "USD"), "$95,420.50");
+  assert.equal(fmtPrice(0.1842, "USD"), "$0.1842");
+  assert.equal(fmtPrice(0.000145, "USD"), "$0.000145");
+  assert.equal(fmtPrice(0.0000132, "USD"), "$0.00001320");
+
+  // Percentages keep 2 decimals; price deltas adapt for sub-dollar / sub-cent coins
+  assert.equal(fmtSigned(2.345, "%"), "+2.35%");
+  assert.equal(fmtSigned(-0.004, "%"), "-0.00%");
+  assert.equal(fmtSigned(0.0000012), "+0.00000120");
+  assert.equal(fmtSigned(-0.0425), "-0.0425");
+
+  assert.equal(fmtAxisPrice(95420.5), "95420.5");
+  assert.equal(fmtAxisPrice(0.1842), "0.1842");
+  assert.equal(fmtAxisPrice(0.0000132), "0.00001320");
+
+  assert.equal(fmtVolume(15_000_000_000_000), "15.00T");
+  assert.equal(shortCryptoTicker("BTC-USD"), "BTC");
+  assert.equal(shortCryptoTicker("PEPE-USDT"), "PEPE");
+
+  // Sub-cent coin price delta (e.g. +6e-7 on PEPE) must not be flattened to gray
+  assert.equal(trendTone(6e-7, "cn"), "up");
+  assert.equal(trendTone(-6e-7, "us"), "up");
+
+  assert.deepEqual(benchmarkForMarket("CRYPTO"), {
+    symbol: "BTC-USD",
+    name: "比特币",
+  });
+  assert.equal(MARKET_META.CRYPTO.label, "虚拟货币");
+  assert.ok(MARKET_ORDER.includes("CRYPTO"));
+});
+
+test("crypto built-in preset has unique symbols, sectors, and fallback market-cap hints", async () => {
+  const presetsSrc = await readFile(
+    new URL("../src/markets/presets.ts", import.meta.url),
+    "utf8",
+  );
+  const cryptoMatches = [
+    ...presetsSrc.matchAll(
+      /\{\s*symbol:\s*"([A-Z0-9]+-USD)",\s*name:\s*"([^"]+)",\s*market:\s*"CRYPTO",\s*sector:\s*"([^"]+)",\s*capHint:\s*([0-9.]+)/g,
+    ),
+  ];
+  assert.equal(cryptoMatches.length, 60);
+  const syms = new Set(cryptoMatches.map((m) => m[1]));
+  assert.equal(syms.size, 60, "every crypto symbol in preset is unique");
+  assert.ok(syms.has("BTC-USD"));
+  assert.ok(syms.has("ETH-USD"));
+  assert.ok(syms.has("SOL-USD"));
+  const sectors = new Set(cryptoMatches.map((m) => m[3]));
+  assert.ok(sectors.size >= 5, "crypto preset spans multiple sectors");
 });

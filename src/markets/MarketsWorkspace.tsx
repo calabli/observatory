@@ -474,7 +474,7 @@ export function MarketsWorkspace() {
 
   // One line in heat-map view (full text on hover) so the map gets the height.
   const sourcesNote =
-    "A 股 / 港股走腾讯实时（1–3s）· 台股走 TWSE 官方实时（5s）· 美股走 Yahoo 实时（含盘前/盘后），仅在页面可见时自动刷新 · " +
+    "A 股 / 港股走腾讯实时（1–3s）· 台股走 TWSE 官方实时（5s）· 美股走 Yahoo 实时（含盘前/盘后）· 虚拟货币走 Binance 24h 实时 + CoinGecko 市值，仅在页面可见时自动刷新 · " +
     (fxQuery.data
       ? `跨币种比较用 ${fxQuery.data.source} 汇率${fxQuery.data.updatedAt ? `（${fmtLastTrade(fxQuery.data.updatedAt)}）` : ""}`
       : "跨币种比较暂用内置近似汇率");
@@ -1033,6 +1033,12 @@ export function MarketsWorkspace() {
 
   const selectedQuote = quoteBySymbol.get(activeSymbol);
   const selectedItem = knownItems.find((i) => i.symbol === activeSymbol);
+  const selectedIsCrypto =
+    (selectedQuote?.market ?? selectedItem?.market) === "CRYPTO";
+  const selectedTone = trendTone(
+    selectedQuote?.changePercent ?? selectedQuote?.change,
+    colorScheme,
+  );
   const isAnyFetching = indicesQuery.isFetching || quotesQuery.isFetching;
   const lastUpdatedTs = Math.max(
     indicesQuery.dataUpdatedAt ?? 0,
@@ -1115,9 +1121,10 @@ export function MarketsWorkspace() {
       <section className="markets-indices-grid" aria-label="核心市场指数">
         {(config?.indices ?? []).map((idxItem) => {
           const q = quoteBySymbol.get(idxItem.symbol);
-          const tone = trendTone(q?.change, colorScheme);
+          const tone = trendTone(q?.changePercent ?? q?.change, colorScheme);
           const color = toneColor(tone);
           const isSelected = activeSymbol === idxItem.symbol;
+          const isCryptoIdx = (q?.market ?? idxItem.market) === "CRYPTO";
           return (
             <button
               key={idxItem.symbol}
@@ -1134,10 +1141,12 @@ export function MarketsWorkspace() {
               </div>
               <div className="markets-index-price">
                 {q?.price != null
-                  ? q.price.toLocaleString("en-US", {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })
+                  ? isCryptoIdx
+                    ? fmtPrice(q.price, q.currency)
+                    : q.price.toLocaleString("en-US", {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })
                   : indicesQuery.isPending
                     ? "…"
                     : "—"}
@@ -1150,6 +1159,7 @@ export function MarketsWorkspace() {
                   points={q?.sparkline ?? []}
                   prevClose={q?.prevClose ?? null}
                   color={color}
+                  width={48}
                 />
               </div>
             </button>
@@ -1253,6 +1263,7 @@ export function MarketsWorkspace() {
                       ["TW", "台股"],
                       ["CN", "A 股"],
                       ["HK", "港股"],
+                      ["CRYPTO", "虚拟货币"],
                       ["GLOBAL", "其他"],
                     ] as const
                   ).map(([m, label]) => (
@@ -1302,7 +1313,7 @@ export function MarketsWorkspace() {
                   }}
                   placeholder={
                     isCustomWatchlist
-                      ? "搜索代码/名称添加自选，如 NVDA、2330、茅台…"
+                      ? "搜索代码/名称添加自选，如 NVDA、2330、茅台、BTC…"
                       : `搜索代码/名称加入「${activePool?.name ?? "当前板块"}」…`
                   }
                   aria-label="搜索并添加公司"
@@ -1318,7 +1329,8 @@ export function MarketsWorkspace() {
                     <div className="markets-search-empty">搜索中…</div>
                   ) : (searchQuery.data ?? []).length === 0 ? (
                     <div className="markets-search-empty">
-                      未找到匹配标的（可尝试完整代码如 2330.TW / 600519.SS）
+                      未找到匹配标的（可尝试完整代码如 2330.TW / 600519.SS /
+                      BTC-USD）
                     </div>
                   ) : (
                     (searchQuery.data ?? []).map((hit) => {
@@ -1530,7 +1542,10 @@ export function MarketsWorkspace() {
                     const ext = liveExtremesBySymbol.get(
                       w.symbol.trim().toUpperCase(),
                     );
-                    const tone = trendTone(q?.change, colorScheme);
+                    const tone = trendTone(
+                      q?.changePercent ?? q?.change,
+                      colorScheme,
+                    );
                     const color = toneColor(tone);
                     const active = activeSymbol === w.symbol;
                     const athTone = trendTone(ext?.fromAthPct, colorScheme);
@@ -1787,7 +1802,10 @@ export function MarketsWorkspace() {
                   const ext = liveExtremesBySymbol.get(
                     w.symbol.trim().toUpperCase(),
                   );
-                  const tone = trendTone(q?.change, colorScheme);
+                  const tone = trendTone(
+                    q?.changePercent ?? q?.change,
+                    colorScheme,
+                  );
                   const color = toneColor(tone);
                   const active = activeSymbol === w.symbol;
                   const rowFin =
@@ -2052,9 +2070,7 @@ export function MarketsWorkspace() {
                 <span
                   className="markets-detail-chg"
                   style={{
-                    color: toneColor(
-                      trendTone(selectedQuote?.change, colorScheme),
-                    ),
+                    color: toneColor(selectedTone),
                   }}
                 >
                   {fmtSigned(selectedQuote?.change)} (
@@ -2075,25 +2091,25 @@ export function MarketsWorkspace() {
 
               <div className="markets-ohlc-grid">
                 <div>
-                  <span>今开</span>
+                  <span>{selectedIsCrypto ? "24H 开盘" : "今开"}</span>
                   <strong>
                     {fmtPrice(selectedQuote?.open, selectedQuote?.currency)}
                   </strong>
                 </div>
                 <div>
-                  <span>最高</span>
+                  <span>{selectedIsCrypto ? "24H 最高" : "最高"}</span>
                   <strong>
                     {fmtPrice(selectedQuote?.high, selectedQuote?.currency)}
                   </strong>
                 </div>
                 <div>
-                  <span>最低</span>
+                  <span>{selectedIsCrypto ? "24H 最低" : "最低"}</span>
                   <strong>
                     {fmtPrice(selectedQuote?.low, selectedQuote?.currency)}
                   </strong>
                 </div>
                 <div>
-                  <span>昨收</span>
+                  <span>{selectedIsCrypto ? "24H 基准" : "昨收"}</span>
                   <strong>
                     {fmtPrice(
                       selectedQuote?.prevClose,
@@ -2102,11 +2118,11 @@ export function MarketsWorkspace() {
                   </strong>
                 </div>
                 <div>
-                  <span>成交量</span>
+                  <span>{selectedIsCrypto ? "24H 成交量" : "成交量"}</span>
                   <strong>{fmtVolume(selectedQuote?.volume)}</strong>
                 </div>
                 <div>
-                  <span>成交额</span>
+                  <span>{selectedIsCrypto ? "24H 成交额" : "成交额"}</span>
                   <strong
                     title={
                       turnoverOf(selectedQuote)?.estimated
@@ -2270,9 +2286,7 @@ export function MarketsWorkspace() {
                     validChart?.currency ?? selectedQuote?.currency ?? "USD"
                   }
                   range={chartRange}
-                  color={toneColor(
-                    trendTone(selectedQuote?.change, colorScheme),
-                  )}
+                  color={toneColor(selectedTone)}
                   colorScheme={colorScheme}
                   loading={
                     chartQuery.isFetching &&
@@ -2335,9 +2349,7 @@ export function MarketsWorkspace() {
                 </strong>
                 <span
                   style={{
-                    color: toneColor(
-                      trendTone(selectedQuote?.change, colorScheme),
-                    ),
+                    color: toneColor(selectedTone),
                     fontWeight: 600,
                     fontSize: 13,
                   }}
@@ -2474,7 +2486,7 @@ export function MarketsWorkspace() {
                   validChart?.currency ?? selectedQuote?.currency ?? "USD"
                 }
                 range={chartRange}
-                color={toneColor(trendTone(selectedQuote?.change, colorScheme))}
+                color={toneColor(selectedTone)}
                 colorScheme={colorScheme}
                 loading={
                   chartQuery.isFetching &&

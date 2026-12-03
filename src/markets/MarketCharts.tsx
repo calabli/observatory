@@ -2,6 +2,7 @@ import {
   calcFloatingTooltipPos,
   type ChartPoint,
   type ChartRange,
+  fmtAxisPrice,
   fmtChartTime,
   fmtPrice,
   fmtSigned,
@@ -51,7 +52,7 @@ export function MiniSparkline({
   const prices = points.map((p) => p.price);
   const lo = Math.min(...prices, ...(prevClose ? [prevClose] : []));
   const hi = Math.max(...prices, ...(prevClose ? [prevClose] : []));
-  const span = Math.max(hi - lo, hi * 0.002, 1e-6);
+  const span = Math.max(hi - lo, hi * 0.002, 1e-12);
   const yOf = (v: number) => 2 + (1 - (v - lo) / span) * (height - 4);
   const pts = points
     .map(
@@ -256,7 +257,10 @@ export function InteractivePriceChart({
   const mainH = expanded ? 300 : W < 440 ? 196 : 210;
   const subGap = subMode === "none" ? 0 : 18;
   const subH = subMode === "none" ? 0 : expanded ? 116 : W < 440 ? 72 : 82;
-  const padL = W < 440 ? 48 : 62;
+  const tinyPrice =
+    !showBenchmark &&
+    visiblePoints.some((p) => p.price > 0 && p.price < 0.0001);
+  const padL = tinyPrice ? (W < 440 ? 60 : 70) : W < 440 ? 48 : 62;
   const padR = W < 440 ? 10 : 16;
   const padT = 14;
   const padB = 22;
@@ -304,13 +308,13 @@ export function InteractivePriceChart({
     }
     const rawMin = Math.min(...lows);
     const rawMax = Math.max(...highs);
-    const pad = Math.max((rawMax - rawMin) * 0.08, rawMax * 0.001, 1e-4);
+    const pad = Math.max((rawMax - rawMin) * 0.08, rawMax * 0.001, 1e-12);
     minY = rawMin - pad;
     maxY = rawMax + pad;
   }
 
   const yOf = (v: number) =>
-    padT + (1 - (v - minY) / Math.max(1e-9, maxY - minY)) * mainH;
+    padT + (1 - (v - minY) / Math.max(1e-12, maxY - minY)) * mainH;
   const yTicks = [0, 0.33, 0.67, 1].map((r) => minY + (maxY - minY) * r);
   const xTickCount = W >= 900 ? 8 : W >= 620 ? 6 : 4;
   const xTickIndices = Array.from(
@@ -366,7 +370,7 @@ export function InteractivePriceChart({
     }
   }
 
-  let macdAbsMax = 0.01;
+  let macdAbsMax = 1e-12;
   if (subMode === "macd") {
     for (let i = startIdx; i <= endIdx; i++) {
       macdAbsMax = Math.max(
@@ -724,7 +728,7 @@ export function InteractivePriceChart({
                 if (v == null) return null;
                 return (
                   <span key={ma.label} style={{ color: ma.color }}>
-                    {ma.label} {v >= 100 ? v.toFixed(1) : v.toFixed(2)}
+                    {ma.label} {fmtAxisPrice(v)}
                   </span>
                 );
               })}
@@ -777,7 +781,7 @@ export function InteractivePriceChart({
                 >
                   {showBenchmark && alignedBench
                     ? `${val >= 0 ? "+" : ""}${val.toFixed(1)}%`
-                    : val.toFixed(val >= 100 ? 1 : 2)}
+                    : fmtAxisPrice(val)}
                 </text>
               </g>
             );
@@ -952,7 +956,7 @@ export function InteractivePriceChart({
                 {subMode === "vol"
                   ? `VOL ${fmtVolume(activePt.volume)}`
                   : subMode === "macd"
-                    ? `MACD(12,26,9)  DIF ${(fullIndicators.macd.dif[activeGlobalIdx] ?? 0).toFixed(2)}  DEA ${(fullIndicators.macd.dea[activeGlobalIdx] ?? 0).toFixed(2)}  柱 ${(fullIndicators.macd.hist[activeGlobalIdx] ?? 0).toFixed(2)}`
+                    ? `MACD(12,26,9)  DIF ${fmtAxisPrice(fullIndicators.macd.dif[activeGlobalIdx] ?? 0)}  DEA ${fmtAxisPrice(fullIndicators.macd.dea[activeGlobalIdx] ?? 0)}  柱 ${fmtAxisPrice(fullIndicators.macd.hist[activeGlobalIdx] ?? 0)}`
                     : subMode === "rsi"
                       ? `RSI  6:${fullIndicators.rsi6[activeGlobalIdx]?.toFixed(1) ?? "—"}  12:${fullIndicators.rsi12[activeGlobalIdx]?.toFixed(1) ?? "—"}  24:${fullIndicators.rsi24[activeGlobalIdx]?.toFixed(1) ?? "—"}`
                       : `KDJ(9,3,3)  K:${(fullIndicators.kdj.k[activeGlobalIdx] ?? 50).toFixed(1)}  D:${(fullIndicators.kdj.d[activeGlobalIdx] ?? 50).toFixed(1)}  J:${(fullIndicators.kdj.j[activeGlobalIdx] ?? 50).toFixed(1)}`}
@@ -1315,7 +1319,11 @@ export function InteractivePriceChart({
                     </div>
                     <div className="markets-chart-tip-row">
                       <span className="markets-chart-tip-label">
-                        {range === "1d" ? "较昨收" : "涨跌额"}
+                        {range === "1d"
+                          ? /-(USD|USDT|USDC)$/i.test(symbol ?? "")
+                            ? "24H 涨跌"
+                            : "较昨收"
+                          : "涨跌额"}
                       </span>
                       <span
                         className="markets-chart-tip-val"
@@ -1380,11 +1388,7 @@ export function InteractivePriceChart({
                               className="markets-chart-tip-cell"
                             >
                               <span style={{ color: m.color }}>{m.label}</span>
-                              <b>
-                                {m.value >= 100
-                                  ? m.value.toFixed(1)
-                                  : m.value.toFixed(2)}
-                              </b>
+                              <b>{fmtAxisPrice(m.value)}</b>
                             </div>
                           ))}
                         </div>
@@ -1398,21 +1402,22 @@ export function InteractivePriceChart({
                             <>
                               <span>
                                 DIF{" "}
-                                {(
-                                  fullIndicators.macd.dif[activeGlobalIdx] ?? 0
-                                ).toFixed(2)}
+                                {fmtAxisPrice(
+                                  fullIndicators.macd.dif[activeGlobalIdx] ?? 0,
+                                )}
                               </span>
                               <span>
                                 DEA{" "}
-                                {(
-                                  fullIndicators.macd.dea[activeGlobalIdx] ?? 0
-                                ).toFixed(2)}
+                                {fmtAxisPrice(
+                                  fullIndicators.macd.dea[activeGlobalIdx] ?? 0,
+                                )}
                               </span>
                               <span>
                                 柱{" "}
-                                {(
-                                  fullIndicators.macd.hist[activeGlobalIdx] ?? 0
-                                ).toFixed(2)}
+                                {fmtAxisPrice(
+                                  fullIndicators.macd.hist[activeGlobalIdx] ??
+                                    0,
+                                )}
                               </span>
                             </>
                           ) : subMode === "rsi" ? (

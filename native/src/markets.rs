@@ -1,11 +1,14 @@
-//! Multi-market real-time stock quotes, charts, and symbol search (zero API key required).
+//! Multi-market real-time stock and cryptocurrency quotes, charts, and symbol search (zero API key required).
 //!
 //! Routes each market to the highest-freshness free public endpoint:
 //! - A-shares (`*.SS`, `*.SZ`, `*.BJ`) & Hong Kong (`*.HK`, `^HSI`):
 //!   Tencent Finance UTF-8 real-time + 1m intraday JSON (`web.ifzq.gtimg.cn`), fallback Yahoo Finance.
 //! - Taiwan (`*.TW`, `*.TWO`, `^TWII`):
 //!   Official TWSE/TPEx MIS real-time API (`mis.twse.com.tw`), merged with Yahoo Finance intraday sparklines.
-//! - US & Global (`NVDA`, `AAPL`, `^GSPC`, `^IXIC`, `^DJI`, `^N225`, `BTC-USD`, etc.):
+//! - Cryptocurrency (`BTC-USD`, `ETH-USD`, `SOL-USD`, `*-USDT`, `*-USDC`):
+//!   Binance public market data (`data-api.binance.vision`) for 24/7 real-time prices, 24h turnover and K-lines,
+//!   enriched with cached CoinGecko / CoinPaprika market cap & ATH/ATL, fallback CoinGecko / CoinPaprika / Yahoo Finance.
+//! - US & Global (`NVDA`, `AAPL`, `^GSPC`, `^IXIC`, `^DJI`, `^N225`, etc.):
 //!   Yahoo Finance v8 Chart API (real-time + pre/post market + intraday sparkline), fallback Tencent US.
 
 use std::collections::{HashMap, HashSet};
@@ -80,6 +83,18 @@ static TENCENT_MINUTE_BACKOFF: std::sync::Mutex<Backoff> = std::sync::Mutex::new
     until: None,
     failures: 0,
 });
+static BINANCE_BACKOFF: std::sync::Mutex<Backoff> = std::sync::Mutex::new(Backoff {
+    until: None,
+    failures: 0,
+});
+static COINGECKO_BACKOFF: std::sync::Mutex<Backoff> = std::sync::Mutex::new(Backoff {
+    until: None,
+    failures: 0,
+});
+static COINPAPRIKA_BACKOFF: std::sync::Mutex<Backoff> = std::sync::Mutex::new(Backoff {
+    until: None,
+    failures: 0,
+});
 
 fn backoff_of(service: TencentService) -> &'static std::sync::Mutex<Backoff> {
     match service {
@@ -93,9 +108,8 @@ fn backoff_delay(failures: u32) -> Duration {
     Duration::from_secs(secs.min(15 * 60))
 }
 
-fn tencent_available(service: TencentService) -> bool {
-    backoff_of(service)
-        .lock()
+fn service_available(lock: &std::sync::Mutex<Backoff>) -> bool {
+    lock.lock()
         .map(|b| {
             b.until
                 .is_none_or(|until| std::time::Instant::now() >= until)
@@ -103,8 +117,8 @@ fn tencent_available(service: TencentService) -> bool {
         .unwrap_or(true)
 }
 
-fn tencent_report(service: TencentService, ok: bool) {
-    if let Ok(mut b) = backoff_of(service).lock() {
+fn service_report(lock: &std::sync::Mutex<Backoff>, label: &str, ok: bool) {
+    if let Ok(mut b) = lock.lock() {
         if ok {
             b.failures = 0;
             b.until = None;
@@ -112,11 +126,43 @@ fn tencent_report(service: TencentService, ok: bool) {
             b.failures = b.failures.saturating_add(1);
             b.until = Some(std::time::Instant::now() + backoff_delay(b.failures));
             log::warn!(
-                "腾讯行情 {service:?} 请求失败，暂停 {} 秒后再试",
+                "{label} 请求失败，暂停 {} 秒后再试",
                 backoff_delay(b.failures).as_secs()
             );
         }
     }
+}
+
+fn tencent_available(service: TencentService) -> bool {
+    service_available(backoff_of(service))
+}
+
+fn tencent_report(service: TencentService, ok: bool) {
+    service_report(backoff_of(service), &format!("腾讯行情 {service:?}"), ok);
+}
+
+fn binance_available() -> bool {
+    service_available(&BINANCE_BACKOFF)
+}
+
+fn binance_report(ok: bool) {
+    service_report(&BINANCE_BACKOFF, "Binance 行情", ok);
+}
+
+fn coingecko_available() -> bool {
+    service_available(&COINGECKO_BACKOFF)
+}
+
+fn coingecko_report(ok: bool) {
+    service_report(&COINGECKO_BACKOFF, "CoinGecko 行情", ok);
+}
+
+fn coinpaprika_available() -> bool {
+    service_available(&COINPAPRIKA_BACKOFF)
+}
+
+fn coinpaprika_report(ok: bool) {
+    service_report(&COINPAPRIKA_BACKOFF, "CoinPaprika 行情", ok);
 }
 
 /// A Tencent response that is an HTML page (the firewall's challenge) instead of quotes.
@@ -219,7 +265,7 @@ async fn traced_get_bytes_opts(
 pub struct WatchItem {
     pub symbol: String,
     pub name: String,
-    /// `"US"` | `"TW"` | `"CN"` | `"HK"` | `"GLOBAL"`
+    /// `"US"` | `"TW"` | `"CN"` | `"HK"` | `"CRYPTO"` | `"GLOBAL"`
     pub market: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sector: Option<String>,
@@ -287,6 +333,7 @@ impl Default for MarketsConfig {
                 WatchItem::simple("000300.SS", "沪深300", "CN"),
                 WatchItem::simple("^HSI", "恒生指数", "HK"),
                 WatchItem::simple("^TWII", "台湾加权", "TW"),
+                WatchItem::simple("BTC-USD", "比特币", "CRYPTO"),
             ],
             watchlist: vec![
                 WatchItem::simple("NVDA", "英伟达", "US"),
@@ -304,6 +351,9 @@ impl Default for MarketsConfig {
                 WatchItem::simple("0700.HK", "腾讯控股", "HK"),
                 WatchItem::simple("9988.HK", "阿里巴巴", "HK"),
                 WatchItem::simple("3690.HK", "美团", "HK"),
+                WatchItem::simple("BTC-USD", "比特币", "CRYPTO"),
+                WatchItem::simple("ETH-USD", "以太坊", "CRYPTO"),
+                WatchItem::simple("SOL-USD", "Solana", "CRYPTO"),
             ],
             color_scheme: "cn".into(),
             refresh_sec: 15,
@@ -313,9 +363,33 @@ impl Default for MarketsConfig {
     }
 }
 
+const LEGACY_DEFAULT_INDICES: [&str; 7] = [
+    "^GSPC",
+    "^IXIC",
+    "^DJI",
+    "000001.SS",
+    "000300.SS",
+    "^HSI",
+    "^TWII",
+];
+
+fn upgrade_legacy_default_indices(cfg: &mut MarketsConfig) {
+    if cfg.indices.len() == LEGACY_DEFAULT_INDICES.len()
+        && cfg
+            .indices
+            .iter()
+            .zip(LEGACY_DEFAULT_INDICES.iter())
+            .all(|(item, sym)| item.symbol == *sym)
+    {
+        cfg.indices
+            .push(WatchItem::simple("BTC-USD", "比特币", "CRYPTO"));
+    }
+}
+
 pub fn load_config(db: &Database) -> Result<MarketsConfig, AppError> {
     if let Some(raw) = db.get_setting(WATCHLIST_SETTINGS_KEY)? {
-        if let Ok(cfg) = serde_json::from_str::<MarketsConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<MarketsConfig>(&raw) {
+            upgrade_legacy_default_indices(&mut cfg);
             return Ok(cfg);
         }
     }
@@ -474,6 +548,54 @@ pub struct StockFinancials {
 // Market & symbol classification helpers
 // ---------------------------------------------------------------------------
 
+pub fn is_crypto_symbol(symbol: &str) -> bool {
+    let upper = symbol.trim().to_ascii_uppercase();
+    (upper.ends_with("-USDT") && upper.len() > 5)
+        || (upper.ends_with("-USDC") && upper.len() > 5)
+        || (upper.ends_with("-USD") && upper.len() > 4)
+}
+
+/// Extract canonical uppercase crypto base asset (`BTC-USD` -> `BTC`, `TON11419-USD` -> `TON`).
+pub fn crypto_base_asset(symbol: &str) -> Option<String> {
+    let upper = symbol.trim().to_ascii_uppercase();
+    let raw_base = upper
+        .strip_suffix("-USDT")
+        .or_else(|| upper.strip_suffix("-USDC"))
+        .or_else(|| upper.strip_suffix("-USD"))?;
+    if raw_base.is_empty() || !raw_base.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    // Yahoo appends a 4-6 digit CoinMarketCap ID to colliding crypto tickers
+    // (e.g. TON11419-USD, SUI20947-USD, PEPE24478-USD). Strip that suffix.
+    let digit_start = raw_base
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .last()
+        .map(|(idx, _)| idx);
+    if let Some(ds) = digit_start {
+        let prefix = &raw_base[..ds];
+        let digits = &raw_base[ds..];
+        if prefix.len() >= 2
+            && prefix.chars().all(|c| c.is_ascii_alphabetic())
+            && (4..=6).contains(&digits.len())
+        {
+            return Some(prefix.to_string());
+        }
+    }
+    Some(raw_base.to_string())
+}
+
+/// Convert canonical crypto symbol (`BTC-USD`, `ETH-USDT`) to Binance spot USDT pair (`BTCUSDT`).
+fn to_binance_pair(symbol: &str) -> Option<String> {
+    let base = crypto_base_asset(symbol)?;
+    // USDT has no USDTUSDT spot pair on Binance; resolved via CoinGecko / CoinPaprika / Yahoo.
+    if base == "USDT" {
+        return None;
+    }
+    Some(format!("{base}USDT"))
+}
+
 pub fn detect_market(symbol: &str) -> &'static str {
     let upper = symbol.trim().to_ascii_uppercase();
     if upper.ends_with(".SS")
@@ -491,11 +613,12 @@ pub fn detect_market(symbol: &str) -> &'static str {
         "TW"
     } else if upper.ends_with(".HK") || upper == "^HSI" || upper == "^HSTECH" {
         "HK"
+    } else if is_crypto_symbol(&upper) {
+        "CRYPTO"
     } else if upper.ends_with(".T")
         || upper.ends_with(".L")
         || upper.ends_with(".DE")
         || upper.ends_with(".PA")
-        || upper.ends_with("-USD")
         || upper.ends_with("=F")
         || upper.ends_with("=X")
     {
@@ -552,7 +675,7 @@ fn to_tencent_batch_code(symbol: &str) -> Option<String> {
         return Some(code);
     }
     let upper = symbol.trim().to_ascii_uppercase();
-    if upper.is_empty() || upper.starts_with('^') || upper.contains('=') || upper.ends_with("-USD")
+    if upper.is_empty() || upper.starts_with('^') || upper.contains('=') || is_crypto_symbol(&upper)
     {
         return None;
     }
@@ -1590,6 +1713,831 @@ async fn fetch_yahoo_quote(
 }
 
 // ---------------------------------------------------------------------------
+// 4. Cryptocurrency real-time fetcher (Binance public market data + CoinGecko /
+//    CoinPaprika cached market cap, ATH/ATL & fallback; zero API key required)
+// ---------------------------------------------------------------------------
+
+const BINANCE_API_BASE: &str = "https://data-api.binance.vision";
+const BINANCE_PAIRS_TTL_SECS: u64 = 6 * 3600;
+const BINANCE_BATCH_CHUNK: usize = 20;
+const BINANCE_BATCH_CONCURRENCY: usize = 3;
+const CRYPTO_META_TTL_SECS: u64 = 10 * 60;
+/// Beyond this age, a stale metadata snapshot still supplies circulating supply
+/// and CoinGecko IDs for enrichment, but is not served as a fresh fallback quote.
+const CRYPTO_META_QUOTE_MAX_AGE_SECS: u64 = 30 * 60;
+
+#[derive(Debug, Clone)]
+struct CryptoMarketSnap {
+    coingecko_id: Option<String>,
+    name: String,
+    price: Option<f64>,
+    market_cap: Option<f64>,
+    circulating_supply: Option<f64>,
+    turnover_24h: Option<f64>,
+    change_24h: Option<f64>,
+    change_pct_24h: Option<f64>,
+    high_24h: Option<f64>,
+    low_24h: Option<f64>,
+    ath: Option<f64>,
+    ath_ts: Option<i64>,
+    atl: Option<f64>,
+    atl_ts: Option<i64>,
+    last_updated: Option<i64>,
+    source: String,
+}
+
+type BinancePairsCache = Option<(std::time::Instant, HashSet<String>)>;
+type CryptoMetaCache = Option<(std::time::Instant, HashMap<String, CryptoMarketSnap>)>;
+
+fn binance_pairs_cache() -> &'static std::sync::Mutex<BinancePairsCache> {
+    static CACHE: OnceLock<std::sync::Mutex<BinancePairsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn crypto_meta_cache() -> &'static std::sync::Mutex<CryptoMetaCache> {
+    static CACHE: OnceLock<std::sync::Mutex<CryptoMetaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn parse_rfc3339_ts(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn parse_binance_pair_list(bytes: &[u8]) -> Option<HashSet<String>> {
+    let arr: Vec<Value> = serde_json::from_slice(bytes).ok()?;
+    let pairs: HashSet<String> = arr
+        .into_iter()
+        .filter_map(|v| {
+            let sym = v["symbol"].as_str()?.trim().to_ascii_uppercase();
+            sym.ends_with("USDT").then_some(sym)
+        })
+        .collect();
+    (!pairs.is_empty()).then_some(pairs)
+}
+
+async fn fetch_binance_pairs_cached() -> Option<HashSet<String>> {
+    let stale_pairs = binance_pairs_cache().lock().ok().and_then(|guard| {
+        guard.as_ref().map(|(at, set)| {
+            (
+                at.elapsed() < Duration::from_secs(BINANCE_PAIRS_TTL_SECS),
+                set.clone(),
+            )
+        })
+    });
+    if let Some((true, set)) = stale_pairs {
+        return Some(set);
+    }
+    if !binance_available() {
+        return stale_pairs.map(|(_, set)| set);
+    }
+    let url = format!("{BINANCE_API_BASE}/api/v3/ticker/price");
+    match traced_get_bytes("Binance 交易对", &url, None).await {
+        Ok(bytes) if !looks_blocked(&bytes) => {
+            if let Some(pairs) = parse_binance_pair_list(&bytes) {
+                binance_report(true);
+                if let Ok(mut guard) = binance_pairs_cache().lock() {
+                    *guard = Some((std::time::Instant::now(), pairs.clone()));
+                }
+                return Some(pairs);
+            }
+            binance_report(false);
+        }
+        _ => binance_report(false),
+    }
+    stale_pairs.map(|(_, set)| set)
+}
+
+fn binance_pair_known_missing(pair: &str) -> bool {
+    binance_pairs_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, set)| !set.contains(pair)))
+        .unwrap_or(false)
+}
+
+fn parse_binance_24hr_batch(
+    bytes: &[u8],
+    pair_to_items: &HashMap<String, Vec<WatchItem>>,
+) -> Vec<StockQuote> {
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    let rows: Vec<&Value> = if let Some(arr) = val.as_array() {
+        arr.iter().collect()
+    } else if val.is_object() {
+        vec![&val]
+    } else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(pair) = row["symbol"].as_str().map(str::to_ascii_uppercase) else {
+            continue;
+        };
+        let Some(items) = pair_to_items.get(&pair) else {
+            continue;
+        };
+        let Some(price) = row["lastPrice"]
+            .as_str()
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0)
+        else {
+            continue;
+        };
+        let open = row["openPrice"]
+            .as_str()
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0);
+        let prev_close = open.or_else(|| {
+            row["prevClosePrice"]
+                .as_str()
+                .and_then(parse_f64_opt)
+                .filter(|v| *v > 0.0)
+        });
+        let change = row["priceChange"]
+            .as_str()
+            .and_then(parse_f64_opt)
+            .or_else(|| prev_close.map(|pc| price - pc));
+        let change_percent = row["priceChangePercent"]
+            .as_str()
+            .and_then(parse_f64_opt)
+            .or_else(|| match (change, prev_close) {
+                (Some(c), Some(pc)) if pc > 0.0 => Some((c / pc) * 100.0),
+                _ => None,
+            });
+        let high = row["highPrice"]
+            .as_str()
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0);
+        let low = row["lowPrice"]
+            .as_str()
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0);
+        let volume = row["volume"]
+            .as_str()
+            .and_then(parse_f64_opt)
+            .filter(|v| *v >= 0.0)
+            .map(|v| v as u64);
+        let turnover = row["quoteVolume"]
+            .as_str()
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0);
+        let quote_time = row["closeTime"]
+            .as_i64()
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms / 1000);
+
+        for item in items {
+            let name = if item.name.is_empty() {
+                item.symbol.clone()
+            } else {
+                item.name.clone()
+            };
+            out.push(StockQuote {
+                symbol: item.symbol.clone(),
+                name,
+                market: "CRYPTO".into(),
+                currency: "USD".into(),
+                exchange: "Binance".into(),
+                price: Some(price),
+                prev_close,
+                change,
+                change_percent,
+                open,
+                high,
+                low,
+                volume,
+                market_cap: None,
+                turnover,
+                extended_price: None,
+                extended_change_percent: None,
+                extended_label: None,
+                market_state: "24h 交易中".into(),
+                source: "Binance 实时".into(),
+                quote_time,
+                sparkline: Vec::new(),
+                error: None,
+            });
+        }
+    }
+    out
+}
+
+async fn fetch_binance_batch(items: &[WatchItem]) -> HashMap<String, StockQuote> {
+    if items.is_empty() || !binance_available() {
+        return HashMap::new();
+    }
+    let Some(valid_pairs) = fetch_binance_pairs_cached().await else {
+        return HashMap::new();
+    };
+    let mut pair_to_items: HashMap<String, Vec<WatchItem>> = HashMap::new();
+    let mut pairs: Vec<String> = Vec::new();
+    for item in items {
+        let Some(pair) = to_binance_pair(&item.symbol) else {
+            continue;
+        };
+        if !valid_pairs.contains(&pair) {
+            continue;
+        }
+        if !pair_to_items.contains_key(&pair) {
+            pairs.push(pair.clone());
+        }
+        pair_to_items.entry(pair).or_default().push(item.clone());
+    }
+    if pairs.is_empty() {
+        return HashMap::new();
+    }
+
+    let chunks: Vec<Vec<String>> = pairs
+        .chunks(BINANCE_BATCH_CHUNK)
+        .map(|c| c.to_vec())
+        .collect();
+    let map_ref = &pair_to_items;
+    let results: Vec<Option<Vec<StockQuote>>> = stream::iter(chunks)
+        .map(|chunk| async move {
+            let json_arr = serde_json::to_string(&chunk).ok()?;
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(json_arr.as_bytes()).collect();
+            let url = format!("{BINANCE_API_BASE}/api/v3/ticker/24hr?symbols={encoded}");
+            let bytes = traced_get_bytes("Binance 实时", &url, None).await.ok()?;
+            if looks_blocked(&bytes) {
+                return None;
+            }
+            let quotes = parse_binance_24hr_batch(&bytes, map_ref);
+            (!quotes.is_empty()).then_some(quotes)
+        })
+        .buffer_unordered(BINANCE_BATCH_CONCURRENCY)
+        .collect()
+        .await;
+
+    if results.iter().any(Option::is_some) {
+        binance_report(true);
+    } else if !results.is_empty() {
+        binance_report(false);
+    }
+
+    let mut out = HashMap::new();
+    for batch in results.into_iter().flatten() {
+        for q in batch {
+            out.insert(q.symbol.clone(), q);
+        }
+    }
+    out
+}
+
+fn parse_coingecko_markets(bytes: &[u8]) -> HashMap<String, CryptoMarketSnap> {
+    let mut out = HashMap::new();
+    let Ok(arr) = serde_json::from_slice::<Vec<Value>>(bytes) else {
+        return out;
+    };
+    for item in arr {
+        let Some(sym) = item["symbol"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        // Ordered by market_cap_desc: the first entry for any colliding ticker is the canonical coin.
+        if out.contains_key(&sym) {
+            continue;
+        }
+        let price = item["current_price"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let market_cap = item["market_cap"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let circulating_supply = item["circulating_supply"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let turnover_24h = item["total_volume"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let change_24h = item["price_change_24h"].as_f64().filter(|v| v.is_finite());
+        let change_pct_24h = item["price_change_percentage_24h"]
+            .as_f64()
+            .filter(|v| v.is_finite());
+        let high_24h = item["high_24h"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let low_24h = item["low_24h"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let ath = item["ath"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+        let ath_ts = item["ath_date"].as_str().and_then(parse_rfc3339_ts);
+        let atl = item["atl"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+        let atl_ts = item["atl_date"].as_str().and_then(parse_rfc3339_ts);
+        let last_updated = item["last_updated"].as_str().and_then(parse_rfc3339_ts);
+        let name = item["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sym)
+            .to_string();
+        let coingecko_id = item["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        out.insert(
+            sym,
+            CryptoMarketSnap {
+                coingecko_id,
+                name,
+                price,
+                market_cap,
+                circulating_supply,
+                turnover_24h,
+                change_24h,
+                change_pct_24h,
+                high_24h,
+                low_24h,
+                ath,
+                ath_ts,
+                atl,
+                atl_ts,
+                last_updated,
+                source: "CoinGecko".into(),
+            },
+        );
+    }
+    out
+}
+
+fn parse_coinpaprika_tickers(bytes: &[u8]) -> HashMap<String, CryptoMarketSnap> {
+    let mut out = HashMap::new();
+    let Ok(arr) = serde_json::from_slice::<Vec<Value>>(bytes) else {
+        return out;
+    };
+    for item in arr {
+        let Some(sym) = item["symbol"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if out.contains_key(&sym) {
+            continue;
+        }
+        let usd = &item["quotes"]["USD"];
+        let price = usd["price"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+        let market_cap = usd["market_cap"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let circulating_supply = item["circulating_supply"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let turnover_24h = usd["volume_24h"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let change_pct_24h = usd["percent_change_24h"].as_f64().filter(|v| v.is_finite());
+        let change_24h = match (price, change_pct_24h) {
+            (Some(p), Some(pct)) if 1.0 + pct / 100.0 > 1e-6 => {
+                let prev = p / (1.0 + pct / 100.0);
+                Some(p - prev)
+            }
+            _ => None,
+        };
+        let ath = usd["ath_price"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let ath_ts = usd["ath_date"].as_str().and_then(parse_rfc3339_ts);
+        let last_updated = item["last_updated"].as_str().and_then(parse_rfc3339_ts);
+        let name = item["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sym)
+            .to_string();
+
+        out.insert(
+            sym,
+            CryptoMarketSnap {
+                coingecko_id: None,
+                name,
+                price,
+                market_cap,
+                circulating_supply,
+                turnover_24h,
+                change_24h,
+                change_pct_24h,
+                high_24h: None,
+                low_24h: None,
+                ath,
+                ath_ts,
+                atl: None,
+                atl_ts: None,
+                last_updated,
+                source: "CoinPaprika".into(),
+            },
+        );
+    }
+    out
+}
+
+/// Cached Top-250 crypto market snapshot (market cap, circulating supply, ATH/ATL, fallback quotes).
+/// Returns `(map, quotes_fresh)` where `quotes_fresh` indicates the snapshot is recent enough
+/// to serve fallback prices for coins not listed on Binance.
+async fn fetch_crypto_meta_cached() -> (HashMap<String, CryptoMarketSnap>, bool) {
+    let cached = crypto_meta_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|(at, map)| (at.elapsed(), map.clone())));
+    if let Some((age, ref map)) = cached {
+        if age < Duration::from_secs(CRYPTO_META_TTL_SECS) && !map.is_empty() {
+            return (map.clone(), true);
+        }
+    }
+
+    if coingecko_available() {
+        let url = "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1&sparkline=false&price_change_percentage=24h";
+        match traced_get_bytes("CoinGecko 市值", url, None).await {
+            Ok(bytes) if !looks_blocked(&bytes) => {
+                let parsed = parse_coingecko_markets(&bytes);
+                if !parsed.is_empty() {
+                    coingecko_report(true);
+                    if let Ok(mut guard) = crypto_meta_cache().lock() {
+                        *guard = Some((std::time::Instant::now(), parsed.clone()));
+                    }
+                    return (parsed, true);
+                }
+                coingecko_report(false);
+            }
+            _ => coingecko_report(false),
+        }
+    }
+
+    if coinpaprika_available() {
+        let url = "https://api.coinpaprika.com/v1/tickers?limit=250";
+        match traced_get_bytes("CoinPaprika 市值", url, None).await {
+            Ok(bytes) if !looks_blocked(&bytes) => {
+                let parsed = parse_coinpaprika_tickers(&bytes);
+                if !parsed.is_empty() {
+                    coinpaprika_report(true);
+                    if let Ok(mut guard) = crypto_meta_cache().lock() {
+                        *guard = Some((std::time::Instant::now(), parsed.clone()));
+                    }
+                    return (parsed, true);
+                }
+                coinpaprika_report(false);
+            }
+            _ => coinpaprika_report(false),
+        }
+    }
+
+    match cached {
+        Some((age, map)) => (
+            map,
+            age < Duration::from_secs(CRYPTO_META_QUOTE_MAX_AGE_SECS),
+        ),
+        None => (HashMap::new(), false),
+    }
+}
+
+fn live_crypto_market_cap(price: Option<f64>, snap: &CryptoMarketSnap) -> Option<f64> {
+    if let (Some(p), Some(supply)) = (price, snap.circulating_supply) {
+        if p > 0.0 && supply > 0.0 {
+            return Some(p * supply);
+        }
+    }
+    if let (Some(p), Some(cap), Some(snap_p)) = (price, snap.market_cap, snap.price) {
+        if p > 0.0 && cap > 0.0 && snap_p > 0.0 {
+            return Some(cap * p / snap_p);
+        }
+    }
+    snap.market_cap
+}
+
+fn quote_from_crypto_snap(item: &WatchItem, snap: &CryptoMarketSnap) -> Option<StockQuote> {
+    let price = snap.price.filter(|v| *v > 0.0)?;
+    let change = snap.change_24h.or_else(|| {
+        snap.change_pct_24h.and_then(|pct| {
+            let denom = 1.0 + pct / 100.0;
+            (denom > 1e-6).then(|| price - price / denom)
+        })
+    });
+    let prev_close = change.map(|c| price - c).filter(|v| *v > 0.0);
+    let volume = snap
+        .turnover_24h
+        .filter(|t| *t > 0.0)
+        .map(|t| (t / price).max(0.0) as u64);
+    let name = if item.name.is_empty() {
+        snap.name.clone()
+    } else {
+        item.name.clone()
+    };
+    Some(StockQuote {
+        symbol: item.symbol.clone(),
+        name,
+        market: "CRYPTO".into(),
+        currency: "USD".into(),
+        exchange: snap.source.clone(),
+        price: Some(price),
+        prev_close,
+        change,
+        change_percent: snap.change_pct_24h,
+        open: prev_close,
+        high: snap.high_24h,
+        low: snap.low_24h,
+        volume,
+        market_cap: snap.market_cap,
+        turnover: snap.turnover_24h,
+        extended_price: None,
+        extended_change_percent: None,
+        extended_label: None,
+        market_state: "24h 交易中".into(),
+        source: snap.source.clone(),
+        quote_time: snap.last_updated,
+        sparkline: Vec::new(),
+        error: None,
+    })
+}
+
+fn merge_crypto_quotes(
+    items: &[WatchItem],
+    mut binance_map: HashMap<String, StockQuote>,
+    meta_map: &HashMap<String, CryptoMarketSnap>,
+    meta_fresh: bool,
+) -> HashMap<String, StockQuote> {
+    let mut out = HashMap::new();
+    for item in items {
+        let snap = crypto_base_asset(&item.symbol).and_then(|b| meta_map.get(&b));
+        if let Some(mut q) = binance_map.remove(&item.symbol) {
+            if let Some(s) = snap {
+                if q.market_cap.is_none() {
+                    q.market_cap = live_crypto_market_cap(q.price, s);
+                }
+            }
+            out.insert(item.symbol.clone(), q);
+        } else if meta_fresh {
+            if let Some(q) = snap.and_then(|s| quote_from_crypto_snap(item, s)) {
+                out.insert(item.symbol.clone(), q);
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_crypto_batch(items: &[WatchItem]) -> HashMap<String, StockQuote> {
+    let crypto_items: Vec<WatchItem> = items
+        .iter()
+        .filter(|it| market_of(it) == "CRYPTO" || is_crypto_symbol(&it.symbol))
+        .cloned()
+        .collect();
+    if crypto_items.is_empty() {
+        return HashMap::new();
+    }
+    let (binance_map, (meta_map, meta_fresh)) = tokio::join!(
+        fetch_binance_batch(&crypto_items),
+        fetch_crypto_meta_cached()
+    );
+    merge_crypto_quotes(&crypto_items, binance_map, &meta_map, meta_fresh)
+}
+
+fn binance_kline_params(range: &str) -> (&'static str, usize) {
+    match range {
+        "5d" => ("30m", 240),
+        "1mo" => ("4h", 180),
+        "3mo" => ("1d", 90),
+        "6mo" => ("1d", 180),
+        "1y" => ("1d", 365),
+        "2y" => ("1w", 104),
+        "5y" => ("1w", 260),
+        "max" => ("1w", 1000),
+        _ => ("5m", 288),
+    }
+}
+
+fn parse_binance_klines(bytes: &[u8]) -> Result<Vec<ChartPoint>, String> {
+    let rows: Vec<Value> =
+        serde_json::from_slice(bytes).map_err(|e| format!("Binance K线 JSON 解析失败: {e}"))?;
+    let mut points = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(arr) = row.as_array() else {
+            continue;
+        };
+        let Some(ts_ms) = arr.first().and_then(Value::as_i64) else {
+            continue;
+        };
+        let open = arr
+            .get(1)
+            .and_then(Value::as_str)
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0);
+        let high = arr
+            .get(2)
+            .and_then(Value::as_str)
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0);
+        let low = arr
+            .get(3)
+            .and_then(Value::as_str)
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0);
+        let Some(price) = arr
+            .get(4)
+            .and_then(Value::as_str)
+            .and_then(parse_f64_opt)
+            .filter(|v| *v > 0.0)
+        else {
+            continue;
+        };
+        let volume = arr
+            .get(5)
+            .and_then(Value::as_str)
+            .and_then(parse_f64_opt)
+            .filter(|v| *v >= 0.0)
+            .map(|v| v as u64);
+        points.push(ChartPoint {
+            ts: ts_ms / 1000,
+            price,
+            open,
+            high,
+            low,
+            volume,
+        });
+    }
+    if points.is_empty() {
+        return Err("Binance K线无数据".into());
+    }
+    Ok(points)
+}
+
+async fn fetch_binance_klines_raw(
+    symbol: &str,
+    interval: &str,
+    limit: usize,
+) -> Result<Vec<ChartPoint>, String> {
+    if !binance_available() {
+        return Err("Binance 暂不可用".into());
+    }
+    let pair = to_binance_pair(symbol).ok_or_else(|| "无对应 Binance 交易对".to_string())?;
+    if binance_pair_known_missing(&pair) {
+        return Err("Binance 未上线该交易对".into());
+    }
+    let url =
+        format!("{BINANCE_API_BASE}/api/v3/klines?symbol={pair}&interval={interval}&limit={limit}");
+    match traced_get_bytes("Binance K线", &url, None).await {
+        Ok(bytes) if !looks_blocked(&bytes) => {
+            let points = parse_binance_klines(&bytes)?;
+            binance_report(true);
+            Ok(points)
+        }
+        Ok(_) => {
+            binance_report(false);
+            Err("Binance 返回异常页面".into())
+        }
+        Err(err) => {
+            // HTTP 400 indicates an unlisted pair on Binance, not an outage or block.
+            if !err.contains("HTTP 400") {
+                binance_report(false);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn fifty_two_week_from_points(points: &[ChartPoint], now_ts: i64) -> (Option<f64>, Option<f64>) {
+    let cutoff = now_ts - 365 * 86_400;
+    let mut hi: Option<f64> = None;
+    let mut lo: Option<f64> = None;
+    for pt in points {
+        if pt.ts < cutoff {
+            continue;
+        }
+        let h = pt.high.filter(|v| *v > 0.0).unwrap_or(pt.price);
+        let l = pt.low.filter(|v| *v > 0.0).unwrap_or(pt.price);
+        hi = Some(hi.map_or(h, |cur| cur.max(h)));
+        lo = Some(lo.map_or(l, |cur| cur.min(l)));
+    }
+    (hi, lo)
+}
+
+fn parse_coingecko_market_chart(bytes: &[u8]) -> Result<Vec<ChartPoint>, String> {
+    let body: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("CoinGecko 图表 JSON 解析失败: {e}"))?;
+    let prices = body["prices"]
+        .as_array()
+        .ok_or_else(|| "CoinGecko 图表缺少 prices".to_string())?;
+    let volumes = body["total_volumes"].as_array();
+    let mut points = Vec::with_capacity(prices.len());
+    for (i, row) in prices.iter().enumerate() {
+        let Some(pair) = row.as_array() else {
+            continue;
+        };
+        let Some(ts_ms) = pair.first().and_then(Value::as_f64) else {
+            continue;
+        };
+        let Some(price) = pair
+            .get(1)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            continue;
+        };
+        let volume = volumes
+            .and_then(|v| v.get(i))
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|vol_usd| (vol_usd / price).max(0.0) as u64);
+        points.push(ChartPoint {
+            ts: (ts_ms / 1000.0) as i64,
+            price,
+            open: None,
+            high: None,
+            low: None,
+            volume,
+        });
+    }
+    if points.len() < 2 {
+        return Err("CoinGecko 图表点数不足".into());
+    }
+    Ok(points)
+}
+
+async fn fetch_coingecko_chart(symbol: &str, range: &str) -> Result<Vec<ChartPoint>, String> {
+    if !coingecko_available() {
+        return Err("CoinGecko 暂不可用".into());
+    }
+    let base = crypto_base_asset(symbol).ok_or_else(|| "无效虚拟货币代码".to_string())?;
+    let (meta_map, _) = fetch_crypto_meta_cached().await;
+    let id = meta_map
+        .get(&base)
+        .and_then(|s| s.coingecko_id.as_deref())
+        .ok_or_else(|| "未找到对应 CoinGecko 币种 ID".to_string())?;
+    // Keyless CoinGecko public API accepts up to 365 days.
+    let days = match range {
+        "1d" => "1",
+        "5d" => "5",
+        "1mo" => "30",
+        "3mo" => "90",
+        "6mo" => "180",
+        _ => "365",
+    };
+    let encoded_id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+    let url = format!(
+        "https://api.coingecko.com/api/v3/coins/{encoded_id}/market_chart?vs_currency=usd&days={days}"
+    );
+    match traced_get_bytes("CoinGecko 图表", &url, None).await {
+        Ok(bytes) if !looks_blocked(&bytes) => {
+            let pts = parse_coingecko_market_chart(&bytes)?;
+            coingecko_report(true);
+            Ok(pts)
+        }
+        Ok(_) => {
+            coingecko_report(false);
+            Err("CoinGecko 返回异常页面".into())
+        }
+        Err(e) => {
+            coingecko_report(false);
+            Err(e)
+        }
+    }
+}
+
+/// Look up or fetch a 24h sparkline for a crypto quote in small lists (e.g. indices strip / watchlist),
+/// reusing the 5-minute sparkline cache so frequent quote polls never hammer K-line endpoints.
+async fn cached_crypto_sparkline(symbol: &str, live_price: Option<f64>) -> Vec<ChartPoint> {
+    let sym = symbol.trim().to_string();
+    let cached = sparkline_cache().lock().ok().and_then(|c| {
+        let now = std::time::Instant::now();
+        match c.get(&sym) {
+            Some((at, Some(pts))) if now.duration_since(*at) < SPARKLINE_TTL => {
+                Some(Some(pts.clone()))
+            }
+            Some((at, None)) if now.duration_since(*at) < SPARKLINE_FAIL_TTL => Some(None),
+            _ => None,
+        }
+    });
+    let mut pts = match cached {
+        Some(Some(p)) => p,
+        Some(None) => return Vec::new(),
+        None => {
+            let fetched = fetch_one_sparkline(&sym).await;
+            if let Ok(mut cache) = sparkline_cache().lock() {
+                if cache.len() > 4000 {
+                    cache.clear();
+                }
+                cache.insert(sym, (std::time::Instant::now(), fetched.clone()));
+            }
+            fetched.unwrap_or_default()
+        }
+    };
+    if let (Some(p), Some(last)) = (live_price.filter(|v| *v > 0.0), pts.last_mut()) {
+        last.price = p;
+    }
+    pts
+}
+
+// ---------------------------------------------------------------------------
 // Unified multi-market router
 // ---------------------------------------------------------------------------
 
@@ -1608,8 +2556,8 @@ fn market_of(item: &WatchItem) -> &str {
 pub async fn fetch_quotes(items: Vec<WatchItem>, skip_sparkline: bool) -> Vec<StockQuote> {
     let use_fast_batch = skip_sparkline || items.len() > 24;
 
-    // 1. Batch-fetch Taiwan (TWSE MIS, chunks of 25) and CN/HK/US (Tencent qt.gtimg.cn, chunks of 45)
-    //    concurrently. For heatmaps / large 50-90 stock pools this finishes in ~200-350ms total!
+    // 1. Batch-fetch Taiwan (TWSE MIS), CN/HK/US (Tencent qt.gtimg.cn) and Crypto (Binance +
+    //    cached CoinGecko / CoinPaprika) concurrently. For heatmaps / large pools this finishes in ~150-350ms!
     let tw_channels: Vec<(String, String)> = items
         .iter()
         .filter_map(|it| to_twse_channel(&it.symbol).map(|ch| (it.symbol.clone(), ch)))
@@ -1626,16 +2574,20 @@ pub async fn fetch_quotes(items: Vec<WatchItem>, skip_sparkline: bool) -> Vec<St
             .cloned()
             .collect()
     };
-    let (mut twse_map, tencent_batch_map, us_batch_map) = if use_fast_batch {
-        let (twse, tencent) =
-            tokio::join!(fetch_twse_batch(&tw_channels), fetch_tencent_batch(&items));
-        (twse, tencent, HashMap::new())
-    } else {
-        let (twse, extra) = tokio::join!(
+    let (mut twse_map, tencent_batch_map, us_batch_map, crypto_batch_map) = if use_fast_batch {
+        let (twse, tencent, crypto) = tokio::join!(
             fetch_twse_batch(&tw_channels),
-            fetch_tencent_batch(&batchable)
+            fetch_tencent_batch(&items),
+            fetch_crypto_batch(&items)
         );
-        (twse, HashMap::new(), extra)
+        (twse, tencent, HashMap::new(), crypto)
+    } else {
+        let (twse, extra, crypto) = tokio::join!(
+            fetch_twse_batch(&tw_channels),
+            fetch_tencent_batch(&batchable),
+            fetch_crypto_batch(&items)
+        );
+        (twse, HashMap::new(), extra, crypto)
     };
     // TWSE MIS clears `z` to "-" before 09:00 Taipei time (and can drop chunks on rate limit).
     // When any `.TW` symbol lacks a live price, fill all missing `.TW` stocks in one cached call
@@ -1682,9 +2634,11 @@ pub async fn fetch_quotes(items: Vec<WatchItem>, skip_sparkline: bool) -> Vec<St
     let mut tasks = Vec::with_capacity(items.len());
     for (idx, item) in items.into_iter().enumerate() {
         let batch_hit = tencent_batch_map.get(&item.symbol).cloned();
+        let crypto_hit = crypto_batch_map.get(&item.symbol).cloned();
         let twse_hit = twse_map.get(&item.symbol).cloned();
-        let has_fast_hit =
-            batch_hit.is_some() || twse_hit.as_ref().is_some_and(|t| t.price.is_some());
+        let has_fast_hit = batch_hit.is_some()
+            || crypto_hit.is_some()
+            || twse_hit.as_ref().is_some_and(|t| t.price.is_some());
         let allow_network_fallback = if has_fast_hit {
             true
         } else if fallback_budget > 0 {
@@ -1698,6 +2652,7 @@ pub async fn fetch_quotes(items: Vec<WatchItem>, skip_sparkline: bool) -> Vec<St
             idx,
             item,
             batch_hit,
+            crypto_hit,
             twse_hit,
             allow_network_fallback,
             extras,
@@ -1706,8 +2661,14 @@ pub async fn fetch_quotes(items: Vec<WatchItem>, skip_sparkline: bool) -> Vec<St
 
     let indexed: Vec<(usize, StockQuote)> = stream::iter(tasks)
         .map(
-            |(idx, item, batch_hit, twse_hit, allow_network_fallback, extras)| async move {
+            |(idx, item, batch_hit, crypto_hit, twse_hit, allow_network_fallback, extras)| async move {
                 if let Some(q) = batch_hit {
+                    return (idx, q);
+                }
+                if let Some(mut q) = crypto_hit {
+                    if !use_fast_batch && q.sparkline.len() < 2 {
+                        q.sparkline = cached_crypto_sparkline(&q.symbol, q.price).await;
+                    }
                     return (idx, q);
                 }
                 if !allow_network_fallback {
@@ -1970,6 +2931,76 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
         return Err(AppError::InvalidInput("symbol is required".into()));
     }
     let market = detect_market(sym);
+    if market == "CRYPTO" {
+        let (interval, limit) = binance_kline_params(range);
+        if let Ok(points) = fetch_binance_klines_raw(sym, interval, limit).await {
+            let now_ts = chrono::Utc::now().timestamp();
+            let (wk52_hi, wk52_lo) = if matches!(range, "1y" | "2y" | "5y" | "max") {
+                fifty_two_week_from_points(&points, now_ts)
+            } else {
+                (None, None)
+            };
+            if range == "max" {
+                if let Some(ext) = compute_extremes_from_points(&points, wk52_hi, wk52_lo) {
+                    upsert_extremes_memory(sym, ext);
+                }
+            }
+            let prev_close = points.first().and_then(|p| p.open.or(Some(p.price)));
+            return Ok(StockChartDetail {
+                symbol: sym.to_string(),
+                range: range.to_string(),
+                currency: "USD".into(),
+                prev_close,
+                source: "Binance K线".into(),
+                points: downsample_points(points, 420),
+                fifty_two_week_high: wk52_hi,
+                fifty_two_week_low: wk52_lo,
+            });
+        }
+        if let Ok((meta, points)) = fetch_yahoo_chart_raw(sym, range, false).await {
+            let fifty_two_week_high = meta["fiftyTwoWeekHigh"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let fifty_two_week_low = meta["fiftyTwoWeekLow"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0);
+            if range == "max" {
+                if let Some(ext) =
+                    compute_extremes_from_points(&points, fifty_two_week_high, fifty_two_week_low)
+                {
+                    upsert_extremes_memory(sym, ext);
+                }
+            }
+            return Ok(StockChartDetail {
+                symbol: sym.to_string(),
+                range: range.to_string(),
+                currency: meta["currency"].as_str().unwrap_or("USD").to_string(),
+                prev_close: meta["chartPreviousClose"]
+                    .as_f64()
+                    .or_else(|| meta["previousClose"].as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0),
+                source: "Yahoo Finance".into(),
+                points: downsample_points(points, 420),
+                fifty_two_week_high,
+                fifty_two_week_low,
+            });
+        }
+        let cg_points = fetch_coingecko_chart(sym, range)
+            .await
+            .map_err(AppError::Message)?;
+        let prev_close = cg_points.first().map(|p| p.price);
+        return Ok(StockChartDetail {
+            symbol: sym.to_string(),
+            range: range.to_string(),
+            currency: "USD".into(),
+            prev_close,
+            source: "CoinGecko".into(),
+            points: downsample_points(cg_points, 420),
+            fifty_two_week_high: None,
+            fifty_two_week_low: None,
+        });
+    }
+
     if range == "1d" && matches!(market, "CN" | "HK") && tencent_available(TencentService::Minute) {
         if let Some(code) = to_tencent_code(sym) {
             let fetched = fetch_tencent_quote(sym, "", &code, 260).await;
@@ -2172,6 +3203,38 @@ fn parse_tencent_monthly_extremes(bytes: &[u8], code: &str) -> Option<PriceExtre
 }
 
 async fn fetch_single_extremes(symbol: &str) -> Option<PriceExtremes> {
+    if detect_market(symbol) == "CRYPTO" {
+        let mut ext = match fetch_binance_klines_raw(symbol, "1w", 1000).await {
+            Ok(points) => compute_extremes_from_points(&points, None, None),
+            Err(_) => None,
+        };
+        if ext.is_none() {
+            if let Ok((meta, points)) = fetch_yahoo_chart_raw(symbol, "max", false).await {
+                let h52 = meta["fiftyTwoWeekHigh"].as_f64();
+                let l52 = meta["fiftyTwoWeekLow"].as_f64();
+                ext = compute_extremes_from_points(&points, h52, l52);
+            }
+        }
+        if let (Some(mut e), Some(base)) = (ext.clone(), crypto_base_asset(symbol)) {
+            let meta_snap = crypto_meta_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|(_, map)| map.get(&base).cloned()));
+            if let Some(snap) = meta_snap {
+                if let Some(ath) = snap.ath.filter(|v| *v > e.ath) {
+                    e.ath = ath;
+                    e.ath_ts = snap.ath_ts;
+                }
+                if let Some(atl) = snap.atl.filter(|v| *v > 0.0 && *v < e.atl) {
+                    e.atl = atl;
+                    e.atl_ts = snap.atl_ts;
+                }
+            }
+            return Some(e);
+        }
+        return ext;
+    }
+
     if let Ok((meta, points)) = fetch_yahoo_chart_raw(symbol, "max", false).await {
         let h52 = meta["fiftyTwoWeekHigh"].as_f64();
         let l52 = meta["fiftyTwoWeekLow"].as_f64();
@@ -2237,13 +3300,47 @@ pub async fn fetch_extremes_batch(
         }
     }
 
+    let mut updates: HashMap<String, PriceExtremes> = HashMap::new();
+    let mut fast_crypto_hydrated = 0usize;
+    if missing.iter().any(|s| detect_market(s) == "CRYPTO") {
+        let (meta_map, _) = fetch_crypto_meta_cached().await;
+        if !meta_map.is_empty() {
+            let mut still_missing = Vec::with_capacity(missing.len());
+            for sym in missing {
+                if detect_market(&sym) == "CRYPTO" {
+                    if let Some(snap) = crypto_base_asset(&sym).and_then(|b| meta_map.get(&b)) {
+                        if let (Some(ath), Some(atl)) = (snap.ath, snap.atl) {
+                            if ath > 0.0 && atl > 0.0 {
+                                let ext = PriceExtremes {
+                                    ath,
+                                    ath_ts: snap.ath_ts,
+                                    atl,
+                                    atl_ts: snap.atl_ts,
+                                    fetched_at: now,
+                                };
+                                if let Ok(mut fail_map) = extremes_fail().lock() {
+                                    fail_map.remove(&sym);
+                                }
+                                result_items.insert(sym.clone(), ext.clone());
+                                updates.insert(sym, ext);
+                                fast_crypto_hydrated += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                still_missing.push(sym);
+            }
+            missing = still_missing;
+        }
+    }
+
     let limit = batch_limit.min(EXTREMES_MAX_PER_CALL);
     let to_fetch: Vec<String> = missing.iter().take(limit).cloned().collect();
     let remaining = missing.len().saturating_sub(to_fetch.len());
 
-    let attempted = to_fetch.len();
-    let mut fetched_ok = 0usize;
-    let mut updates: HashMap<String, PriceExtremes> = HashMap::new();
+    let attempted = fast_crypto_hydrated + to_fetch.len();
+    let mut fetched_ok = fast_crypto_hydrated;
     if !to_fetch.is_empty() {
         let fetched: Vec<(String, Option<PriceExtremes>)> = stream::iter(to_fetch)
             .map(|sym| async move {
@@ -2310,7 +3407,7 @@ fn is_non_equity_symbol(symbol: &str) -> bool {
     upper.is_empty()
         || upper.starts_with('^')
         || upper.contains('=')
-        || upper.ends_with("-USD")
+        || is_crypto_symbol(&upper)
         || matches!(
             upper.as_str(),
             "000001.SS"
@@ -3677,6 +4774,24 @@ fn sparkline_cache() -> &'static std::sync::Mutex<SparklineCache> {
 
 async fn fetch_one_sparkline(symbol: &str) -> Option<Vec<ChartPoint>> {
     let market = detect_market(symbol);
+    if market == "CRYPTO" {
+        if let Ok(points) = fetch_binance_klines_raw(symbol, "30m", SPARKLINE_POINTS).await {
+            if points.len() >= 2 {
+                return Some(downsample_points(points, SPARKLINE_POINTS));
+            }
+        }
+        if let Ok((_, points)) = fetch_yahoo_chart_raw(symbol, "1d", false).await {
+            if points.len() >= 2 {
+                return Some(downsample_points(points, SPARKLINE_POINTS));
+            }
+        }
+        if let Ok(points) = fetch_coingecko_chart(symbol, "1d").await {
+            if points.len() >= 2 {
+                return Some(downsample_points(points, SPARKLINE_POINTS));
+            }
+        }
+        return None;
+    }
     if matches!(market, "CN" | "HK") && tencent_available(TencentService::Minute) {
         if let Some(code) = to_tencent_code(symbol) {
             match fetch_tencent_quote(symbol, "", &code, SPARKLINE_POINTS).await {
@@ -3886,6 +5001,154 @@ pub async fn fetch_fx_rates() -> Result<FxRates, AppError> {
     Ok(rates)
 }
 
+/// Built-in bilingual crypto index for instant Chinese/English symbol lookup.
+const CRYPTO_SEARCH_CATALOG: &[(&str, &str, &str)] = &[
+    ("BTC", "比特币", "bitcoin"),
+    ("ETH", "以太坊", "ethereum ether"),
+    ("SOL", "Solana", "索拉纳"),
+    ("BNB", "币安币", "binance coin"),
+    ("XRP", "瑞波币", "ripple"),
+    ("USDT", "泰达币 USDT", "tether stablecoin 稳定币"),
+    ("USDC", "USD Coin", "circle stablecoin 稳定币"),
+    ("DOGE", "狗狗币", "dogecoin"),
+    ("ADA", "艾达币", "cardano"),
+    ("TRX", "波场 TRON", "tron"),
+    ("AVAX", "雪崩 AVAX", "avalanche"),
+    ("SUI", "Sui", "sui network"),
+    ("TON", "Toncoin", "telegram ton"),
+    ("XLM", "恒星币", "stellar"),
+    ("HBAR", "Hedera", "hashgraph"),
+    ("LINK", "Chainlink", "链环 预言机"),
+    ("SHIB", "柴犬币", "shiba inu"),
+    ("DOT", "波卡 DOT", "polkadot"),
+    ("LTC", "莱特币", "litecoin"),
+    ("BCH", "比特币现金", "bitcoin cash"),
+    ("NEAR", "NEAR", "near protocol"),
+    ("APT", "Aptos", "aptos"),
+    ("ICP", "Internet Computer", "dfinity"),
+    ("ATOM", "Cosmos", "宇宙 阿童木"),
+    ("ETC", "以太坊经典", "ethereum classic"),
+    ("UNI", "Uniswap", "去中心化交易所 dex"),
+    ("AAVE", "Aave", "defi 借贷"),
+    ("HYPE", "Hyperliquid", "永续合约 dex"),
+    ("PEPE", "Pepe", "佩佩蛙 meme"),
+    ("ARB", "Arbitrum", "layer2 l2"),
+    ("OP", "Optimism", "layer2 l2"),
+    ("POL", "Polygon", "matic 马蹄 layer2"),
+    ("MNT", "Mantle", "layer2"),
+    ("STX", "Stacks", "比特币二层"),
+    ("IMX", "Immutable", "链游 layer2"),
+    ("STRK", "Starknet", "zk layer2"),
+    ("ZK", "ZKsync", "zk layer2"),
+    ("ONDO", "Ondo", "rwa 现实资产"),
+    ("ENA", "Ethena", "usde 合成美元"),
+    ("INJ", "Injective", "defi"),
+    ("JUP", "Jupiter", "solana dex"),
+    ("LDO", "Lido DAO", "以太坊质押"),
+    ("PENDLE", "Pendle", "收益代币化"),
+    ("CRV", "Curve", "稳定币 dex"),
+    ("CAKE", "PancakeSwap", "薄饼 dex"),
+    ("TAO", "Bittensor", "ai 人工智能"),
+    ("RENDER", "Render", "rndr 渲染 ai depin"),
+    ("FET", "ASI (FET)", "fetch.ai 人工智能"),
+    ("FIL", "Filecoin", "文件币 存储 depin"),
+    ("WLD", "Worldcoin", "世界币 ai"),
+    ("GRT", "The Graph", "索引 ai"),
+    ("THETA", "Theta", "视频流 depin"),
+    ("AR", "Arweave", "永存 存储 depin"),
+    ("TRUMP", "Official Trump", "特朗普 meme"),
+    ("PENGU", "Pudgy Penguins", "胖企鹅 meme"),
+    ("BONK", "Bonk", "solana meme"),
+    ("FLOKI", "Floki", "meme"),
+    ("WIF", "dogwifhat", "帽子狗 meme"),
+    ("DAI", "Dai", "makerdao 稳定币"),
+    ("PAXG", "PAX Gold 黄金", "paxos gold 黄金代币 rwa"),
+    ("OKB", "OKB", "欧易 平台币"),
+    ("BGB", "Bitget Token", "bitget 平台币"),
+    ("CRO", "Cronos", "crypto.com 平台币"),
+    ("KAS", "Kaspa", "pow 公链"),
+    ("ALGO", "Algorand", "公链"),
+    ("SEI", "Sei", "公链"),
+    ("XMR", "门罗币", "monero 隐私币"),
+];
+
+fn match_crypto_catalog(query: &str) -> Vec<SearchHit> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_base = q
+        .strip_suffix("-usdt")
+        .or_else(|| q.strip_suffix("-usdc"))
+        .or_else(|| q.strip_suffix("-usd"))
+        .unwrap_or(&q);
+    let allow_partial = !q.is_ascii() || q_base.len() >= 2;
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for &(base, zh_name, aliases) in CRYPTO_SEARCH_CATALOG {
+        let base_lo = base.to_ascii_lowercase();
+        let name_lo = zh_name.to_ascii_lowercase();
+        if base_lo == q_base || name_lo == q {
+            exact.push(SearchHit {
+                symbol: format!("{base}-USD"),
+                name: zh_name.to_string(),
+                market: "CRYPTO".into(),
+                exchange: "Crypto".into(),
+            });
+        } else if allow_partial
+            && (base_lo.starts_with(q_base)
+                || name_lo.contains(&q)
+                || aliases.split_whitespace().any(|tok| tok.contains(&q)))
+        {
+            partial.push(SearchHit {
+                symbol: format!("{base}-USD"),
+                name: zh_name.to_string(),
+                market: "CRYPTO".into(),
+                exchange: "Crypto".into(),
+            });
+        }
+    }
+    exact.extend(partial.into_iter().take(4));
+    exact.truncate(6);
+    exact
+}
+
+fn parse_coingecko_search(bytes: &[u8]) -> Vec<SearchHit> {
+    let Ok(body) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(coins) = body["coins"].as_array() else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    let mut seen_bases = HashSet::new();
+    for coin in coins.iter().take(10) {
+        let Some(sym) = coin["symbol"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        else {
+            continue;
+        };
+        if !seen_bases.insert(sym.clone()) {
+            continue;
+        }
+        let name = coin["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sym)
+            .to_string();
+        hits.push(SearchHit {
+            symbol: format!("{sym}-USD"),
+            name,
+            market: "CRYPTO".into(),
+            exchange: "Crypto".into(),
+        });
+    }
+    hits
+}
+
 pub async fn search_symbols(query: &str) -> Vec<SearchHit> {
     let q = query.trim();
     if q.is_empty() {
@@ -3896,8 +5159,10 @@ pub async fn search_symbols(query: &str) -> Vec<SearchHit> {
     let yahoo_url = format!(
         "https://query1.finance.yahoo.com/v1/finance/search?q={encoded}&quotesCount=10&newsCount=0"
     );
+    let cg_url = format!("https://api.coingecko.com/api/v3/search?query={encoded}");
+    let query_cg = q.chars().count() >= 2 && coingecko_available();
 
-    let (t_res, y_res) = tokio::join!(
+    let (t_res, y_res, cg_res) = tokio::join!(
         async {
             let bytes = traced_get_bytes("腾讯搜索", &tencent_url, None)
                 .await
@@ -3909,30 +5174,77 @@ pub async fn search_symbols(query: &str) -> Vec<SearchHit> {
                 .await
                 .ok()?;
             serde_json::from_slice::<Value>(&bytes).ok()
+        },
+        async {
+            if !query_cg {
+                return None;
+            }
+            match traced_get_bytes("CoinGecko 搜索", &cg_url, None).await {
+                Ok(bytes) if !looks_blocked(&bytes) => {
+                    coingecko_report(true);
+                    Some(bytes)
+                }
+                _ => {
+                    coingecko_report(false);
+                    None
+                }
+            }
         }
     );
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_crypto_bases = HashSet::new();
+
+    let mut push_hit = |hit: SearchHit| {
+        if hit.market == "CRYPTO" {
+            if let Some(base) = crypto_base_asset(&hit.symbol) {
+                if !seen_crypto_bases.insert(base) {
+                    return;
+                }
+            }
+        }
+        if seen.insert(hit.symbol.clone()) {
+            out.push(hit);
+        }
+    };
 
     // Direct 4-digit Taiwan stock shortcut (e.g. `2330` -> `2330.TW`)
     if q.len() == 4 && q.chars().all(|c| c.is_ascii_digit()) {
-        let tw = format!("{q}.TW");
-        if seen.insert(tw.clone()) {
-            out.push(SearchHit {
-                symbol: tw,
-                name: format!("台股上市 {q}"),
-                market: "TW".into(),
-                exchange: "TWSE".into(),
+        push_hit(SearchHit {
+            symbol: format!("{q}.TW"),
+            name: format!("台股上市 {q}"),
+            market: "TW".into(),
+            exchange: "TWSE".into(),
+        });
+    }
+
+    // Instant bilingual crypto catalog matches (e.g. `比特币`, `BTC`, `ETH`, `狗狗币`)
+    for hit in match_crypto_catalog(q) {
+        push_hit(hit);
+    }
+
+    // Direct explicit crypto pair shortcut (e.g. `AAVE-USD`, `PEPE-USDT`)
+    if is_crypto_symbol(q) {
+        if let Some(base) = crypto_base_asset(q) {
+            push_hit(SearchHit {
+                symbol: format!("{base}-USD"),
+                name: base,
+                market: "CRYPTO".into(),
+                exchange: "Crypto".into(),
             });
         }
     }
 
     if let Some(raw) = t_res {
         for hit in parse_tencent_smartbox(&raw) {
-            if seen.insert(hit.symbol.clone()) {
-                out.push(hit);
-            }
+            push_hit(hit);
+        }
+    }
+
+    if let Some(bytes) = cg_res {
+        for hit in parse_coingecko_search(&bytes) {
+            push_hit(hit);
         }
     }
 
@@ -3942,9 +5254,6 @@ pub async fn search_symbols(query: &str) -> Vec<SearchHit> {
                 let Some(sym) = item["symbol"].as_str().filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if !seen.insert(sym.to_string()) {
-                    continue;
-                }
                 let name = item["shortname"]
                     .as_str()
                     .or_else(|| item["longname"].as_str())
@@ -3956,7 +5265,7 @@ pub async fn search_symbols(query: &str) -> Vec<SearchHit> {
                     .unwrap_or("")
                     .to_string();
                 let market = detect_market(sym).to_string();
-                out.push(SearchHit {
+                push_hit(SearchHit {
                     symbol: sym.to_string(),
                     name,
                     market,
@@ -4531,5 +5840,243 @@ mod tests {
         assert_eq!(tw_fin.annual[0].as_of_date, "2025-12-31");
         assert_eq!(tw_fin.annual[0].revenue, Some(3800.0e9));
         assert_eq!(tw_fin.annual[0].net_income, Some(1710.0e9));
+    }
+
+    #[test]
+    fn crypto_symbol_detection_and_normalization_handle_standard_and_yahoo_ids() {
+        assert_eq!(detect_market("BTC-USD"), "CRYPTO");
+        assert_eq!(detect_market("eth-usdt"), "CRYPTO");
+        assert_eq!(detect_market("SOL-USDC"), "CRYPTO");
+        assert_eq!(detect_market("EURUSD=X"), "GLOBAL");
+        assert_eq!(detect_market("GC=F"), "GLOBAL");
+        assert_eq!(detect_market("BRK-B"), "US");
+
+        assert!(is_non_equity_symbol("BTC-USD"));
+        assert!(is_non_equity_symbol("ETH-USDT"));
+        assert!(is_non_equity_symbol("SOL-USDC"));
+        assert_eq!(to_tencent_batch_code("BTC-USD"), None);
+
+        assert_eq!(crypto_base_asset("BTC-USD").as_deref(), Some("BTC"));
+        assert_eq!(crypto_base_asset("1INCH-USD").as_deref(), Some("1INCH"));
+        assert_eq!(crypto_base_asset("C98-USD").as_deref(), Some("C98"));
+        assert_eq!(crypto_base_asset("TON11419-USD").as_deref(), Some("TON"));
+        assert_eq!(crypto_base_asset("SUI20947-USD").as_deref(), Some("SUI"));
+        assert_eq!(crypto_base_asset("PEPE24478-USD").as_deref(), Some("PEPE"));
+        assert_eq!(crypto_base_asset("-USD"), None);
+
+        assert_eq!(to_binance_pair("BTC-USD").as_deref(), Some("BTCUSDT"));
+        assert_eq!(to_binance_pair("TON11419-USD").as_deref(), Some("TONUSDT"));
+        assert_eq!(to_binance_pair("USDT-USD"), None);
+    }
+
+    #[test]
+    fn binance_batch_and_coingecko_meta_merge_live_market_cap_and_fallback() {
+        let binance_json = serde_json::json!([
+            {
+                "symbol": "BTCUSDT",
+                "priceChange": "2000.00",
+                "priceChangePercent": "2.000",
+                "prevClosePrice": "100000.00",
+                "lastPrice": "102000.00",
+                "openPrice": "100000.00",
+                "highPrice": "103500.00",
+                "lowPrice": "99500.00",
+                "volume": "25000.5",
+                "quoteVolume": "2550000000.0",
+                "closeTime": 1_796_290_000_000i64
+            },
+            {
+                "symbol": "PEPEUSDT",
+                "priceChange": "0.00000120",
+                "priceChangePercent": "10.00",
+                "lastPrice": "0.00001320",
+                "openPrice": "0.00001200",
+                "highPrice": "0.00001400",
+                "lowPrice": "0.00001180",
+                "volume": "15000000000000",
+                "quoteVolume": "195000000.0",
+                "closeTime": 1_796_290_000_000i64
+            }
+        ]);
+        let btc = WatchItem::simple("BTC-USD", "比特币", "CRYPTO");
+        let pepe = WatchItem::simple("PEPE-USD", "Pepe", "CRYPTO");
+        let usdt = WatchItem::simple("USDT-USD", "泰达币 USDT", "CRYPTO");
+        let mut pair_map: HashMap<String, Vec<WatchItem>> = HashMap::new();
+        pair_map.insert("BTCUSDT".into(), vec![btc.clone()]);
+        pair_map.insert("PEPEUSDT".into(), vec![pepe.clone()]);
+
+        let parsed_binance: HashMap<String, StockQuote> =
+            parse_binance_24hr_batch(&serde_json::to_vec(&binance_json).unwrap(), &pair_map)
+                .into_iter()
+                .map(|q| (q.symbol.clone(), q))
+                .collect();
+        assert_eq!(parsed_binance.len(), 2);
+        assert_eq!(parsed_binance["BTC-USD"].price, Some(102_000.0));
+        assert_eq!(parsed_binance["BTC-USD"].turnover, Some(2_550_000_000.0));
+        assert_eq!(parsed_binance["PEPE-USD"].volume, Some(15_000_000_000_000));
+
+        let cg_json = serde_json::json!([
+            {
+                "id": "bitcoin",
+                "symbol": "btc",
+                "name": "Bitcoin",
+                "current_price": 100_000.0,
+                "market_cap": 1_980_000_000_000.0,
+                "circulating_supply": 19_800_000.0,
+                "total_volume": 48_000_000_000.0,
+                "high_24h": 103_000.0,
+                "low_24h": 99_000.0,
+                "price_change_24h": 1_000.0,
+                "price_change_percentage_24h": 1.0,
+                "ath": 125_000.0,
+                "ath_date": "2026-10-15T12:00:00.000Z",
+                "atl": 67.81,
+                "atl_date": "2013-07-06T00:00:00.000Z",
+                "last_updated": "2026-12-03T11:30:00.000Z"
+            },
+            {
+                "id": "tether",
+                "symbol": "usdt",
+                "name": "Tether",
+                "current_price": 1.0002,
+                "market_cap": 140_000_000_000.0,
+                "circulating_supply": 139_972_000_000.0,
+                "total_volume": 85_000_000_000.0,
+                "high_24h": 1.0005,
+                "low_24h": 0.9998,
+                "price_change_24h": 0.0001,
+                "price_change_percentage_24h": 0.01,
+                "ath": 1.32,
+                "ath_date": "2018-07-24T00:00:00.000Z",
+                "atl": 0.57,
+                "atl_date": "2015-03-02T00:00:00.000Z",
+                "last_updated": "2026-12-03T11:30:00.000Z"
+            },
+            {
+                "id": "fake-btc",
+                "symbol": "btc",
+                "name": "Duplicate Low-Cap BTC",
+                "current_price": 0.01,
+                "market_cap": 1000.0
+            }
+        ]);
+        let meta = parse_coingecko_markets(&serde_json::to_vec(&cg_json).unwrap());
+        assert_eq!(meta["BTC"].coingecko_id.as_deref(), Some("bitcoin"));
+        assert_eq!(meta["BTC"].ath, Some(125_000.0));
+        assert!(meta["BTC"].ath_ts.is_some());
+
+        let merged = merge_crypto_quotes(&[btc, pepe, usdt], parsed_binance, &meta, true);
+        // BTC uses live Binance price (102,000) * CoinGecko circulating supply (19.8M)
+        assert_eq!(merged["BTC-USD"].source, "Binance 实时");
+        assert!((merged["BTC-USD"].market_cap.unwrap() - 2_019_600_000_000.0).abs() < 1.0);
+        // USDT is not on Binance USDT spot, so it seamlessly resolves from CoinGecko
+        assert_eq!(merged["USDT-USD"].source, "CoinGecko");
+        assert_eq!(merged["USDT-USD"].price, Some(1.0002));
+        assert_eq!(merged["USDT-USD"].market_cap, Some(140_000_000_000.0));
+        // PEPE resolves from Binance even without a CoinGecko entry
+        assert_eq!(merged["PEPE-USD"].price, Some(0.0000132));
+    }
+
+    #[test]
+    fn coinpaprika_and_binance_klines_and_coingecko_chart_parsers_work() {
+        let paprika = serde_json::json!([
+            {
+                "id": "btc-bitcoin",
+                "name": "Bitcoin",
+                "symbol": "BTC",
+                "circulating_supply": 19_800_000.0,
+                "last_updated": "2026-12-03T11:30:00Z",
+                "quotes": {
+                    "USD": {
+                        "price": 105_000.0,
+                        "volume_24h": 42_000_000_000.0,
+                        "market_cap": 2_079_000_000_000.0,
+                        "percent_change_24h": 5.0,
+                        "ath_price": 125_000.0,
+                        "ath_date": "2026-10-15T12:00:00Z"
+                    }
+                }
+            }
+        ]);
+        let pap_map = parse_coinpaprika_tickers(&serde_json::to_vec(&paprika).unwrap());
+        assert_eq!(pap_map["BTC"].source, "CoinPaprika");
+        assert!((pap_map["BTC"].change_24h.unwrap() - 5_000.0).abs() < 1e-4);
+
+        let klines = serde_json::json!([
+            [
+                1_760_000_000_000i64,
+                "90000",
+                "92000",
+                "89000",
+                "91000",
+                "1234.5"
+            ],
+            [
+                1_796_200_000_000i64,
+                "91000",
+                "105000",
+                "90500",
+                "102000",
+                "2345.6"
+            ]
+        ]);
+        let pts = parse_binance_klines(&serde_json::to_vec(&klines).unwrap()).unwrap();
+        assert_eq!(pts.len(), 2);
+        assert_eq!(pts[0].ts, 1_760_000_000);
+        assert_eq!(pts[1].high, Some(105_000.0));
+        let (h52, l52) = fifty_two_week_from_points(&pts, 1_796_290_000);
+        assert_eq!(h52, Some(105_000.0));
+        assert_eq!(l52, Some(90_500.0));
+
+        let cg_chart = serde_json::json!({
+            "prices": [[1_796_200_000_000.0, 25.5], [1_796_203_600_000.0, 26.2]],
+            "total_volumes": [[1_796_200_000_000.0, 5_100_000.0], [1_796_203_600_000.0, 5_240_000.0]]
+        });
+        let cg_pts = parse_coingecko_market_chart(&serde_json::to_vec(&cg_chart).unwrap()).unwrap();
+        assert_eq!(cg_pts.len(), 2);
+        assert_eq!(cg_pts[0].volume, Some(200_000));
+    }
+
+    #[test]
+    fn crypto_search_catalog_coingecko_search_and_legacy_index_upgrade() {
+        let zh_hits = match_crypto_catalog("比特币");
+        assert_eq!(zh_hits[0].symbol, "BTC-USD");
+        assert_eq!(zh_hits[0].market, "CRYPTO");
+
+        let en_hits = match_crypto_catalog("sol");
+        assert_eq!(en_hits[0].symbol, "SOL-USD");
+
+        // Single ASCII letter does not flood stock search with partial crypto matches
+        assert!(match_crypto_catalog("a").is_empty());
+
+        let cg_search = serde_json::json!({
+            "coins": [
+                {"id": "hyperliquid", "name": "Hyperliquid", "symbol": "hype"},
+                {"id": "hype-dup", "name": "Duplicate", "symbol": "HYPE"}
+            ]
+        });
+        let parsed = parse_coingecko_search(&serde_json::to_vec(&cg_search).unwrap());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].symbol, "HYPE-USD");
+        assert_eq!(parsed[0].market, "CRYPTO");
+
+        // Exact legacy 7 default indices get upgraded with BTC-USD; custom/empty lists stay untouched
+        let mut legacy = MarketsConfig {
+            indices: LEGACY_DEFAULT_INDICES
+                .iter()
+                .map(|s| WatchItem::simple(s, s, "US"))
+                .collect(),
+            ..MarketsConfig::default()
+        };
+        upgrade_legacy_default_indices(&mut legacy);
+        assert_eq!(legacy.indices.len(), 8);
+        assert_eq!(legacy.indices[7].symbol, "BTC-USD");
+
+        let mut custom = MarketsConfig {
+            indices: vec![],
+            ..MarketsConfig::default()
+        };
+        upgrade_legacy_default_indices(&mut custom);
+        assert!(custom.indices.is_empty());
     }
 }

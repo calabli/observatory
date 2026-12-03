@@ -18,6 +18,7 @@ import {
   type MarketFilter,
   resolveAthMarketCap,
   type ResolvedPool,
+  shortCryptoTicker,
   STALE_HINT,
   type StockQuote,
   toneColor,
@@ -364,11 +365,13 @@ export function MarketHeatmap({
     const showExtSub = rect.w >= 128 && rect.h >= 102 && !!ext;
     const showSub = rect.w >= 88 && rect.h >= 58;
     const showPct = rect.w >= 44 && rect.h >= 30;
-    // On tight US tiles (e.g. 503-stock S&P 500), show crisp ticker symbol just like Finviz!
+    // On tight US / CRYPTO tiles, show crisp ticker symbol just like Finviz / Coin360!
     const primaryLabel =
       rect.data.market === "US" && (tiny || compact)
         ? rect.data.symbol
-        : q?.name || rect.data.name || rect.data.symbol;
+        : rect.data.market === "CRYPTO" && (tiny || compact)
+          ? shortCryptoTicker(rect.data.symbol)
+          : q?.name || rect.data.name || rect.data.symbol;
     const pctText =
       metricMode === "change"
         ? fmtSigned(q?.changePercent, "%")
@@ -532,6 +535,7 @@ export function MarketHeatmap({
                     ["TW", "台股"],
                     ["CN", "A 股"],
                     ["HK", "港股"],
+                    ["CRYPTO", "虚拟货币"],
                     ["GLOBAL", "其他"],
                   ] as const
                 ).map(([m, label]) => (
@@ -744,7 +748,12 @@ export function MarketHeatmap({
             <strong>{fmtPrice(tip.quote?.price, tip.quote?.currency)}</strong>
             <span
               style={{
-                color: toneColor(trendTone(tip.quote?.change, colorScheme)),
+                color: toneColor(
+                  trendTone(
+                    tip.quote?.changePercent ?? tip.quote?.change,
+                    colorScheme,
+                  ),
+                ),
               }}
             >
               {fmtSigned(tip.quote?.change)} (

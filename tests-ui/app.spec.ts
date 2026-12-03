@@ -213,6 +213,114 @@ test("A failed Markets save keeps the last confirmed pool across navigation", as
   await expect(page.getByRole("alert")).toContainText("保存失败");
 });
 
+test("Markets displays the cryptocurrency pool with 24h details and sub-cent precision", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "markets_quotes") {
+      const items = (args?.items ?? []) as Array<{
+        symbol: string;
+        name: string;
+        market: string;
+      }>;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const quotes = items.map((it, idx) => {
+        const isPepe = it.symbol === "PEPE-USD";
+        const isBtc = it.symbol === "BTC-USD";
+        const price = isBtc ? 96500.25 : isPepe ? 0.0000132 : 100 + idx;
+        const change = isBtc ? 1850.5 : isPepe ? 0.0000012 : 2.5;
+        return {
+          symbol: it.symbol,
+          name: it.name,
+          market: it.market,
+          currency: "USD",
+          exchange: it.market === "CRYPTO" ? "Binance" : "US",
+          price,
+          prevClose: price - change,
+          change,
+          changePercent: isPepe ? 10.0 : 1.95,
+          open: price - change,
+          high: price * 1.02,
+          low: price * 0.98,
+          volume: isPepe ? 15_000_000_000_000 : 25_000,
+          marketCap: isBtc ? 1.92e12 : isPepe ? 5.5e9 : 2e10,
+          turnover: isBtc ? 4.2e10 : 1.8e8,
+          extendedPrice: null,
+          extendedChangePercent: null,
+          extendedLabel: null,
+          marketState: it.market === "CRYPTO" ? "24h 交易中" : "交易中",
+          source: it.market === "CRYPTO" ? "Binance 实时" : "Yahoo 实时",
+          quoteTime: nowSec,
+          sparkline: [],
+          error: null,
+        };
+      });
+      await route.fulfill({ json: { result: quotes } });
+    } else if (op === "markets_chart") {
+      const nowSec = Math.floor(Date.now() / 1000);
+      await route.fulfill({
+        json: {
+          result: {
+            symbol: args?.symbol ?? "BTC-USD",
+            range: args?.range ?? "1y",
+            currency: "USD",
+            prevClose: 94649.75,
+            source: "Binance K线",
+            points: [
+              {
+                ts: nowSec - 86400,
+                price: 94649.75,
+                open: 94000,
+                high: 95200,
+                low: 93800,
+                volume: 21000,
+              },
+              {
+                ts: nowSec,
+                price: 96500.25,
+                open: 94649.75,
+                high: 97000,
+                low: 94400,
+                volume: 25000,
+              },
+            ],
+          },
+        },
+      });
+    } else if (
+      op === "markets_extremes" ||
+      op === "markets_sparklines" ||
+      op === "markets_fx"
+    ) {
+      await route.fulfill({
+        json: {
+          result:
+            op === "markets_fx"
+              ? { rates: { CNY: 7.2 }, updatedAt: null, source: "test" }
+              : { items: {}, remaining: 0, attempted: 0, fetched: 0 },
+        },
+      });
+    } else {
+      await route.fallback();
+    }
+  });
+  await openPage(page, "市场行情");
+  await expect(
+    page.locator(".markets-indices-grid").getByText("比特币"),
+  ).toBeVisible();
+  await openPool(page, /虚拟货币 \(60\)/);
+  const canvas = page.locator(".markets-hm-canvas");
+  await expect(canvas).toHaveAttribute("aria-busy", "false");
+  await expect(canvas.locator(".markets-hm-tile")).toHaveCount(60);
+  await page.getByRole("button", { name: /列表/ }).click();
+  const pepeRow = page.locator("tr.markets-row", { hasText: "PEPE-USD" });
+  await expect(pepeRow).toContainText("$0.00001320");
+  await pepeRow.click();
+  await expect(page.locator(".markets-ohlc-grid")).toContainText("24H 成交额");
+  await expect(page.getByRole("tab", { name: "财报图" })).toHaveCount(0);
+});
+
 test("Subscription date fallback expires on rollover and subscription switch", async ({
   page,
 }) => {

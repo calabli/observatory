@@ -369,7 +369,7 @@ export function PoolEditorModal({
                     setSearchText(e.target.value);
                     setSearchOpen(true);
                   }}
-                  placeholder="搜索代码或名称添加到本板块，如 NVDA、2330、茅台、腾讯…"
+                  placeholder="搜索代码或名称添加到本板块，如 NVDA、2330、茅台、BTC…"
                   aria-label="搜索公司添加到板块"
                 />
               </label>
