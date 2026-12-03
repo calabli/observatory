@@ -75,6 +75,12 @@ export interface AuditCheckItem {
   summary: string;
 }
 
+export interface ScoreDeduction {
+  id: string;
+  label: string;
+  points: number;
+}
+
 export interface TokenAuditReport {
   days: number;
   scannedAt: number;
@@ -82,6 +88,7 @@ export interface TokenAuditReport {
   filesScanned: number;
   scanDirs: string[];
   healthScore: number;
+  scoreBreakdown?: ScoreDeduction[];
   totalTokens: number;
   totalTurns: number;
   avgContextTokens: number;
@@ -137,6 +144,24 @@ export function auditIssueCounts(checks: AuditCheckItem[]): {
     else ok += 1;
   }
   return { critical, warning, ok };
+}
+
+export function formatScoreSummary(
+  report: Pick<TokenAuditReport, "scoreBreakdown" | "checks" | "healthScore">,
+): string {
+  const breakdown = report.scoreBreakdown;
+  if (breakdown && breakdown.length > 0) {
+    return breakdown.map((d) => `${d.label} -${d.points}`).join(" · ");
+  }
+  const counts = auditIssueCounts(report.checks);
+  if (counts.critical > 0 || counts.warning > 0) {
+    const parts: string[] = [];
+    if (counts.critical > 0) parts.push(`${counts.critical} 项严重`);
+    if (counts.warning > 0) parts.push(`${counts.warning} 项提醒`);
+    if (counts.ok > 0) parts.push(`${counts.ok} 项达标`);
+    return parts.join(" · ");
+  }
+  return "4 项核心基线全部达标，无膨胀扣分";
 }
 
 export function largeToolHint(toolName: string): string {

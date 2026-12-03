@@ -1622,7 +1622,6 @@ html[data-theme="dark"]
   padding: 15px 16px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
   gap: 10px;
 }
 
@@ -1760,6 +1759,7 @@ html[data-theme="dark"]
   display: flex;
   flex-direction: column;
   gap: 4px;
+  margin-top: auto;
   padding-top: 8px;
   border-top: 1px solid var(--line);
   font-size: 11.5px;
@@ -1790,12 +1790,17 @@ html[data-theme="dark"]
 }
 
 .ta-kpi-foot {
-  margin: 0;
+  margin: auto 0 0;
   padding-top: 8px;
   border-top: 1px solid var(--line);
   font-size: 11.5px;
   color: var(--muted);
   line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.ta-score-foot {
+  color: var(--text-secondary);
 }
 
 .ta-foot-split {

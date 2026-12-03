@@ -26,6 +26,7 @@ import {
   estimateRotationSavingsPct,
   fmtAuditBytes,
   fmtAuditTokens,
+  formatScoreSummary,
   HANDOVER_PROMPT,
   largeToolHint,
   type SessionAuditRow,
@@ -660,6 +661,12 @@ export function TokenAuditPanel({
                   </span>
                 </div>
               </div>
+              <p
+                className={`ta-kpi-foot${(report.scoreBreakdown?.length ?? 0) > 0 ? " ta-score-foot" : ""}`}
+                title={formatScoreSummary(report)}
+              >
+                {formatScoreSummary(report)}
+              </p>
             </article>
 
             {/* 2. Avg Context / Turn */}

@@ -18,6 +18,7 @@ const {
   fmtAuditBytes,
   auditScoreMeta,
   auditIssueCounts,
+  formatScoreSummary,
   largeToolHint,
   estimateRotationSavingsPct,
   CONTEXT_HYGIENE_RULES,
@@ -60,6 +61,21 @@ test("auditScoreMeta, issueCounts, and rotation savings classify bloat threshold
 
   assert.equal(estimateRotationSavingsPct(80_000), 0);
   assert.equal(estimateRotationSavingsPct(250_000), 70);
+  assert.equal(
+    formatScoreSummary({
+      healthScore: 54,
+      checks: [],
+      scoreBreakdown: [
+        { id: "avg_context", label: "单轮上下文 ≥180k", points: 28 },
+        { id: "immortal_sessions", label: "4 个不朽会话", points: 18 },
+      ],
+    }),
+    "单轮上下文 ≥180k -28 · 4 个不朽会话 -18",
+  );
+  assert.equal(
+    formatScoreSummary({ healthScore: 100, checks: [], scoreBreakdown: [] }),
+    "4 项核心基线全部达标，无膨胀扣分",
+  );
   assert.match(largeToolHint("Bash"), /tail -n 80/);
   assert.match(largeToolHint("Read"), /行号/);
   assert.ok(CONTEXT_HYGIENE_RULES.zh.includes("100k"));

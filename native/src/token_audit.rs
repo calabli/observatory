@@ -76,6 +76,14 @@ pub struct TokenAuditQuery {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ScoreDeduction {
+    pub id: String,
+    pub label: String,
+    pub points: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenAuditReport {
     pub days: u32,
     pub scanned_at: i64,
@@ -83,6 +91,7 @@ pub struct TokenAuditReport {
     pub files_scanned: usize,
     pub scan_dirs: Vec<String>,
     pub health_score: u8,
+    pub score_breakdown: Vec<ScoreDeduction>,
     pub total_tokens: u64,
     pub total_turns: u64,
     pub avg_context_tokens: u64,
@@ -759,47 +768,68 @@ fn audit_codex_dir(
                 }
             }
 
-            if line.contains("\"function_call\"") && !line.contains("\"function_call_output\"") {
+            let maybe_call = line.contains("\"function_call\"")
+                || line.contains("\"custom_tool_call\"")
+                || line.contains("\"local_shell_call\"");
+            let maybe_large_output = line_len >= LARGE_TOOL_MIN_BYTES
+                && (line.contains("\"function_call_output\"")
+                    || line.contains("\"custom_tool_call_output\""));
+
+            if maybe_call || maybe_large_output {
                 if let Ok(obj) = serde_json::from_str::<Value>(&line) {
                     if let Some(payload) = obj.get("payload").and_then(Value::as_object) {
-                        if payload.get("type").and_then(Value::as_str) == Some("function_call") {
-                            if let (Some(cid), Some(name)) = (
-                                payload.get("call_id").and_then(Value::as_str),
-                                payload.get("name").and_then(Value::as_str),
-                            ) {
-                                call_id_to_name.insert(cid.to_string(), name.to_string());
+                        match payload.get("type").and_then(Value::as_str) {
+                            Some("function_call" | "custom_tool_call") => {
+                                if let (Some(cid), Some(name)) = (
+                                    payload.get("call_id").and_then(Value::as_str),
+                                    payload.get("name").and_then(Value::as_str),
+                                ) {
+                                    if !cid.is_empty() && !name.is_empty() {
+                                        call_id_to_name.insert(cid.to_string(), name.to_string());
+                                    }
+                                }
+                                continue;
                             }
+                            Some("local_shell_call") => {
+                                if let Some(cid) = payload.get("call_id").and_then(Value::as_str) {
+                                    if !cid.is_empty() {
+                                        call_id_to_name
+                                            .insert(cid.to_string(), "local_shell".to_string());
+                                    }
+                                }
+                                continue;
+                            }
+                            Some(ptype @ ("function_call_output" | "custom_tool_call_output"))
+                                if line_len >= LARGE_TOOL_MIN_BYTES =>
+                            {
+                                let ts_opt = obj
+                                    .get("timestamp")
+                                    .and_then(Value::as_str)
+                                    .and_then(parse_ts_secs);
+                                if let Some(ts) = ts_opt {
+                                    acc.observe_ts(ts);
+                                }
+                                if ts_opt.is_none_or(|ts| (cutoff_ts..=now_ts).contains(&ts)) {
+                                    let tool_name = payload
+                                        .get("call_id")
+                                        .and_then(Value::as_str)
+                                        .and_then(|cid| call_id_to_name.get(cid))
+                                        .map(String::as_str)
+                                        .unwrap_or(ptype);
+                                    let entry = large_by_tool
+                                        .entry(tool_name.to_string())
+                                        .or_insert((0, 0));
+                                    entry.0 += 1;
+                                    entry.1 += line_len;
+                                    acc.large_tool_calls += 1;
+                                    acc.large_tool_bytes += line_len;
+                                }
+                                continue;
+                            }
+                            _ => {}
                         }
                     }
                 }
-                continue;
-            }
-
-            if line.contains("\"function_call_output\"") && line_len >= LARGE_TOOL_MIN_BYTES {
-                if let Ok(obj) = serde_json::from_str::<Value>(&line) {
-                    let ts_opt = obj
-                        .get("timestamp")
-                        .and_then(Value::as_str)
-                        .and_then(parse_ts_secs);
-                    if let Some(ts) = ts_opt {
-                        acc.observe_ts(ts);
-                    }
-                    if ts_opt.is_none_or(|ts| (cutoff_ts..=now_ts).contains(&ts)) {
-                        let tool_name = obj
-                            .get("payload")
-                            .and_then(|p| p.get("call_id"))
-                            .and_then(Value::as_str)
-                            .and_then(|cid| call_id_to_name.get(cid))
-                            .map(String::as_str)
-                            .unwrap_or("function_call_output");
-                        let entry = large_by_tool.entry(tool_name.to_string()).or_insert((0, 0));
-                        entry.0 += 1;
-                        entry.1 += line_len;
-                        acc.large_tool_calls += 1;
-                        acc.large_tool_bytes += line_len;
-                    }
-                }
-                continue;
             }
         }
 
@@ -1338,36 +1368,62 @@ pub(crate) fn run_audit_with_roots(
         .filter(|a| a.severity == "warning")
         .count();
 
-    // Compute 0..=100 Context Health Score
+    // Compute 0..=100 Context Health Score and record exact deductions for UI display.
     let mut score: i32 = 100;
+    let mut score_breakdown: Vec<ScoreDeduction> = Vec::new();
+    let mut deduct = |id: &str, label: String, points: u8| {
+        score -= points as i32;
+        score_breakdown.push(ScoreDeduction {
+            id: id.to_string(),
+            label,
+            points,
+        });
+    };
+
     if avg_context_tokens >= 180_000 {
-        score -= 28;
+        deduct("avg_context", "单轮上下文 ≥180k".to_string(), 28);
     } else if avg_context_tokens >= IMMORTAL_AVG_CTX {
-        score -= 16;
+        deduct("avg_context", "单轮上下文 ≥100k".to_string(), 16);
     } else if avg_context_tokens >= 70_000 {
-        score -= 6;
+        deduct("avg_context", "单轮上下文 ≥70k".to_string(), 6);
     }
     if immortal_count >= 3 {
-        score -= 18;
+        deduct(
+            "immortal_sessions",
+            format!("{immortal_count} 个不朽会话"),
+            18,
+        );
     } else if immortal_count >= 1 {
-        score -= 9;
+        deduct(
+            "immortal_sessions",
+            format!("{immortal_count} 个不朽会话"),
+            9,
+        );
     }
     if critical_md > 0 {
-        score -= 18;
+        deduct("markdown_size", format!("{critical_md} 个文档超 50 KB"), 18);
     } else if warn_md > 0 {
-        score -= 6;
+        deduct("markdown_size", format!("{warn_md} 个文档偏大"), 6);
     }
     if critical_auto > 0 {
-        score -= 14;
+        deduct(
+            "automation_memory",
+            format!("{critical_auto} 个记忆超 50 KB"),
+            14,
+        );
     } else if warn_auto > 0 {
-        score -= 6;
+        deduct(
+            "automation_memory",
+            format!("{warn_auto} 个记忆超 20 KB"),
+            6,
+        );
     }
     if large_tool_bytes >= 50_000_000 {
-        score -= 16;
+        deduct("large_tool_outputs", "大输出 ≥50 MB".to_string(), 16);
     } else if large_tool_bytes >= 5_000_000 {
-        score -= 8;
+        deduct("large_tool_outputs", "大输出 ≥5 MB".to_string(), 8);
     } else if large_tool_calls >= 20 {
-        score -= 4;
+        deduct("large_tool_outputs", "大输出 ≥20 次".to_string(), 4);
     }
     let health_score = score.clamp(12, 100) as u8;
 
@@ -1484,6 +1540,7 @@ pub(crate) fn run_audit_with_roots(
         files_scanned,
         scan_dirs,
         health_score,
+        score_breakdown,
         total_tokens,
         total_turns,
         avg_context_tokens,
@@ -1707,6 +1764,81 @@ mod tests {
         assert_eq!(report.automations[0].status, "active");
         assert_eq!(report.automations[0].severity, "critical");
         assert!(report.health_score < 60);
+        let deducted: i32 = report.score_breakdown.iter().map(|d| d.points as i32).sum();
+        assert_eq!(
+            report.health_score,
+            (100 - deducted).clamp(12, 100) as u8,
+            "score_breakdown must account for every deducted point"
+        );
+        assert!(report
+            .score_breakdown
+            .iter()
+            .any(|d| d.id == "markdown_size"));
+    }
+
+    #[test]
+    fn codex_custom_tool_call_attributes_large_output_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let claude_dir = home.join(".claude");
+        let codex_dir = home.join(".codex");
+        std::fs::create_dir_all(codex_dir.join("sessions").join("2026")).unwrap();
+
+        let recent_ts = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let codex_log = codex_dir
+            .join("sessions")
+            .join("2026")
+            .join("rollout-custom.jsonl");
+        let mut cf = File::create(&codex_log).unwrap();
+        writeln!(
+            cf,
+            "{}",
+            serde_json::json!({
+                "timestamp": recent_ts,
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call", "call_id": "c-patch", "name": "apply_patch", "input": "function_call_output mention"}
+            })
+        )
+        .unwrap();
+        writeln!(
+            cf,
+            "{}",
+            serde_json::json!({
+                "timestamp": recent_ts,
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call_output", "call_id": "c-patch", "output": "z".repeat(12_000)}
+            })
+        )
+        .unwrap();
+        writeln!(
+            cf,
+            "{}",
+            serde_json::json!({
+                "timestamp": recent_ts,
+                "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": 10_000, "output_tokens": 500}
+                }}
+            })
+        )
+        .unwrap();
+
+        let db = Database::memory().unwrap();
+        let report = run_audit_with_roots(
+            &db,
+            &TokenAuditQuery {
+                days: Some(7),
+                app_type: Some("codex".to_string()),
+                scan_dirs: Some(vec![]),
+                ..Default::default()
+            },
+            home,
+            &claude_dir,
+            &codex_dir,
+        )
+        .unwrap();
+        assert_eq!(report.large_tool_calls, 1);
+        assert_eq!(report.large_tools[0].tool_name, "apply_patch");
     }
 
     #[test]
