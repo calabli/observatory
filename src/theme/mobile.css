@@ -1040,8 +1040,36 @@
   flex-wrap: wrap;
 }
 
-#observatory-root .obs-shell.mobile-shell .dm-pair-code-value strong {
-  font-size: 20px;
+#observatory-root .obs-shell.mobile-shell .dm-hero-actions {
+  width: 100%;
+}
+
+#observatory-root .obs-shell.mobile-shell .dm-hero-actions .button {
+  flex: 1;
+}
+
+#observatory-root .obs-shell.mobile-shell .dm-pair-code-digits {
+  font-size: 22px;
+}
+
+#observatory-root .obs-shell.mobile-shell .dm-device-controls {
+  width: 100%;
+  margin-left: 0;
+  justify-content: space-between;
+}
+
+#observatory-root .obs-shell.mobile-shell .dm-settings-body {
+  padding: 12px;
+}
+
+#observatory-root .obs-shell.mobile-shell .dm-code-box {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+#observatory-root .obs-shell.mobile-shell .dm-otp-box {
+  height: 42px;
+  font-size: 18px;
 }
 
 #observatory-root .obs-shell.mobile-shell .insights-modal,

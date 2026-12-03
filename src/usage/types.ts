@@ -65,13 +65,17 @@ export interface LanSettings {
   autoSync: boolean;
   autoSyncIntervalSecs: number;
 }
+export type DeviceMode = "sync" | "readonly" | "disabled";
+
 export interface Peer {
   deviceId: string;
   deviceName: string;
   host: string;
   port: number;
   enabled: boolean;
+  syncEnabled?: boolean;
   paired: boolean;
+  hasSnapshot?: boolean;
   lastSeenAt?: number;
   lastSyncAt?: number;
   lastError?: string;
@@ -81,6 +85,9 @@ export interface LanStatus {
   settings: LanSettings;
   local: DeviceInfo;
   devices: Peer[];
+  localAddresses?: string[];
+  pairCodeActive?: boolean;
+  pairCodeExpiresAt?: number | null;
 }
 export interface Discovered extends DeviceInfo {
   host: string;

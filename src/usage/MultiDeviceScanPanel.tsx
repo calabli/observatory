@@ -27,9 +27,11 @@ function DeviceRow({ device }: { device: DeviceScan }) {
   const detail =
     device.error ||
     (device.state === "not_participating"
-      ? device.enabled
-        ? "需要先完成配对"
-        : "设备已停用"
+      ? !device.enabled
+        ? "设备已停用"
+        : device.syncEnabled === false
+          ? "只读设备（仅查询，不同步）"
+          : "需要先完成配对"
       : device.completedAt
         ? `完成于 ${time(device.completedAt)}`
         : "");

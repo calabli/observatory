@@ -468,12 +468,13 @@ fn device_labels(devices: &DeviceSelection) -> Vec<String> {
     labels
 }
 
-/// The devices that are enabled and successfully paired.
+/// The devices that are enabled and queryable (paired sync devices and read-only devices).
 fn known_devices(db: &Database) -> Result<Vec<String>, AppError> {
+    let queryable = super::queryable_device_sql("lan_devices");
     db.with_connection(|conn| {
-        let mut statement = conn.prepare(
-            "SELECT device_id FROM lan_devices WHERE enabled = 1 AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || lan_devices.device_id)",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT device_id FROM lan_devices WHERE {queryable}"
+        ))?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
         for row in rows {

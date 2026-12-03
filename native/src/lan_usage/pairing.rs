@@ -19,6 +19,34 @@ pub fn generate(db: &Database) -> Result<(String, i64), AppError> {
     Ok((code, expiry))
 }
 
+/// Return the expiry timestamp (unix seconds) if a valid, unconsumed pairing code is active.
+pub fn active_code_expiry(db: &Database) -> Result<Option<i64>, AppError> {
+    db.with_read_connection(|conn| {
+        let raw: Option<String> = conn
+            .query_row("SELECT value FROM settings WHERE key=?1", [CODE_KEY], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let parts: Vec<_> = raw.split(':').collect();
+        let expires = parts
+            .get(1)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let attempts = parts
+            .get(2)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(5);
+        if expires >= chrono::Utc::now().timestamp() && attempts < 5 {
+            Ok(Some(expires))
+        } else {
+            Ok(None)
+        }
+    })
+}
+
 fn digest(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
@@ -136,7 +164,7 @@ fn accept_inner(
     tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![format!("lan_grant_v1:{peer}"), digest(&token)])?;
     if let Some((name, host, port, reverse_token)) = reverse {
         let now = chrono::Utc::now().timestamp();
-        tx.execute("INSERT INTO lan_devices (device_id,device_name,host,port,enabled,auto_sync,last_seen_at,created_at) VALUES (?1,?2,?3,?4,1,1,?5,?5) ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name,host=excluded.host,port=excluded.port,enabled=1,last_seen_at=excluded.last_seen_at", params![peer,name,host,port,now])?;
+        tx.execute("INSERT INTO lan_devices (device_id,device_name,host,port,enabled,auto_sync,last_seen_at,created_at) VALUES (?1,?2,?3,?4,1,1,?5,?5) ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name,host=excluded.host,port=excluded.port,enabled=1,auto_sync=1,last_error=NULL,last_seen_at=excluded.last_seen_at", params![peer,name,host,port,now])?;
         tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![format!("lan_outgoing_token_v1:{peer}"), reverse_token])?;
     }
     tx.commit()?;
@@ -165,4 +193,19 @@ pub fn incoming(db: &Database) -> Result<Vec<String>, AppError> {
         result.push(row?);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_code_expiry_tracks_generation_and_consumption() {
+        let db = Database::memory().unwrap();
+        assert_eq!(active_code_expiry(&db).unwrap(), None);
+        let (code, expiry) = generate(&db).unwrap();
+        assert_eq!(active_code_expiry(&db).unwrap(), Some(expiry));
+        let _token = accept(&db, &code, "peer-1").unwrap();
+        assert_eq!(active_code_expiry(&db).unwrap(), None);
+    }
 }

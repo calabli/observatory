@@ -416,6 +416,7 @@ function UsageWorkspaceImpl({
             const r = await usageCall<{
               scan: { imported: number; errors: string[] };
               peers: { deviceId: string; error?: string }[];
+              skippedReadOnly?: number;
             }>("sync", { automatic });
             if (mounted.current) {
               const errors = [
@@ -428,11 +429,15 @@ function UsageWorkspaceImpl({
                     : [],
                 ),
               ];
+              const skippedNote =
+                (r.skippedReadOnly ?? 0) > 0
+                  ? `（已跳过 ${r.skippedReadOnly} 台只读设备）`
+                  : "";
               setScanFeedback((previous) => ({
                 ...previous,
                 multi: {
                   errors,
-                  notice: `本机扫描完成，新增或更新 ${r.scan.imported} 条记录；已同步 ${r.peers.filter((p) => !p.error).length}/${r.peers.length} 台设备。`,
+                  notice: `本机扫描完成，新增或更新 ${r.scan.imported} 条记录；已同步 ${r.peers.filter((p) => !p.error).length}/${r.peers.length} 台同步设备${skippedNote}。`,
                 },
               }));
             }
@@ -530,6 +535,7 @@ function UsageWorkspaceImpl({
             deviceName: d.deviceName,
             local: false,
             enabled: d.enabled,
+            syncEnabled: d.syncEnabled !== false,
             paired: d.paired === true,
             lastSyncAt: d.lastSyncAt,
           })),

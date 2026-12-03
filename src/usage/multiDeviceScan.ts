@@ -15,6 +15,7 @@ export type Target = {
   deviceName: string;
   local: boolean;
   enabled: boolean;
+  syncEnabled?: boolean;
   paired: boolean;
   lastSyncAt?: number | null;
 };
@@ -46,7 +47,7 @@ export function batchStatus(devices: DeviceScan[]): ScanBatch["status"] {
   if (
     devices.some(
       (d) =>
-        (d.enabled && !d.paired && !d.local) ||
+        (d.enabled && d.syncEnabled !== false && !d.paired && !d.local) ||
         (d.state !== "completed" && d.state !== "not_participating"),
     )
   )
@@ -91,7 +92,9 @@ export class MultiDeviceScanCoordinator {
       devices: targets.map((t) => ({
         ...t,
         state:
-          t.local || (t.enabled && t.paired) ? "waiting" : "not_participating",
+          t.local || (t.enabled && t.syncEnabled !== false && t.paired)
+            ? "waiting"
+            : "not_participating",
       })),
     };
     this.publish(structuredClone(this.current));

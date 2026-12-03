@@ -206,6 +206,14 @@ pub async fn scan_request(
     key: &str,
     start: bool,
 ) -> Result<serde_json::Value, AppError> {
+    match storage::device_sync_state(db, device_id)? {
+        Some((true, true)) => {}
+        Some((true, false)) => {
+            return Err(AppError::Message("设备当前为只读模式，不会参与同步".into()))
+        }
+        Some((false, _)) => return Err(AppError::Message("设备已停用，不会参与同步".into())),
+        None => return Err(AppError::Message("设备未登记".into())),
+    }
     let (host, port) = storage::device_endpoint(db, device_id)?
         .ok_or_else(|| AppError::Message("设备未登记".into()))?;
     let token = db
@@ -342,6 +350,19 @@ async fn sync_device_inner(
     device_id: &str,
     trace: &mut SyncTrace,
 ) -> Result<usize, AppError> {
+    match storage::device_sync_state(db, device_id)? {
+        Some((true, true)) => {}
+        Some((true, false)) => {
+            return Err(AppError::Message("设备当前为只读模式，不会参与同步".into()));
+        }
+        Some((false, _)) => {
+            return Err(AppError::Message("设备已停用，不会参与同步".into()));
+        }
+        None => {
+            let _ = storage::record_sync_result(db, device_id, 0, Some("设备未登记"));
+            return Err(AppError::Message("设备未登记".to_string()));
+        }
+    }
     let (host, port) = match storage::device_endpoint(db, device_id)? {
         Some(v) => v,
         None => {
@@ -451,19 +472,20 @@ fn clear_revoked_token(db: &Database, device_id: &str, token: &str) -> Result<()
     Ok(())
 }
 
-/// Sync every enabled, registered device and return the result of each one.
+/// Sync every enabled, paired sync-mode device (skipping read-only, disabled, unpaired, and local devices).
 pub async fn sync_all(db: &Arc<Database>) -> Vec<(String, Result<usize, String>)> {
     let devices = match storage::list_devices(db) {
         Ok(v) => v,
         Err(e) => return vec![(String::new(), Err(e.to_string()))],
     };
+    let own_id = identity::device_id(db).unwrap_or_default();
     let mut out = Vec::new();
     for device in devices {
-        if !device.enabled {
+        if !device.enabled || !device.sync_enabled || !device.paired {
             continue;
         }
         // Skip ourselves
-        if device.device_id == identity::device_id(db).unwrap_or_default() {
+        if device.device_id == own_id {
             continue;
         }
         let result = match sync_device(db, &device.device_id).await {

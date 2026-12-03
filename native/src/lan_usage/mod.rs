@@ -283,6 +283,33 @@ pub struct UsageExport {
     pub daily: Vec<DailyRollupRow>,
 }
 
+/// Return local LAN IPv4 addresses sorted with private LAN subnets first.
+pub fn local_addresses() -> Vec<String> {
+    interfaces::local_ipv4_addresses()
+}
+
+/// SQL predicate (given alias `a` for `lan_devices`) for devices included in usage queries.
+/// - `a.enabled = 1` is always required (disabled devices stay out of queries and sync).
+/// - Sync devices (`a.auto_sync != 0`) require an active outbound pairing token.
+/// - Read-only devices (`a.auto_sync = 0`) are queryable when paired OR when they already hold
+///   locally cached snapshot/event/daily rows (e.g., retired or offline archived machines).
+pub(crate) fn queryable_device_sql(alias: &str) -> String {
+    format!(
+        "{alias}.enabled = 1 AND (\
+            EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || {alias}.device_id) \
+            OR ({alias}.auto_sync = 0 AND (\
+                EXISTS (SELECT 1 FROM lan_usage_snapshots s WHERE s.device_id = {alias}.device_id AND s.payload IS NOT NULL) \
+                OR EXISTS (SELECT 1 FROM lan_usage_events e WHERE e.device_id = {alias}.device_id) \
+                OR EXISTS (SELECT 1 FROM lan_usage_daily y WHERE y.device_id = {alias}.device_id)\
+            ))\
+        )"
+    )
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// The connection state of one device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -294,11 +321,18 @@ pub struct LanDeviceStatus {
     /// Whether the device is registered in the local database (only registered devices are pulled).
     pub registered: bool,
     pub enabled: bool,
+    /// Whether the device participates in automatic and manual syncs.
+    /// When `enabled == true` and `sync_enabled == false`, the device is read-only (queryable from local snapshot, skipped during sync).
+    #[serde(default = "default_true")]
+    pub sync_enabled: bool,
     pub paired: bool,
+    /// Whether local cached usage data (snapshot, events, or daily rollups) exists for this device.
+    #[serde(default)]
+    pub has_snapshot: bool,
     pub last_seen_at: Option<i64>,
     pub last_sync_at: Option<i64>,
     pub last_error: Option<String>,
-    /// How many rows the last sync pulled in.
+    /// Total cached request count imported from this device (detail events + daily rollups).
     pub last_imported: i64,
 }
 

@@ -741,6 +741,7 @@ pub fn action_label(op: &str, args: &Value) -> Option<&'static str> {
         "lan_connect" => "连接设备",
         "lan_disconnect" => "断开设备",
         "lan_device_enabled" => "启用 / 停用设备",
+        "lan_device_mode" => "切换设备同步模式",
         "lan_pair_code" => "生成配对码",
         "lan_incoming_revoke" => "撤销入站授权",
         "usage_api_key_rotate" => "生成只读 API 密钥",

@@ -371,18 +371,20 @@ pub fn database(db: &Database) -> Result<Arc<Database>, AppError> {
 /// machine's records, so totals can come from the local database instead of rebuilding the
 /// projection.
 pub fn has_peer_snapshots(conn: &Connection) -> Result<bool, AppError> {
+    let queryable = super::queryable_device_sql("d");
     conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM lan_devices d
-            WHERE d.enabled = 1
-              AND d.device_id <> COALESCE((SELECT value FROM settings WHERE key = 'lan_device_id'), '')
-              AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || d.device_id)
-              AND (
-                  EXISTS (SELECT 1 FROM lan_usage_snapshots s WHERE s.device_id = d.device_id AND s.payload IS NOT NULL)
-                  OR EXISTS (SELECT 1 FROM lan_usage_events e WHERE e.device_id = d.device_id)
-                  OR EXISTS (SELECT 1 FROM lan_usage_daily y WHERE y.device_id = d.device_id)
-              )
-        )",
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM lan_devices d
+                WHERE {queryable}
+                  AND d.device_id <> COALESCE((SELECT value FROM settings WHERE key = 'lan_device_id'), '')
+                  AND (
+                      EXISTS (SELECT 1 FROM lan_usage_snapshots s WHERE s.device_id = d.device_id AND s.payload IS NOT NULL)
+                      OR EXISTS (SELECT 1 FROM lan_usage_events e WHERE e.device_id = d.device_id)
+                      OR EXISTS (SELECT 1 FROM lan_usage_daily y WHERE y.device_id = d.device_id)
+                  )
+            )"
+        ),
         [],
         |r| r.get(0),
     )
@@ -445,9 +447,16 @@ fn build_or_reuse(
         include_local,
         peers.map(|list| list.to_vec()),
     );
+    let queryable = super::queryable_device_sql("d");
     if let Some(peers) = peers {
         for peer in peers {
-            let exists: bool = read.query_row("SELECT EXISTS(SELECT 1 FROM lan_devices WHERE device_id = ?1 AND enabled = 1 AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || lan_devices.device_id))", [peer], |r| r.get(0)).map_err(sql_error)?;
+            let exists: bool = read
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM lan_devices d WHERE d.device_id = ?1 AND {queryable})"),
+                    [peer],
+                    |r| r.get(0),
+                )
+                .map_err(sql_error)?;
             if !exists {
                 return Err(AppError::Message("设备不存在或未启用".into()));
             }
@@ -463,7 +472,7 @@ fn build_or_reuse(
         }
     }
 
-    // Device set filter: `None` means all enabled paired devices.
+    // Device set filter: `None` means all enabled queryable devices (sync + read-only).
     let peer_filter = match peers {
         None => String::new(),
         Some(list) => format!(
@@ -475,7 +484,11 @@ fn build_or_reuse(
         ),
     };
     let peer_rows: Vec<PeerRow> = {
-        let mut stmt = read.prepare(&format!("SELECT d.device_id, d.device_name, s.payload FROM lan_devices d LEFT JOIN lan_usage_snapshots s ON d.device_id = s.device_id WHERE d.enabled = 1 AND EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || d.device_id) AND d.device_id <> ?1{peer_filter} ORDER BY d.device_id")).map_err(sql_error)?;
+        let mut stmt = read
+            .prepare(&format!(
+                "SELECT d.device_id, d.device_name, s.payload FROM lan_devices d LEFT JOIN lan_usage_snapshots s ON d.device_id = s.device_id WHERE {queryable} AND d.device_id <> ?1{peer_filter} ORDER BY d.device_id"
+            ))
+            .map_err(sql_error)?;
         let rows = stmt
             .query_map(params![device_id], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -675,6 +688,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn local_writes_reuse_the_peer_base_and_peer_syncs_replace_it() {
         let local = Database::memory().unwrap();
         let peer = Database::memory().unwrap();
@@ -1064,5 +1078,58 @@ mod tests {
         assert_eq!(combined.total_requests, native.total_requests);
         assert_eq!(combined.total_input_tokens, native.total_input_tokens);
         assert_eq!(combined.total_cost, native.total_cost);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_only_devices_remain_queryable_but_are_skipped_during_sync() {
+        let local = Arc::new(Database::memory().unwrap());
+        let peer = Database::memory().unwrap();
+        seed(&local, "proxy");
+        seed(&peer, "proxy");
+        let export = connect(&local, &peer);
+        let peer_id = export.device.device_id.clone();
+
+        // Switch peer to read-only (enabled=true, sync_enabled=false): still queryable in all-device and single-peer views.
+        storage::set_device_mode(&local, &peer_id, true, false).unwrap();
+        assert!(local.with_read_connection(has_peer_snapshots).unwrap());
+        assert_eq!(total_requests(&local), 2);
+        assert_eq!(
+            database_for_peer(&local, &peer_id)
+                .unwrap()
+                .get_usage_summary(None, None, None, None, None)
+                .unwrap()
+                .total_requests,
+            1
+        );
+
+        // Authorized export writes and sync_all must skip / reject read-only devices.
+        let mut updated = export.clone();
+        updated.events[0].request_id = "updated-after-readonly".into();
+        assert!(storage::store_authorized_export(&local, &updated, "test-token").is_err());
+        assert!(super::super::client::sync_all(&local).await.is_empty());
+        assert!(super::super::client::sync_device(&local, &peer_id)
+            .await
+            .is_err());
+
+        // Even after revoking outbound pairing token, an archived read-only device with cached snapshots stays queryable.
+        local
+            .delete_setting(&format!("lan_outgoing_token_v1:{peer_id}"))
+            .unwrap();
+        assert!(local.with_read_connection(has_peer_snapshots).unwrap());
+        assert_eq!(total_requests(&local), 2);
+        assert_eq!(
+            database_for_peer(&local, &peer_id)
+                .unwrap()
+                .get_usage_summary(None, None, None, None, None)
+                .unwrap()
+                .total_requests,
+            1
+        );
+
+        // Switching an unpaired device back to sync mode hides it from queries until re-paired.
+        storage::set_device_mode(&local, &peer_id, true, true).unwrap();
+        assert!(!local.with_read_connection(has_peer_snapshots).unwrap());
+        assert_eq!(total_requests(&local), 1);
     }
 }

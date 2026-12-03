@@ -96,3 +96,29 @@ test("prevents overlapping batches and obeys concurrency", async () => {
   await pending;
   assert.ok(peak <= 2);
 });
+test("read-only devices are skipped during multi-device scan and do not block completion", async () => {
+  const started = [],
+    synced = [];
+  const t = transport();
+  t.startRemote = async (id) => {
+    started.push(id);
+    return { jobId: id };
+  };
+  t.syncRemote = async (id) => {
+    synced.push(id);
+    return { imported: 1 };
+  };
+  const r = await new MultiDeviceScanCoordinator(t, () => {}).start("ro", [
+    target("local"),
+    target("sync-peer", { syncEnabled: true }),
+    target("ro-paired", { syncEnabled: false, paired: true }),
+    target("ro-archived", { syncEnabled: false, paired: false }),
+  ]);
+  assert.equal(r.status, "completed");
+  assert.deepEqual(started, ["sync-peer"]);
+  assert.deepEqual(synced, ["sync-peer"]);
+  assert.deepEqual(
+    r.devices.map((d) => d.state),
+    ["completed", "completed", "not_participating", "not_participating"],
+  );
+});

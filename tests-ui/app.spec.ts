@@ -1552,3 +1552,176 @@ test("The top bar reports partial, failed, and successful refreshes", async ({
   await refresh.click();
   await expect(result).toHaveText("同步完成");
 });
+
+test("Multi-device separates sync and read-only devices, skips read-only on sync, and pairs via modal", async ({
+  page,
+}) => {
+  let devices = [
+    {
+      deviceId: "peer-sync",
+      deviceName: "工作室 Mac mini",
+      host: "192.168.1.30",
+      port: 17891,
+      enabled: true,
+      syncEnabled: true,
+      paired: true,
+      hasSnapshot: true,
+      lastSyncAt: 1764700000,
+      lastImported: 120,
+    },
+    {
+      deviceId: "peer-ro",
+      deviceName: "旧工作站归档",
+      host: "192.168.1.40",
+      port: 17891,
+      enabled: true,
+      syncEnabled: false,
+      paired: false,
+      hasSnapshot: true,
+      lastSyncAt: 1764600000,
+      lastImported: 450,
+    },
+  ];
+  const modeCalls: Array<{ deviceId: string; mode: string }> = [];
+  const connectCalls: Array<Record<string, unknown>> = [];
+  const disconnectCalls: string[] = [];
+
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "lan_status") {
+      await route.fulfill({
+        json: {
+          result: {
+            settings: {
+              sharedAppTypes: ["claude", "codex"],
+              enabled: true,
+              port: 17891,
+              deviceName: "主力 MacBook",
+              autoSync: true,
+              autoSyncIntervalSecs: 300,
+            },
+            local: {
+              deviceId: "local-dev",
+              deviceName: "主力 MacBook",
+              appVersion: "0.1.39",
+              platform: "macos",
+              startedAt: 1764700000,
+            },
+            devices,
+            localAddresses: ["192.168.1.24"],
+            pairCodeActive: false,
+            pairCodeExpiresAt: null,
+          },
+        },
+      });
+    } else if (op === "lan_incoming_list") {
+      await route.fulfill({ json: { result: [] } });
+    } else if (op === "usage_api_key_status") {
+      await route.fulfill({ json: { result: { configured: false } } });
+    } else if (op === "lan_discover") {
+      await route.fulfill({ json: { result: [] } });
+    } else if (op === "lan_device_mode") {
+      modeCalls.push({ deviceId: args.deviceId, mode: args.mode });
+      devices = devices.map((d) =>
+        d.deviceId === args.deviceId
+          ? {
+              ...d,
+              enabled: args.mode !== "disabled",
+              syncEnabled: args.mode === "sync",
+            }
+          : d,
+      );
+      await route.fulfill({ json: { result: true } });
+    } else if (op === "sync") {
+      const skippedReadOnly = devices.filter(
+        (d) => d.enabled && !d.syncEnabled,
+      ).length;
+      await route.fulfill({
+        json: {
+          result: {
+            scan: { imported: 0, errors: [] },
+            peers: devices
+              .filter((d) => d.enabled && d.syncEnabled && d.paired)
+              .map((d) => ({ deviceId: d.deviceId, imported: 3 })),
+            skippedReadOnly,
+          },
+        },
+      });
+    } else if (op === "lan_connect") {
+      connectCalls.push(args);
+      await route.fulfill({
+        json: {
+          result: {
+            syncPending: true,
+            readOnlyAfterSync: Boolean(args.readOnlyAfterSync),
+          },
+        },
+      });
+    } else if (op === "lan_disconnect") {
+      disconnectCalls.push(args.deviceId);
+      devices = devices.filter((d) => d.deviceId !== args.deviceId);
+      await route.fulfill({ json: { result: { remoteRevoked: true } } });
+    } else {
+      await route.fallback();
+    }
+  });
+
+  await openPage(page, "多设备");
+  // Local LAN IP is visible and sync/read-only groups are distinct.
+  await expect(page.getByText("192.168.1.24:17891")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "同步全部 (1)" }),
+  ).toBeVisible();
+
+  const syncCard = page.locator('[data-device-id="peer-sync"]');
+  const roCard = page.locator('[data-device-id="peer-ro"]');
+  await expect(syncCard).toHaveAttribute("data-device-mode", "sync");
+  await expect(roCard).toHaveAttribute("data-device-mode", "readonly");
+  // Sync card has an inline sync action button; read-only card has none.
+  await expect(
+    syncCard.getByRole("button", { name: "同步", exact: true }),
+  ).toHaveCount(1);
+  await expect(
+    roCard.getByRole("button", { name: "同步", exact: true }),
+  ).toHaveCount(0);
+
+  // Sync All reports skipped read-only devices.
+  await page.getByRole("button", { name: "同步全部 (1)" }).click();
+  await expect(page.getByRole("status")).toContainText("已跳过 1 台只读设备");
+
+  // Switching the sync device to read-only updates mode and disables Sync All (0).
+  await syncCard.getByRole("radio", { name: "只读" }).click();
+  await expect(syncCard).toHaveAttribute("data-device-mode", "readonly");
+  await expect(
+    page.getByRole("button", { name: "同步全部 (0)" }),
+  ).toBeDisabled();
+  expect(modeCalls).toContainEqual({
+    deviceId: "peer-sync",
+    mode: "readonly",
+  });
+
+  // Inline 2-step removal works without native confirm().
+  await roCard.getByRole("button", { name: "移除 旧工作站归档" }).click();
+  await roCard.getByRole("button", { name: "确认移除" }).click();
+  await expect(roCard).toHaveCount(0);
+  expect(disconnectCalls).toEqual(["peer-ro"]);
+
+  // Unified Add Device modal supports manual IP + 6-box OTP + readOnlyAfterSync.
+  await page.getByRole("button", { name: "添加设备" }).click();
+  await page.getByRole("tab", { name: "手动输入 IP" }).click();
+  await page.getByLabel("对方局域网地址").fill("http://192.168.1.88:17891/");
+  await expect(page.getByText("已自动识别并清理 http:// 前缀")).toBeVisible();
+  const firstOtp = page.getByLabel("对方的配对码 第 1 位");
+  await firstOtp.fill("482915");
+  await page
+    .getByRole("checkbox", { name: /首次同步完成后自动设为只读/ })
+    .check();
+  await page.getByRole("button", { name: "确认连接" }).click();
+  expect(connectCalls).toEqual([
+    {
+      host: "192.168.1.88:17891",
+      code: "482915",
+      readOnlyAfterSync: true,
+    },
+  ]);
+});

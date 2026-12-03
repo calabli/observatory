@@ -1,4 +1,4 @@
-import type { LanStatus, NativeStatus } from "./types";
+import type { DeviceMode, LanStatus, NativeStatus, Peer } from "./types";
 import { customTimeRange, presetRange, type RangePreset } from "./timeRange";
 import { localDayKey, localDayStart } from "./useLocalDayKey";
 import { getFreshInputTokens, type RequestLog } from "../types/usage";
@@ -18,17 +18,38 @@ export type ScanFeedback = { notice: string; errors: string[] };
 
 export type SyncResult = {
   scan: { errors: string[] };
-  peers: { error?: string }[];
+  peers: { deviceId?: string; imported?: number; error?: string }[];
+  skippedReadOnly?: number;
 };
 
 export function countSyncFailures({ scan, peers }: SyncResult): number {
   return scan.errors.length + peers.filter((peer) => peer.error).length;
 }
 
+export function deviceMode(
+  peer: Pick<Peer, "enabled" | "syncEnabled">,
+): DeviceMode {
+  if (!peer.enabled) return "disabled";
+  return peer.syncEnabled === false ? "readonly" : "sync";
+}
+
+export function isQueryablePeer(
+  peer: Pick<
+    Peer,
+    "enabled" | "paired" | "syncEnabled" | "hasSnapshot" | "lastImported"
+  >,
+): boolean {
+  if (!peer.enabled) return false;
+  if (peer.paired) return true;
+  return (
+    peer.syncEnabled === false &&
+    (peer.hasSnapshot === true || (peer.lastImported ?? 0) > 0)
+  );
+}
+
 export function usagePeers(lan: LanStatus | undefined) {
   return (lan?.devices ?? []).filter(
-    (peer) =>
-      peer.enabled && peer.paired && peer.deviceId !== lan?.local?.deviceId,
+    (peer) => isQueryablePeer(peer) && peer.deviceId !== lan?.local?.deviceId,
   );
 }
 

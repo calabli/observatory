@@ -42,6 +42,30 @@ pub(super) fn broadcast_interfaces() -> io::Result<Vec<BroadcastInterface>> {
     Ok(interfaces)
 }
 
+fn sort_lan_ipv4(addrs: &mut [Ipv4Addr]) {
+    addrs.sort_by_key(|ip| {
+        let rank = match ip.octets() {
+            [192, 168, _, _] => 0u8,
+            [10, _, _, _] => 1u8,
+            [172, b, _, _] if (16..=31).contains(&b) => 2u8,
+            [169, 254, _, _] => 4u8,
+            _ => 3u8,
+        };
+        (rank, *ip)
+    });
+}
+
+pub(super) fn local_ipv4_addresses() -> Vec<String> {
+    let mut addrs: Vec<Ipv4Addr> = broadcast_interfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|iface| iface.address)
+        .collect();
+    sort_lan_ipv4(&mut addrs);
+    addrs.dedup();
+    addrs.into_iter().map(|ip| ip.to_string()).collect()
+}
+
 #[cfg(unix)]
 fn platform_interfaces() -> io::Result<Vec<BroadcastInterface>> {
     let mut head = std::ptr::null_mut();
@@ -197,5 +221,31 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn sorts_private_lan_ipv4_addresses_before_public_and_link_local() {
+        let mut addrs: Vec<Ipv4Addr> = [
+            "169.254.10.2",
+            "198.51.100.5",
+            "172.20.1.9",
+            "10.0.0.4",
+            "192.168.1.24",
+        ]
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        sort_lan_ipv4(&mut addrs);
+        let ordered: Vec<String> = addrs.into_iter().map(|ip| ip.to_string()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "192.168.1.24",
+                "10.0.0.4",
+                "172.20.1.9",
+                "198.51.100.5",
+                "169.254.10.2"
+            ]
+        );
     }
 }

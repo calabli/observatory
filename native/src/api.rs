@@ -789,26 +789,47 @@ impl UsageBackend {
     async fn dispatch(&self, op: &str, args: Value) -> Result<Value, AppError> {
         match op {
             "activity_list" => {
-                let kind = args.get("kind").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
                 let before = args.get("beforeId").and_then(Value::as_i64);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as u32;
-                let hide_polling = args.get("hidePolling").and_then(Value::as_bool).unwrap_or(false);
-                self.call_blocking(move |db| to_json(crate::activity::list(db, kind.as_deref(), before, limit, hide_polling)?))
-                    .await
+                let hide_polling = args
+                    .get("hidePolling")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.call_blocking(move |db| {
+                    to_json(crate::activity::list(
+                        db,
+                        kind.as_deref(),
+                        before,
+                        limit,
+                        hide_polling,
+                    )?)
+                })
+                .await
             }
             "activity_detail" => {
                 let id = args
                     .get("id")
                     .and_then(Value::as_i64)
                     .ok_or_else(|| AppError::InvalidInput("Missing id".into()))?;
-                self.call_blocking(move |db| Ok(crate::activity::detail(db, id)?.unwrap_or(Value::Null)))
-                    .await
+                self.call_blocking(move |db| {
+                    Ok(crate::activity::detail(db, id)?.unwrap_or(Value::Null))
+                })
+                .await
             }
             "subscriptions_get" => {
-                self.call_blocking(move |db| to_json(crate::subscriptions::load(db)?)).await
+                self.call_blocking(move |db| to_json(crate::subscriptions::load(db)?))
+                    .await
             }
             "subscriptions_save" => {
-                let records = serde_json::from_value(args.get("subscriptions").cloned().unwrap_or(Value::Null)).map_err(|_| AppError::InvalidInput("订阅列表无效".into()))?;
+                let records = serde_json::from_value(
+                    args.get("subscriptions").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|_| AppError::InvalidInput("订阅列表无效".into()))?;
                 self.call_blocking(move |db| {
                     crate::subscriptions::save(db, records)?;
                     Ok(json!(true))
@@ -913,11 +934,15 @@ impl UsageBackend {
                     .and_then(|map| map.remove("dailyLimit"))
                     .and_then(|value| value.as_u64())
                     .map(|value| value.min(366) as usize);
-                let query = serde_json::from_value(query_args).map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                let query = serde_json::from_value(query_args)
+                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
                 let db = self.db.clone();
-                let mut value = tokio::task::spawn_blocking(move || lan_usage::public_api::local_summary(&db, query)).await
-                    .map_err(|e| AppError::Message(e.to_string()))?
-                    .map_err(structured_usage_error)?;
+                let mut value = tokio::task::spawn_blocking(move || {
+                    lan_usage::public_api::local_summary(&db, query)
+                })
+                .await
+                .map_err(|e| AppError::Message(e.to_string()))?
+                .map_err(structured_usage_error)?;
                 if let Some(limit) = daily_limit {
                     if let Some(daily) = value.get_mut("daily").and_then(Value::as_array_mut) {
                         if daily.len() > limit {
@@ -930,28 +955,40 @@ impl UsageBackend {
             }
             "subscription_cycle_usage" => {
                 // The usage within the current quota cycle; the response body matches `subscription_usage`.
-                let query = serde_json::from_value(args).map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                let query = serde_json::from_value(args)
+                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
                 let db = self.db.clone();
-                tokio::task::spawn_blocking(move || lan_usage::public_api::local_cycle_summary(&db, query)).await
-                    .map_err(|e| AppError::Message(e.to_string()))?
-                    .map_err(structured_usage_error)
+                tokio::task::spawn_blocking(move || {
+                    lan_usage::public_api::local_cycle_summary(&db, query)
+                })
+                .await
+                .map_err(|e| AppError::Message(e.to_string()))?
+                .map_err(structured_usage_error)
             }
             "subscription_cycle_series" => {
                 // The usage series of the last few quota cycles (grouped by calendar day).
-                let query = serde_json::from_value(args).map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                let query = serde_json::from_value(args)
+                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
                 let db = self.db.clone();
-                tokio::task::spawn_blocking(move || lan_usage::public_api::local_cycle_series(&db, query)).await
-                    .map_err(|e| AppError::Message(e.to_string()))?
-                    .map_err(structured_usage_error)
+                tokio::task::spawn_blocking(move || {
+                    lan_usage::public_api::local_cycle_series(&db, query)
+                })
+                .await
+                .map_err(|e| AppError::Message(e.to_string()))?
+                .map_err(structured_usage_error)
             }
             // Every op below that touches the database goes through call_blocking: the connection lock is a
             // std::sync::Mutex, and calling it directly from async while a scan batch holds the lock would
             // stall a tokio worker and slow down the LAN service and the revision poll on the same runtime.
             "usage_api_key_status" => {
-                self.call_blocking(|db| Ok(json!({"configured":lan_usage::public_api::key_configured(db)?}))).await
+                self.call_blocking(|db| {
+                    Ok(json!({"configured":lan_usage::public_api::key_configured(db)?}))
+                })
+                .await
             }
             "usage_api_key_rotate" => {
-                self.call_blocking(|db| Ok(json!({"key":lan_usage::public_api::rotate_key(db)?}))).await
+                self.call_blocking(|db| Ok(json!({"key":lan_usage::public_api::rotate_key(db)?})))
+                    .await
             }
             "usage_api_key_revoke" => {
                 self.call_blocking(|db| {
@@ -960,9 +997,12 @@ impl UsageBackend {
                 })
                 .await
             }
-            "scan_revision" => Ok(json!({"revision":session_usage::scan_revision(),"epoch":self.db.write_epoch.load(std::sync::atomic::Ordering::Relaxed)})),
+            "scan_revision" => Ok(
+                json!({"revision":session_usage::scan_revision(),"epoch":self.db.write_epoch.load(std::sync::atomic::Ordering::Relaxed)}),
+            ),
             "tray_dashboard" => {
-                let q: Query = serde_json::from_value(args.clone()).map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                let q: Query = serde_json::from_value(args.clone())
+                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
                 let peer = args
                     .get("deviceId")
                     .and_then(Value::as_str)
@@ -972,15 +1012,23 @@ impl UsageBackend {
                     // Summary, per-app and daily totals don't depend on the projection's namespaced
                     // provider ids, so with no peer snapshots the all-device view is the local one
                     // and the projection (a full copy of the local records) need not be rebuilt.
-                    let multi = q.multi_device && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
-                    let db = if let Some(peer) = peer { lan_usage::projection::database_for_peer(db, &peer)? } else { Self::query_database(db, multi)? };
+                    let multi = q.multi_device
+                        && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
+                    let db = if let Some(peer) = peer {
+                        lan_usage::projection::database_for_peer(db, &peer)?
+                    } else {
+                        Self::query_database(db, multi)?
+                    };
                     Self::tray_dashboard_at(&db, &q, &args, chrono::Local::now())
                 })
                 .await
             }
             "network_international_ipv4" => crate::network_overview::international_ipv4().await,
             "network_snapshot" => {
-                let force = args.get("refreshMetadata").and_then(Value::as_bool).unwrap_or(false);
+                let force = args
+                    .get("refreshMetadata")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 tokio::task::spawn_blocking(move || crate::network_overview::snapshot(force))
                     .await
                     .map_err(|e| AppError::Message(e.to_string()))
@@ -1004,8 +1052,7 @@ impl UsageBackend {
                     .cloned()
                     .ok_or_else(|| AppError::InvalidInput("items is required".into()))
                     .and_then(|v| {
-                        serde_json::from_value(v)
-                            .map_err(|e| AppError::InvalidInput(e.to_string()))
+                        serde_json::from_value(v).map_err(|e| AppError::InvalidInput(e.to_string()))
                     })?;
                 if items.len() > crate::markets::MAX_QUOTE_ITEMS {
                     return Err(AppError::InvalidInput(format!(
@@ -1055,10 +1102,8 @@ impl UsageBackend {
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
-                let batch_limit = args
-                    .get("batchLimit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(16) as usize;
+                let batch_limit =
+                    args.get("batchLimit").and_then(Value::as_u64).unwrap_or(16) as usize;
                 let cached = self
                     .call_blocking(move |db| crate::markets::load_extremes_cache(db))
                     .await?;
@@ -1082,8 +1127,7 @@ impl UsageBackend {
                 let cached = self
                     .call_blocking(move |db| crate::markets::load_financials_cache(db))
                     .await?;
-                let (updated, response) =
-                    crate::markets::fetch_financials(cached, &symbol).await?;
+                let (updated, response) = crate::markets::fetch_financials(cached, &symbol).await?;
                 if let Some(entry) = updated {
                     let sym_for_save = symbol.clone();
                     self.call_blocking(move |db| {
@@ -1112,8 +1156,7 @@ impl UsageBackend {
                 let key = api_key.ok_or_else(|| {
                     AppError::InvalidInput("请先配置 Artificial Analysis API Key".into())
                 })?;
-                let snapshot =
-                    crate::benchmarks::fetch_artificial_analysis(&key, &tier).await?;
+                let snapshot = crate::benchmarks::fetch_artificial_analysis(&key, &tier).await?;
                 let to_save = snapshot.clone();
                 self.call_blocking(move |db| crate::benchmarks::save_snapshot(db, &to_save))
                     .await?;
@@ -1166,12 +1209,14 @@ impl UsageBackend {
             "dashboard" => {
                 let q: Query = serde_json::from_value(args.clone())
                     .map_err(|e| AppError::InvalidInput(e.to_string()))?;
-                self.call_blocking(move |db| Self::dashboard_impl(db, &q, &args)).await
+                self.call_blocking(move |db| Self::dashboard_impl(db, &q, &args))
+                    .await
             }
             "insights" => {
                 let q: Query = serde_json::from_value(args.clone())
                     .map_err(|e| AppError::InvalidInput(e.to_string()))?;
-                self.call_blocking(move |db| Self::insights_impl(db, &q, &args)).await
+                self.call_blocking(move |db| Self::insights_impl(db, &q, &args))
+                    .await
             }
             "session_turns" => {
                 let q: Query = serde_json::from_value(args.clone())
@@ -1208,8 +1253,7 @@ impl UsageBackend {
                 // With only peers selected the session cannot be on this machine, so its
                 // transcript files must not be looked up locally.
                 let peers_only = q.multi_device
-                    && q
-                        .device_ids
+                    && q.device_ids
                         .as_ref()
                         .is_some_and(|ids| !ids.iter().any(|id| id == "local"));
                 self.call_blocking(move |db| {
@@ -1254,7 +1298,22 @@ impl UsageBackend {
                 .await
             }
             "sync" => {
-                let result = self.scan_local(args.get("automatic").and_then(Value::as_bool).unwrap_or(false)).await?;
+                let result = self
+                    .scan_local(
+                        args.get("automatic")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    )
+                    .await?;
+                let skipped_read_only = self
+                    .call_blocking(|db| {
+                        let own = identity::device_id(db)?;
+                        Ok(storage::list_devices(db)?
+                            .into_iter()
+                            .filter(|d| d.enabled && !d.sync_enabled && d.device_id != own)
+                            .count())
+                    })
+                    .await?;
                 let mut peers = Vec::new();
                 for (id, result) in lan_usage::client::sync_all(&self.db).await {
                     peers.push(match result {
@@ -1262,7 +1321,7 @@ impl UsageBackend {
                         Err(e) => json!({"deviceId":id,"error":e.to_string()}),
                     });
                 }
-                Ok(json!({"scan":result,"peers":peers}))
+                Ok(json!({"scan":result,"peers":peers,"skippedReadOnly":skipped_read_only}))
             }
             "import_cc_switch" => {
                 let _guard = self.scan_lock.lock().await;
@@ -1623,7 +1682,10 @@ impl UsageBackend {
             }
             "modelsdev_record_result" => {
                 let synced_at = args.get("syncedAt").and_then(Value::as_i64);
-                let error = args.get("error").and_then(Value::as_str).map(str::to_string);
+                let error = args
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 self.call_blocking(move |db| {
                     model_pricing::record_models_dev_sync_result(db, synced_at, error)?;
                     Ok(json!(true))
@@ -1685,12 +1747,22 @@ impl UsageBackend {
             }
             "lan_status" => {
                 self.call_blocking(move |db| {
-                    Ok(json!({"settings":identity::share_settings(db),"local":identity::device_info(db)?,"devices":storage::list_devices(db)?}))
+                    let pair_code_expires_at = lan_usage::pairing::active_code_expiry(db)?;
+                    Ok(json!({
+                        "settings": identity::share_settings(db),
+                        "local": identity::device_info(db)?,
+                        "devices": storage::list_devices(db)?,
+                        "localAddresses": lan_usage::local_addresses(),
+                        "pairCodeActive": pair_code_expires_at.is_some(),
+                        "pairCodeExpiresAt": pair_code_expires_at,
+                    }))
                 })
                 .await
             }
             "lan_pair_code" => {
-                let mut settings = self.call_blocking(|db| Ok(identity::share_settings(db))).await?;
+                let mut settings = self
+                    .call_blocking(|db| Ok(identity::share_settings(db)))
+                    .await?;
                 if !settings.enabled {
                     settings.enabled = true;
                     let saved = settings.clone();
@@ -1705,7 +1777,8 @@ impl UsageBackend {
                 .await
             }
             "lan_incoming_list" => {
-                self.call_blocking(|db| to_json(lan_usage::pairing::incoming(db)?)).await
+                self.call_blocking(|db| to_json(lan_usage::pairing::incoming(db)?))
+                    .await
             }
             "lan_incoming_revoke" => {
                 let id = string_arg(&args, "deviceId")?.to_string();
@@ -1732,10 +1805,13 @@ impl UsageBackend {
                 self.call_blocking(move |db| identity::save_share_settings(db, &settings))
                     .await?;
                 lan_usage::ensure_server(self.db.clone(), self.scan_lock.clone()).await?;
-                self.call_blocking(|db| to_json(identity::share_settings(db))).await
+                self.call_blocking(|db| to_json(identity::share_settings(db)))
+                    .await
             }
             "lan_discover" => {
-                let port = self.call_blocking(|db| Ok(identity::share_settings(db).port)).await?;
+                let port = self
+                    .call_blocking(|db| Ok(identity::share_settings(db).port))
+                    .await?;
                 // Probe both ports in parallel: each round has to wait out the full 1200ms deadline, so probing them serially is pure dead time.
                 let mut found = if port == 17890 {
                     lan_usage::discovery::discover(port, 1200)
@@ -1754,7 +1830,8 @@ impl UsageBackend {
                     .call_blocking(|db| {
                         Ok((
                             identity::device_id(db)?,
-                            db.get_setting("cc_switch_local_device_id")?.unwrap_or_default(),
+                            db.get_setting("cc_switch_local_device_id")?
+                                .unwrap_or_default(),
                         ))
                     })
                     .await?;
@@ -1767,32 +1844,23 @@ impl UsageBackend {
                 // Alternate database steps and network requests: every database read or write goes through
                 // call_blocking on its own, so waiting on the network holds no blocking thread and never
                 // grabs the connection lock from async.
-                let host = args
+                let raw_host = args
                     .get("host")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::InvalidInput("Device address required".into()))?;
-                let url = url::Url::parse(&format!("http://{}", host.trim()))
-                    .map_err(|_| AppError::InvalidInput("Invalid device address".into()))?;
-                if url.path() != "/"
-                    || url.query().is_some()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                {
-                    return Err(AppError::InvalidInput(
-                        "Enter an IP or hostname, optionally followed by :port".into(),
-                    ));
-                }
-                let host = url
-                    .host_str()
-                    .ok_or_else(|| AppError::InvalidInput("Invalid hostname".into()))?;
-                let port = args
+                let explicit_port = args
                     .get("port")
                     .and_then(Value::as_u64)
-                    .and_then(|v| u16::try_from(v).ok())
-                    .or(url.port())
-                    .unwrap_or(17891);
-                let info = lan_usage::client::fetch_info(host, port).await?;
-                let mut settings = self.call_blocking(|db| Ok(identity::share_settings(db))).await?;
+                    .and_then(|v| u16::try_from(v).ok());
+                let (host, port) = parse_lan_host(raw_host, explicit_port)?;
+                let read_only_after_sync = args
+                    .get("readOnlyAfterSync")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let info = lan_usage::client::fetch_info(&host, port).await?;
+                let mut settings = self
+                    .call_blocking(|db| Ok(identity::share_settings(db)))
+                    .await?;
                 if !settings.enabled {
                     settings.enabled = true;
                     let saved = settings.clone();
@@ -1821,12 +1889,26 @@ impl UsageBackend {
                     })
                     .await?
                 };
-                let token = match lan_usage::client::pair(host, port, &local_info, settings.port, code, &reverse_token).await {
+                let token = match lan_usage::client::pair(
+                    &host,
+                    port,
+                    &local_info,
+                    settings.port,
+                    code,
+                    &reverse_token,
+                )
+                .await
+                {
                     Ok(token) => token,
                     Err(error) => {
                         let peer_id = info.device_id.clone();
                         self.call_blocking(move |db| {
-                            lan_usage::pairing::restore_grant(db, &peer_id, &reverse_token, previous_grant.as_deref())
+                            lan_usage::pairing::restore_grant(
+                                db,
+                                &peer_id,
+                                &reverse_token,
+                                previous_grant.as_deref(),
+                            )
                         })
                         .await?;
                         return Err(error);
@@ -1834,7 +1916,7 @@ impl UsageBackend {
                 };
                 {
                     let (peer_id, peer_name, host) =
-                        (info.device_id.clone(), info.device_name.clone(), host.to_string());
+                        (info.device_id.clone(), info.device_name.clone(), host);
                     self.call_blocking(move |db| {
                         storage::register_device(db, &peer_id, &peer_name, &host, port)?;
                         db.set_setting(&format!("lan_outgoing_token_v1:{peer_id}"), &token)
@@ -1844,24 +1926,71 @@ impl UsageBackend {
                 let db = self.db.clone();
                 let device_id = info.device_id.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = lan_usage::client::sync_device(&db, &device_id).await {
-                        log::warn!("首次设备同步失败: {error}");
+                    match lan_usage::client::sync_device(&db, &device_id).await {
+                        Ok(_) if read_only_after_sync => {
+                            if let Err(error) =
+                                storage::set_device_sync_enabled(&db, &device_id, false)
+                            {
+                                log::warn!("首次同步后切换只读模式失败: {error}");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => log::warn!("首次设备同步失败: {error}"),
                     }
                 });
-                Ok(json!({"device":info,"syncPending":true}))
+                Ok(
+                    json!({"device":info,"syncPending":true,"readOnlyAfterSync":read_only_after_sync}),
+                )
             }
             "lan_device_enabled" => {
                 let id = string_arg(&args, "deviceId")?.to_string();
-                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                let enabled = args
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.call_blocking(move |db| {
                     storage::set_device_enabled(db, &id, enabled)?;
                     Ok(json!(true))
                 })
                 .await
             }
+            "lan_device_mode" => {
+                let id = string_arg(&args, "deviceId")?.to_string();
+                let mode = args.get("mode").and_then(Value::as_str);
+                let (enabled, sync_enabled) = match mode {
+                    Some("sync") => (true, Some(true)),
+                    Some("readonly") => (true, Some(false)),
+                    Some("disabled") => (false, None),
+                    Some(other) => {
+                        return Err(AppError::InvalidInput(format!(
+                            "Invalid device mode: {other}"
+                        )))
+                    }
+                    None => {
+                        let enabled =
+                            args.get("enabled")
+                                .and_then(Value::as_bool)
+                                .ok_or_else(|| {
+                                    AppError::InvalidInput("Missing mode or enabled".into())
+                                })?;
+                        let sync_enabled = args.get("syncEnabled").and_then(Value::as_bool);
+                        (enabled, sync_enabled)
+                    }
+                };
+                self.call_blocking(move |db| {
+                    match sync_enabled {
+                        Some(sync) => storage::set_device_mode(db, &id, enabled, sync)?,
+                        None => storage::set_device_enabled(db, &id, enabled)?,
+                    }
+                    Ok(json!(true))
+                })
+                .await
+            }
             "lan_disconnect" => {
                 let id = string_arg(&args, "deviceId")?.to_string();
-                let remote_revoked = lan_usage::client::revoke_remote(&self.db, &id).await.is_ok();
+                let remote_revoked = lan_usage::client::revoke_remote(&self.db, &id)
+                    .await
+                    .is_ok();
                 self.call_blocking(move |db| {
                     db.delete_setting(&format!("lan_outgoing_token_v1:{id}"))?;
                     lan_usage::pairing::revoke(db, &id)?;
@@ -1897,6 +2026,38 @@ fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, AppError> {
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| AppError::InvalidInput(format!("Missing {key}")))
+}
+
+fn parse_lan_host(raw: &str, explicit_port: Option<u16>) -> Result<(String, u16), AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Device address required".into()));
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let candidate = if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let url = url::Url::parse(&candidate)
+        .map_err(|_| AppError::InvalidInput("Invalid device address".into()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(AppError::InvalidInput(
+            "Enter an IP or hostname, optionally followed by :port".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::InvalidInput("Invalid hostname".into()))?
+        .to_string();
+    let port = explicit_port.or(url.port()).unwrap_or(17891);
+    Ok((host, port))
 }
 
 pub(crate) fn read_enabled_sources(db: &Database) -> Result<Vec<String>, AppError> {
@@ -2175,5 +2336,67 @@ mod tests {
         assert_eq!(result["byApp"][0]["summary"], result["summary"]);
         assert_eq!(result["speed"]["speedOutputTokens"], 1200);
         assert_eq!(result["live"]["latest"]["appType"], "claude");
+    }
+
+    #[test]
+    fn parse_lan_host_strips_http_scheme_and_rejects_paths() {
+        assert_eq!(
+            parse_lan_host("192.168.1.10", None).unwrap(),
+            ("192.168.1.10".to_string(), 17891)
+        );
+        assert_eq!(
+            parse_lan_host("http://192.168.1.10:17890/", None).unwrap(),
+            ("192.168.1.10".to_string(), 17890)
+        );
+        assert_eq!(
+            parse_lan_host("HTTPS://workstation.local:19000", Some(17891)).unwrap(),
+            ("workstation.local".to_string(), 17891)
+        );
+        assert!(parse_lan_host("http://192.168.1.10:17891/api/lan/info", None).is_err());
+        assert!(parse_lan_host("user@192.168.1.10:17891", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn lan_device_mode_switches_between_sync_readonly_and_disabled() {
+        let db = Arc::new(Database::memory().unwrap());
+        storage::register_device(&db, "peer-a", "Mac mini", "192.168.1.22", 17891).unwrap();
+        storage::record_sync_result(&db, "peer-a", 0, Some("连接超时")).unwrap();
+        let backend = UsageBackend::with_database(db);
+
+        backend
+            .call(
+                "lan_device_mode",
+                json!({ "deviceId": "peer-a", "mode": "readonly" }),
+            )
+            .await
+            .unwrap();
+        let status = backend.call("lan_status", json!({})).await.unwrap();
+        let peer = &status["devices"][0];
+        assert_eq!(peer["enabled"], true);
+        assert_eq!(peer["syncEnabled"], false);
+        assert!(peer["lastError"].is_null());
+
+        backend
+            .call(
+                "lan_device_mode",
+                json!({ "deviceId": "peer-a", "mode": "disabled" }),
+            )
+            .await
+            .unwrap();
+        let status = backend.call("lan_status", json!({})).await.unwrap();
+        assert_eq!(status["devices"][0]["enabled"], false);
+
+        backend
+            .call(
+                "lan_device_mode",
+                json!({ "deviceId": "peer-a", "mode": "sync" }),
+            )
+            .await
+            .unwrap();
+        let status = backend.call("lan_status", json!({})).await.unwrap();
+        assert_eq!(status["devices"][0]["enabled"], true);
+        assert_eq!(status["devices"][0]["syncEnabled"], true);
+        assert!(status["localAddresses"].is_array());
+        assert_eq!(status["pairCodeActive"], false);
     }
 }

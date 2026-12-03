@@ -22,6 +22,9 @@ pub fn register_device(
            device_name = excluded.device_name,
            host = excluded.host,
            port = excluded.port,
+           enabled = 1,
+           auto_sync = 1,
+           last_error = NULL,
            last_seen_at = excluded.last_seen_at",
         params![device_id, device_name, host, port, chrono::Utc::now().timestamp()],
     )
@@ -38,9 +41,15 @@ pub fn list_devices(db: &Database) -> Result<Vec<LanDeviceStatus>, AppError> {
     db.with_read_connection(|conn| {
         let mut stmt = conn
             .prepare(
-                "SELECT device_id, device_name, host, port, enabled, last_seen_at, last_sync_at, last_error,
-                        (SELECT COUNT(*) FROM lan_usage_events e WHERE e.device_id = lan_devices.device_id),
-                        EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || lan_devices.device_id)
+                "SELECT device_id, device_name, host, port, enabled, auto_sync, last_seen_at, last_sync_at, last_error,
+                        (SELECT COUNT(*) FROM lan_usage_events e WHERE e.device_id = lan_devices.device_id)
+                        + COALESCE((SELECT SUM(request_count) FROM lan_usage_daily y WHERE y.device_id = lan_devices.device_id), 0),
+                        EXISTS (SELECT 1 FROM settings WHERE key = 'lan_outgoing_token_v1:' || lan_devices.device_id),
+                        (
+                            EXISTS (SELECT 1 FROM lan_usage_snapshots s WHERE s.device_id = lan_devices.device_id AND s.payload IS NOT NULL)
+                            OR EXISTS (SELECT 1 FROM lan_usage_events e WHERE e.device_id = lan_devices.device_id)
+                            OR EXISTS (SELECT 1 FROM lan_usage_daily y WHERE y.device_id = lan_devices.device_id)
+                        )
                       FROM lan_devices ORDER BY device_name COLLATE NOCASE",
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -53,11 +62,13 @@ pub fn list_devices(db: &Database) -> Result<Vec<LanDeviceStatus>, AppError> {
                     port: row.get::<_, i64>(3)? as u16,
                     registered: true,
                     enabled: row.get::<_, i64>(4)? != 0,
-                    paired: row.get::<_, i64>(9)? != 0,
-                    last_seen_at: row.get(5)?,
-                    last_sync_at: row.get(6)?,
-                    last_error: row.get(7)?,
-                    last_imported: row.get(8)?,
+                    sync_enabled: row.get::<_, i64>(5)? != 0,
+                    paired: row.get::<_, i64>(10)? != 0,
+                    has_snapshot: row.get::<_, i64>(11)? != 0,
+                    last_seen_at: row.get(6)?,
+                    last_sync_at: row.get(7)?,
+                    last_error: row.get(8)?,
+                    last_imported: row.get(9)?,
                 })
             })
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -126,12 +137,75 @@ pub fn remove_device(db: &Database, device_id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Enable or disable one device (a disabled device is no longer pulled from, but the history it already brought in is kept).
+/// Return `(enabled, sync_enabled)` for one registered device, or `None` if unregistered.
+pub fn device_sync_state(db: &Database, device_id: &str) -> Result<Option<(bool, bool)>, AppError> {
+    db.with_read_connection(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT enabled, auto_sync FROM lan_devices WHERE device_id = ?1")
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![device_id])
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        match rows.next().map_err(|e| AppError::Database(e.to_string()))? {
+            Some(row) => {
+                let enabled = row
+                    .get::<_, i64>(0)
+                    .map_err(|e| AppError::Database(e.to_string()))?
+                    != 0;
+                let sync_enabled = row
+                    .get::<_, i64>(1)
+                    .map_err(|e| AppError::Database(e.to_string()))?
+                    != 0;
+                Ok(Some((enabled, sync_enabled)))
+            }
+            None => Ok(None),
+        }
+    })
+}
+
+/// Enable or disable one device (a disabled device is excluded from queries and syncs, while preserving its local cache).
 pub fn set_device_enabled(db: &Database, device_id: &str, enabled: bool) -> Result<(), AppError> {
     let conn = lock_conn!(db.conn);
     conn.execute(
-        "UPDATE lan_devices SET enabled = ?2 WHERE device_id = ?1",
+        "UPDATE lan_devices SET enabled = ?2, last_error = CASE WHEN ?2 = 0 THEN NULL ELSE last_error END WHERE device_id = ?1",
         params![device_id, if enabled { 1 } else { 0 }],
+    )
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Toggle whether one device participates in automatic and manual syncs (false = read-only query mode).
+pub fn set_device_sync_enabled(
+    db: &Database,
+    device_id: &str,
+    sync_enabled: bool,
+) -> Result<(), AppError> {
+    let conn = lock_conn!(db.conn);
+    conn.execute(
+        "UPDATE lan_devices SET auto_sync = ?2, last_error = CASE WHEN ?2 = 0 THEN NULL ELSE last_error END WHERE device_id = ?1",
+        params![device_id, if sync_enabled { 1 } else { 0 }],
+    )
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Update both query inclusion (`enabled`) and sync participation (`sync_enabled`) in one write.
+pub fn set_device_mode(
+    db: &Database,
+    device_id: &str,
+    enabled: bool,
+    sync_enabled: bool,
+) -> Result<(), AppError> {
+    let conn = lock_conn!(db.conn);
+    let enabled_val = if enabled { 1 } else { 0 };
+    let sync_val = if sync_enabled { 1 } else { 0 };
+    conn.execute(
+        "UPDATE lan_devices
+         SET enabled = ?2,
+             auto_sync = ?3,
+             last_error = CASE WHEN ?2 = 0 OR ?3 = 0 THEN NULL ELSE last_error END
+         WHERE device_id = ?1",
+        params![device_id, enabled_val, sync_val],
     )
     .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(())
@@ -263,9 +337,11 @@ fn store_export_inner(
         .transaction()
         .map_err(|e| AppError::Database(e.to_string()))?;
     if let Some(token) = expected_token {
-        let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM lan_devices d JOIN settings s ON s.key = 'lan_outgoing_token_v1:' || d.device_id WHERE d.device_id = ?1 AND d.enabled = 1 AND s.value = ?2)", params![device_id, token], |r| r.get(0))?;
+        let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM lan_devices d JOIN settings s ON s.key = 'lan_outgoing_token_v1:' || d.device_id WHERE d.device_id = ?1 AND d.enabled = 1 AND d.auto_sync != 0 AND s.value = ?2)", params![device_id, token], |r| r.get(0))?;
         if !valid {
-            return Err(AppError::Message("设备已停用或配对已解除".into()));
+            return Err(AppError::Message(
+                "设备已设为只读、已停用或配对已解除".into(),
+            ));
         }
     }
     tx.execute(
