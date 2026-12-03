@@ -174,7 +174,6 @@ export function TrayPanel() {
           <div className="tray-heading">
             <div>
               <h1>用量概览</h1>
-              <span>按所选设备汇总</span>
             </div>
             <div className="tray-range" aria-label="统计时间">
               {TRAY_RANGES.map((key) => (
@@ -227,7 +226,6 @@ export function TrayPanel() {
                 估算费用 <small>USD</small>
               </span>
               <strong>{summary ? formatMoney(summary.totalCost) : "—"}</strong>
-              <small>按记录价格估算</small>
             </div>
             <div
               className="tray-bars"
@@ -275,7 +273,11 @@ export function TrayPanel() {
           </div>
           <div className="tray-section">
             <strong>应用用量</strong>
-            <span>按费用 · USD</span>
+            <span>
+              {(visibleData?.byApp.length ?? 0) > apps.length
+                ? "费用前三 · USD"
+                : "按费用 · USD"}
+            </span>
           </div>
           <div className="tray-apps">
             {apps.length ? (

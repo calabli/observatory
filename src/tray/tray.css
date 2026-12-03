@@ -239,8 +239,8 @@ body.tray-window {
 }
 #observatory-root .tray-actions .tray-primary {
   flex: 1;
-  background: var(--action);
-  color: white;
+  background: var(--primary);
+  color: var(--primary-text);
   font-weight: 600;
 }
 #observatory-root .tray-error {

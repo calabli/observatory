@@ -283,12 +283,6 @@ body {
   letter-spacing: -0.01em;
   gap: 10px;
 }
-#observatory-root .page-heading p {
-  margin-top: 4px;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--text-secondary);
-}
 #observatory-root .context-bar {
   margin-bottom: 20px;
   padding: 0 0 14px;

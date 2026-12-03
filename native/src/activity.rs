@@ -736,6 +736,7 @@ pub fn action_label(op: &str, args: &Value) -> Option<&'static str> {
         "preferences_save" => "修改刷新间隔",
         "sources_save" => "修改数据来源",
         "subscriptions_save" => "保存订阅与额度",
+        "token_audit_config_save" | "token_audit_config_update" => "保存 Token 审计扫描目录",
         "lan_settings_save" => "修改局域网共享设置",
         "lan_discover" => "扫描局域网设备",
         "lan_connect" => "连接设备",

@@ -945,7 +945,7 @@ fn parse_cumulative_tokens(total_usage: &serde_json::Value) -> Option<Cumulative
     })
 }
 
-type RolloutIndex = HashMap<String, Vec<PathBuf>>;
+pub(crate) type RolloutIndex = HashMap<String, Vec<PathBuf>>;
 
 #[derive(Debug, Default)]
 struct CodexFileSyncResult {
@@ -1435,7 +1435,7 @@ fn collect_codex_session_files(codex_dir: &Path) -> Vec<PathBuf> {
     codex_rollout_file::dedupe_siblings(files)
 }
 
-fn build_rollout_index(files: &[PathBuf]) -> RolloutIndex {
+pub(crate) fn build_rollout_index(files: &[PathBuf]) -> RolloutIndex {
     let mut index = RolloutIndex::new();
     for path in files {
         if let Some(thread_id) = thread_id_from_filename(path) {
@@ -1454,6 +1454,59 @@ fn build_rollout_index(files: &[PathBuf]) -> RolloutIndex {
         paths.dedup();
     }
     index
+}
+
+pub(crate) struct CodexAuditTurn {
+    pub timestamp: i64,
+    pub model: String,
+    pub fresh_input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+/// Reuse the collector's request accounting without writing any usage rows.
+pub(crate) fn read_codex_audit_usage(
+    path: &Path,
+    index: &RolloutIndex,
+) -> Result<(Option<String>, Vec<CodexAuditTurn>), AppError> {
+    let parsed = parse_codex_file_with_index(path, thread_id_from_filename(path), Some(index))?;
+    let prefix = match &parsed.parent {
+        ParentResolution::Parent(parent) => {
+            let cutoff = parsed
+                .root_timestamp
+                .ok_or_else(|| AppError::Config("派生会话缺少时间戳".to_string()))?;
+            let signatures = resolve_parent_signatures(parent, cutoff, index)
+                .map_err(|error| AppError::Config(error.reason))?;
+            matching_replay_prefix(&parsed.token_events, &signatures)
+        }
+        ParentResolution::Deferred(reason) => return Err(AppError::Config(reason.clone())),
+        ParentResolution::None | ParentResolution::Continuation { .. } => 0,
+    };
+    let turns = parsed
+        .token_events
+        .into_iter()
+        .skip(prefix)
+        .chain(parsed.usage_record_events)
+        .filter(|event| !event.delta.is_zero())
+        .filter_map(|event| {
+            let timestamp = DateTime::parse_from_rfc3339(event.timestamp.as_deref()?)
+                .ok()?
+                .timestamp();
+            let input = u64::from(event.delta.input);
+            let cache_read = u64::from(event.delta.cached_input).min(input);
+            let cache_write = u64::from(event.delta.cache_write_input).min(input - cache_read);
+            Some(CodexAuditTurn {
+                timestamp,
+                model: event.model,
+                fresh_input: input - cache_read - cache_write,
+                cache_read,
+                cache_write,
+                output: u64::from(event.delta.output),
+            })
+        })
+        .collect();
+    Ok((parsed.meta_thread_id.or(parsed.root_thread_id), turns))
 }
 
 /// Scan the .jsonl files below a directory recursively (with a maximum depth)

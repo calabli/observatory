@@ -37,14 +37,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.bm-key-hint code {
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--soft);
-  color: var(--text-secondary);
-}
-
 .bm-status-ok {
   display: inline-flex;
   align-items: center;

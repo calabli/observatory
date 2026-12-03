@@ -7,30 +7,40 @@ use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 const CODE_KEY: &str = "lan_pairing_code_v1";
+const USED_CODE_ID_KEY: &str = "lan_used_pairing_code_id";
 
 /// Generate a new one-use code, valid for five minutes. Calling this replaces
 /// the previous code; the UI must ask the user to share it deliberately.
 pub fn generate(db: &Database) -> Result<(String, i64), AppError> {
+    let (code, expiry, _) = generate_tracked(db)?;
+    Ok((code, expiry))
+}
+
+pub(crate) fn generate_tracked(db: &Database) -> Result<(String, i64, String), AppError> {
     let random = uuid::Uuid::new_v4();
     let number = u32::from_be_bytes(random.as_bytes()[..4].try_into().unwrap()) % 1_000_000;
     let code = format!("{number:06}");
     let expiry = chrono::Utc::now().timestamp() + 300;
-    db.set_setting(CODE_KEY, &format!("{code}:{expiry}:0"))?;
-    Ok((code, expiry))
+    // The public status ID must not reveal any of the code's entropy.
+    let id = uuid::Uuid::new_v4().to_string();
+    db.set_setting(CODE_KEY, &format!("{code}:{expiry}:0:{id}"))?;
+    Ok((code, expiry, id))
 }
 
-/// Return the expiry timestamp (unix seconds) if a valid, unconsumed pairing code is active.
-pub fn active_code_expiry(db: &Database) -> Result<Option<i64>, AppError> {
+pub(crate) struct PairCodeStatus {
+    pub id: Option<String>,
+    pub expires_at: Option<i64>,
+    pub used_id: Option<String>,
+}
+
+pub(crate) fn code_status(db: &Database) -> Result<PairCodeStatus, AppError> {
     db.with_read_connection(|conn| {
         let raw: Option<String> = conn
             .query_row("SELECT value FROM settings WHERE key=?1", [CODE_KEY], |r| {
                 r.get(0)
             })
             .optional()?;
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        let parts: Vec<_> = raw.split(':').collect();
+        let parts: Vec<_> = raw.as_deref().unwrap_or_default().split(':').collect();
         let expires = parts
             .get(1)
             .and_then(|v| v.parse::<i64>().ok())
@@ -39,11 +49,22 @@ pub fn active_code_expiry(db: &Database) -> Result<Option<i64>, AppError> {
             .get(2)
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(5);
-        if expires >= chrono::Utc::now().timestamp() && attempts < 5 {
-            Ok(Some(expires))
-        } else {
-            Ok(None)
-        }
+        let used_id = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                [USED_CODE_ID_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(PairCodeStatus {
+            id: parts
+                .get(3)
+                .filter(|id| !id.is_empty())
+                .map(|id| id.to_string()),
+            expires_at: (expires > chrono::Utc::now().timestamp() && attempts < 5)
+                .then_some(expires),
+            used_id,
+        })
     })
 }
 
@@ -146,21 +167,34 @@ fn accept_inner(
         .get(2)
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(5);
-    if expires < chrono::Utc::now().timestamp() || attempts >= 5 {
-        tx.execute("DELETE FROM settings WHERE key=?1", [CODE_KEY])?;
-        tx.commit()?;
+    if expires <= chrono::Utc::now().timestamp() || attempts >= 5 {
         return Err(AppError::InvalidInput("配对码无效或已过期".into()));
     }
+    let id = parts.get(3).copied().filter(|id| !id.is_empty());
     if parts.first().copied() != Some(code) {
         tx.execute(
             "UPDATE settings SET value=?2 WHERE key=?1",
-            params![CODE_KEY, format!("{}:{expires}:{}", parts[0], attempts + 1)],
+            params![
+                CODE_KEY,
+                format!(
+                    "{}:{expires}:{}:{}",
+                    parts[0],
+                    attempts + 1,
+                    id.unwrap_or_default()
+                )
+            ],
         )?;
         tx.commit()?;
         return Err(AppError::InvalidInput("配对码无效或已过期".into()));
     }
     let token = new_token();
     tx.execute("DELETE FROM settings WHERE key=?1", [CODE_KEY])?;
+    if let Some(id) = id {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)",
+            params![USED_CODE_ID_KEY, id],
+        )?;
+    }
     tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![format!("lan_grant_v1:{peer}"), digest(&token)])?;
     if let Some((name, host, port, reverse_token)) = reverse {
         let now = chrono::Utc::now().timestamp();
@@ -200,12 +234,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_code_expiry_tracks_generation_and_consumption() {
+    fn status_distinguishes_a_used_code_from_an_exhausted_code() {
         let db = Database::memory().unwrap();
-        assert_eq!(active_code_expiry(&db).unwrap(), None);
-        let (code, expiry) = generate(&db).unwrap();
-        assert_eq!(active_code_expiry(&db).unwrap(), Some(expiry));
+        assert_eq!(code_status(&db).unwrap().expires_at, None);
+        let (code, expiry, id) = generate_tracked(&db).unwrap();
+        assert_eq!(code_status(&db).unwrap().expires_at, Some(expiry));
         let _token = accept(&db, &code, "peer-1").unwrap();
-        assert_eq!(active_code_expiry(&db).unwrap(), None);
+        let status = code_status(&db).unwrap();
+        assert_eq!(status.expires_at, None);
+        assert_eq!(status.used_id.as_deref(), Some(id.as_str()));
+
+        let (code, _, next_id) = generate_tracked(&db).unwrap();
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        for _ in 0..5 {
+            assert!(accept(&db, wrong, "peer-2").is_err());
+        }
+        let status = code_status(&db).unwrap();
+        assert_eq!(status.expires_at, None);
+        assert_eq!(status.id.as_deref(), Some(next_id.as_str()));
+        assert_eq!(status.used_id.as_deref(), Some(id.as_str()));
     }
 }

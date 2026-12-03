@@ -698,11 +698,6 @@ export function BenchmarksWorkspace() {
               个等级变体 · 更新于 {fetchedAtLabel}
             </span>
           )}
-          {state?.keyConfigured && state.keyHint && (
-            <span className="bm-meta-text bm-key-hint">
-              Key: <code>{state.keyHint}</code> ({state.tier})
-            </span>
-          )}
           {statusMessage && (
             <span className="bm-status-ok">
               <Check size={13} />

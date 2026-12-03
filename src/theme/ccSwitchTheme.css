@@ -233,13 +233,6 @@ body {
   font-weight: 600;
   letter-spacing: 0;
 }
-#observatory-root .page-heading p {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-#observatory-root .page-heading .eyebrow {
-  display: none;
-}
 #observatory-root .panel,
 #observatory-root .device-card,
 #observatory-root .stat {

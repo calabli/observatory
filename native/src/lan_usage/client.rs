@@ -382,7 +382,7 @@ async fn sync_device_inner(
         let last = db
             .get_setting(&format!("lan_last_snapshot_epoch:{device_id}"))?
             .and_then(|value| value.parse::<u64>().ok());
-        if last == Some(epoch) {
+        if last == Some(epoch) && !storage::awaits_read_only_sync(db, device_id)? {
             trace.skipped = true;
             return Ok(0);
         }

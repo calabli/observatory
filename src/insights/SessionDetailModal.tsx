@@ -330,7 +330,7 @@ export function SessionDetailModal({
   sessionId: string;
   appType: string;
   appName: string;
-  startDate: number;
+  startDate?: number;
   endDate?: number;
   multiDevice: boolean;
   onClose: () => void;

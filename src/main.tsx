@@ -211,32 +211,17 @@ function readSidebarCollapsed() {
     return false;
   }
 }
-const titles: Record<Page, [string, string]> = {
-  overview: ["运行总览", "把 AI 调用、设备同步与网络状态放在一起看。"],
-  usage: ["AI 用量", "从一次调用到多设备汇总，费用与用量清晰可查。"],
-  insights: [
-    "洞察",
-    "缓存省钱、30 天预测、7×24 节律、会话膨胀与模型长尾稳定性。",
-  ],
-  subscriptions: [
-    "订阅与额度",
-    "管理订阅和额度周期，查看所选时间范围内的用量。",
-  ],
-  benchmarks: [
-    "模型榜单",
-    "Artificial Analysis 综合智力、工程、行业分项评比，结合吞吐速度、定价与本机实测对照。",
-  ],
-  markets: [
-    "市场行情",
-    "美股、台股、A 股、港股与全球核心指数免费实时盯盘（分市场直连最高时效免费接口）。",
-  ],
-  activity: [
-    "活动日志",
-    "扫描读取了哪些文件、谁调用了本机接口、设备同步与关键操作的记录。",
-  ],
-  network: ["网络诊断", "从地址、DNS 到连接，逐层查看网络状态。"],
-  devices: ["多设备", "选择观测设备，管理用量与指标的共享范围。"],
-  more: ["更多与设置", "多设备配对、洞察分析、活动日志与外观设置。"],
+const titles: Record<Page, string> = {
+  overview: "运行总览",
+  usage: "AI 用量",
+  insights: "洞察",
+  subscriptions: "订阅与额度",
+  benchmarks: "模型榜单",
+  markets: "市场行情",
+  activity: "活动日志",
+  network: "网络诊断",
+  devices: "多设备",
+  more: "更多与设置",
 };
 const money = (n: number) => "$" + n.toFixed(2);
 function BrandIcon({ id }: { id: string }) {
@@ -685,8 +670,7 @@ function App() {
             <>
               <span className="positive">
                 {overviewUsage.data?.summary.totalRequests ?? "—"} 次调用
-              </span>{" "}
-              · 本机真实数据
+              </span>
             </>
           }
           icon={Boxes}
@@ -828,7 +812,6 @@ function App() {
             <p className="hint">正在读取网络信息…</p>
           )}
           <div className="panel-foot">
-            <span className="muted">实时速率、IP 与诊断见网络页</span>
             <button className="text-button" onClick={() => go("network")}>
               网络概况
               <ArrowRight size={13} />
@@ -836,9 +819,9 @@ function App() {
           </div>
         </Panel>
       </div>
-      <div className="overview-grid bottom-grid">
+      <div className="bottom-grid">
         <Panel
-          title="本机 AI 应用费用 · Top 4"
+          title="本机应用费用前四"
           actions={
             <button className="text-button" onClick={() => go("usage")}>
               用量明细
@@ -887,37 +870,6 @@ function App() {
             )}
           </div>
         </Panel>
-        <Panel title="模块接入状态">
-          <KeyValues
-            rows={[
-              [
-                "AI 用量",
-                <Badge tone="good" key="usage">
-                  真实数据
-                </Badge>,
-              ],
-              [
-                "多设备同步",
-                <Badge tone={activeDevices.length ? "good" : "blue"} key="lan">
-                  {activeDevices.length ? "真实数据" : "未配置设备"}
-                </Badge>,
-              ],
-              [
-                "网络概况",
-                <Badge tone="good" key="net">
-                  真实数据
-                </Badge>,
-              ],
-            ]}
-          />
-          <div className="panel-foot">
-            <span className="muted">设备共享与授权见多设备页</span>
-            <button className="text-button" onClick={() => go("devices")}>
-              多设备
-              <ArrowUpRight size={13} />
-            </button>
-          </div>
-        </Panel>
       </div>
     </>
   );
@@ -957,8 +909,7 @@ function App() {
               <Monitor size={16} />
             </span>
             <span className="mobile-more-text">
-              <strong>多设备 · 局域网配对</strong>
-              <small>配对电脑同步 AI 用量与周期配额</small>
+              <strong>多设备</strong>
             </span>
           </span>
           <ChevronRight size={16} />
@@ -973,8 +924,7 @@ function App() {
               <Sparkles size={16} />
             </span>
             <span className="mobile-more-text">
-              <strong>深度洞察</strong>
-              <small>缓存省钱、30 天预测与节律分析</small>
+              <strong>洞察</strong>
             </span>
           </span>
           <ChevronRight size={16} />
@@ -990,7 +940,6 @@ function App() {
             </span>
             <span className="mobile-more-text">
               <strong>运行总览</strong>
-              <small>汇总查看今日用量与设备同步状态</small>
             </span>
           </span>
           <ChevronRight size={16} />
@@ -1006,7 +955,6 @@ function App() {
             </span>
             <span className="mobile-more-text">
               <strong>活动日志</strong>
-              <small>行情、财报与设备同步请求记录</small>
             </span>
           </span>
           <ChevronRight size={16} />
@@ -1024,7 +972,6 @@ function App() {
             </span>
             <span className="mobile-more-text">
               <strong>模型价格管理</strong>
-              <small>按平台与模型设置单价、同步 models.dev</small>
             </span>
           </span>
           <ChevronRight size={16} />
@@ -1040,7 +987,6 @@ function App() {
             </span>
             <span className="mobile-more-text">
               <strong>配置说明</strong>
-              <small>模型价格、平台维度与多设备指南</small>
             </span>
           </span>
           <ChevronRight size={16} />
@@ -1108,8 +1054,7 @@ function App() {
             <img src={observatoryMark} alt="" />
           </span>
           <span className="mobile-top-title">
-            <strong>{titles[page][0]}</strong>
-            <small>Observatory · v{packageInfo.version}</small>
+            <strong>{titles[page]}</strong>
           </span>
         </div>
         <div className="mobile-top-actions">
@@ -1342,21 +1287,7 @@ function App() {
         {!isMobile && (
           <div className="page-heading">
             <div>
-              <div className="eyebrow">
-                {page === "overview"
-                  ? "WORKSPACE OVERVIEW"
-                  : page === "insights"
-                    ? "DEEP INSIGHTS"
-                    : page === "benchmarks"
-                      ? "MODEL BENCHMARKS"
-                      : page === "network"
-                        ? "NETWORK OBSERVABILITY"
-                        : page === "activity"
-                          ? "ACTIVITY LOG"
-                          : "OBSERVATORY"}
-              </div>
-              <h1>{titles[page][0]}</h1>
-              <p>{titles[page][1]}</p>
+              <h1>{titles[page]}</h1>
             </div>
             <div className="page-controls">
               {page === "overview" && (

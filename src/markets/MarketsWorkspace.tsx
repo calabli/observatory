@@ -2285,6 +2285,7 @@ export function MarketsWorkspace() {
                   currency={
                     validChart?.currency ?? selectedQuote?.currency ?? "USD"
                   }
+                  coverageLimitDays={validChart?.coverageLimitDays}
                   range={chartRange}
                   color={toneColor(selectedTone)}
                   colorScheme={colorScheme}
@@ -2485,6 +2486,7 @@ export function MarketsWorkspace() {
                 currency={
                   validChart?.currency ?? selectedQuote?.currency ?? "USD"
                 }
+                coverageLimitDays={validChart?.coverageLimitDays}
                 range={chartRange}
                 color={toneColor(selectedTone)}
                 colorScheme={colorScheme}

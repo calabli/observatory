@@ -88,6 +88,8 @@ export interface LanStatus {
   localAddresses?: string[];
   pairCodeActive?: boolean;
   pairCodeExpiresAt?: number | null;
+  pairCodeId?: string | null;
+  pairCodeUsedId?: string | null;
 }
 export interface Discovered extends DeviceInfo {
   host: string;

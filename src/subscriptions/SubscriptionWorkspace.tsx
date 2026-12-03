@@ -740,7 +740,6 @@ function SubscriptionWorkspaceImpl() {
                 <div className="sp-section-title">
                   <div>
                     <h2>周期用量</h2>
-                    <p>按周额度、本账期或最近天数查看所选 Agent 的用量。</p>
                   </div>
                   <button
                     className="button"
@@ -1347,7 +1346,6 @@ function SubscriptionWorkspaceImpl() {
           <div className="sp-section-title">
             <div>
               <h2>订阅管理</h2>
-              <p>查看当前生效的订阅，维护计划、费用和有效期。</p>
             </div>
             <button
               className="button"

@@ -1218,6 +1218,40 @@ impl UsageBackend {
                 self.call_blocking(move |db| Self::insights_impl(db, &q, &args))
                     .await
             }
+            "token_audit" => {
+                let q: crate::token_audit::TokenAuditQuery = serde_json::from_value(args)
+                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                self.call_blocking(move |db| to_json(crate::token_audit::run_audit(db, &q)?))
+                    .await
+            }
+            "token_audit_config_save" => {
+                let dirs: Vec<String> =
+                    serde_json::from_value(args.get("scanDirs").cloned().unwrap_or(json!([])))
+                        .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                self.call_blocking(move |db| {
+                    let saved = crate::token_audit::save_scan_dirs(db, &dirs)?;
+                    Ok(json!({ "scanDirs": saved }))
+                })
+                .await
+            }
+            "token_audit_config_get" => {
+                self.call_blocking(|db| {
+                    Ok(json!({ "scanDirs": crate::token_audit::load_scan_dirs(db)? }))
+                })
+                .await
+            }
+            "token_audit_config_update" => {
+                let dir = string_arg(&args, "dir")?.to_owned();
+                let add = args
+                    .get("add")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| AppError::InvalidInput("Missing add setting".into()))?;
+                self.call_blocking(move |db| {
+                    let saved = crate::token_audit::update_scan_dir(db, dir, add)?;
+                    Ok(json!({ "scanDirs": saved }))
+                })
+                .await
+            }
             "session_turns" => {
                 let q: Query = serde_json::from_value(args.clone())
                     .map_err(|e| AppError::InvalidInput(e.to_string()))?;
@@ -1747,14 +1781,16 @@ impl UsageBackend {
             }
             "lan_status" => {
                 self.call_blocking(move |db| {
-                    let pair_code_expires_at = lan_usage::pairing::active_code_expiry(db)?;
+                    let code = lan_usage::pairing::code_status(db)?;
                     Ok(json!({
                         "settings": identity::share_settings(db),
                         "local": identity::device_info(db)?,
                         "devices": storage::list_devices(db)?,
                         "localAddresses": lan_usage::local_addresses(),
-                        "pairCodeActive": pair_code_expires_at.is_some(),
-                        "pairCodeExpiresAt": pair_code_expires_at,
+                        "pairCodeActive": code.expires_at.is_some(),
+                        "pairCodeExpiresAt": code.expires_at,
+                        "pairCodeId": code.id,
+                        "pairCodeUsedId": code.used_id,
                     }))
                 })
                 .await
@@ -1771,8 +1807,8 @@ impl UsageBackend {
                 }
                 lan_usage::ensure_server(self.db.clone(), self.scan_lock.clone()).await?;
                 self.call_blocking(|db| {
-                    let (code, expires_at) = lan_usage::pairing::generate(db)?;
-                    Ok(json!({"code":code,"expiresAt":expires_at}))
+                    let (code, expires_at, id) = lan_usage::pairing::generate_tracked(db)?;
+                    Ok(json!({"code":code,"expiresAt":expires_at,"id":id}))
                 })
                 .await
             }
@@ -1915,27 +1951,24 @@ impl UsageBackend {
                     }
                 };
                 {
-                    let (peer_id, peer_name, host) =
-                        (info.device_id.clone(), info.device_name.clone(), host);
+                    let peer = info.clone();
                     self.call_blocking(move |db| {
-                        storage::register_device(db, &peer_id, &peer_name, &host, port)?;
-                        db.set_setting(&format!("lan_outgoing_token_v1:{peer_id}"), &token)
+                        storage::register_paired_device(
+                            db,
+                            &peer,
+                            &host,
+                            port,
+                            &token,
+                            read_only_after_sync,
+                        )
                     })
                     .await?;
                 }
                 let db = self.db.clone();
                 let device_id = info.device_id.clone();
                 tokio::spawn(async move {
-                    match lan_usage::client::sync_device(&db, &device_id).await {
-                        Ok(_) if read_only_after_sync => {
-                            if let Err(error) =
-                                storage::set_device_sync_enabled(&db, &device_id, false)
-                            {
-                                log::warn!("首次同步后切换只读模式失败: {error}");
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => log::warn!("首次设备同步失败: {error}"),
+                    if let Err(error) = lan_usage::client::sync_device(&db, &device_id).await {
+                        log::warn!("首次设备同步失败: {error}");
                     }
                 });
                 Ok(
@@ -2398,5 +2431,28 @@ mod tests {
         assert_eq!(status["devices"][0]["syncEnabled"], true);
         assert!(status["localAddresses"].is_array());
         assert_eq!(status["pairCodeActive"], false);
+    }
+
+    #[test]
+    fn read_only_pairing_commits_on_the_first_successful_export() {
+        let db = Database::memory().unwrap();
+        let peer_db = Database::memory().unwrap();
+        let export = storage::export_local_usage(&peer_db).unwrap();
+        let peer = &export.device;
+        storage::register_paired_device(&db, peer, "127.0.0.1", 1, "new-token", true).unwrap();
+        // A failed attempt leaves the preference intact for the next sync.
+        assert!(storage::store_authorized_export(&db, &export, "old-token").is_err());
+        assert!(storage::awaits_read_only_sync(&db, &peer.device_id).unwrap());
+        assert_eq!(
+            storage::device_sync_state(&db, &peer.device_id).unwrap(),
+            Some((true, true))
+        );
+        storage::store_authorized_export(&db, &export, "new-token").unwrap();
+        assert!(!storage::awaits_read_only_sync(&db, &peer.device_id).unwrap());
+        assert_eq!(
+            storage::device_sync_state(&db, &peer.device_id).unwrap(),
+            Some((true, false))
+        );
+        assert!(storage::list_devices(&db).unwrap()[0].has_snapshot);
     }
 }

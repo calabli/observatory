@@ -64,4 +64,6 @@ Observatory stores usage metadata only in `observatory.db`. It never imports or 
 
 ## Sources and Licensing
 
+The Context Hygiene template is from [agent-token-audit](https://github.com/arkheiaai/agent-token-audit). Its [MIT license](licenses/Agent-Token-Audit-MIT.txt) is included in the app's template preview.
+
 MIT. The collectors and statistics code are adapted from [CC Switch](https://github.com/calabli/cc-switch) (MIT); its license is kept in `licenses/CC-Switch-MIT.txt` and per-file provenance is recorded in `native/migration-manifest.json`. Network adapter collection uses `netdev` (MIT). The Windows installer template is based on the Tauri CLI 2.10.1 NSIS template (MIT or Apache-2.0). The ZCode icon's source is documented in `src/assets/zcode.SOURCE.md`.

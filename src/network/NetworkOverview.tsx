@@ -233,22 +233,18 @@ export function NetworkOverview() {
             <section className="panel">
               <span>本地 IPv4</span>
               <strong>{current?.ipv4[0] ?? "—"}</strong>
-              <small>{current?.name ?? "请选择网卡"}</small>
             </section>
             <section className="panel">
-              <span>连接状态</span>
+              <span>网卡状态</span>
               <strong>{current ? stateLabel(current.state) : "—"}</strong>
-              <small>网卡状态不代表互联网可用</small>
             </section>
             <section className="panel">
               <span>下载速度</span>
               <strong>{speed(rate?.down ?? null)}</strong>
-              <small>所选网卡接收速率</small>
             </section>
             <section className="panel">
               <span>上传速度</span>
               <strong>{speed(rate?.up ?? null)}</strong>
-              <small>所选网卡发送速率</small>
             </section>
           </div>
           <div className="network-columns">

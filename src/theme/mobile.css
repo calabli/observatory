@@ -874,7 +874,6 @@
   gap: 8px;
 }
 
-#observatory-root .obs-shell.mobile-shell .bm-key-hint,
 #observatory-root .obs-shell.mobile-shell .bm-table-hint {
   display: none;
 }
@@ -1122,4 +1121,19 @@
 #observatory-root .obs-shell.mobile-shell .insights-wf-axis-row,
 #observatory-root .obs-shell.mobile-shell .insights-wf-row {
   grid-template-columns: 185px 1fr;
+}
+
+#observatory-root .obs-shell.mobile-shell .ta-toolbar-card,
+#observatory-root .obs-shell.mobile-shell .ta-kpi-card,
+#observatory-root .obs-shell.mobile-shell .ta-tab-body,
+#observatory-root .obs-shell.mobile-shell .ta-checklist-card {
+  padding: 12px;
+}
+
+#observatory-root .obs-shell.mobile-shell .ta-meta-right {
+  margin-left: 0;
+}
+
+#observatory-root .obs-shell.mobile-shell .ta-path-clip {
+  max-width: 100%;
 }

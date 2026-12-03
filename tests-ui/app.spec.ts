@@ -266,7 +266,8 @@ test("Markets displays the cryptocurrency pool with 24h details and sub-cent pre
             range: args?.range ?? "1y",
             currency: "USD",
             prevClose: 94649.75,
-            source: "Binance K线",
+            source: args?.range === "2y" ? "CoinGecko" : "Binance K线",
+            coverageLimitDays: args?.range === "2y" ? 365 : undefined,
             points: [
               {
                 ts: nowSec - 86400,
@@ -319,6 +320,8 @@ test("Markets displays the cryptocurrency pool with 24h details and sub-cent pre
   await pepeRow.click();
   await expect(page.locator(".markets-ohlc-grid")).toContainText("24H 成交额");
   await expect(page.getByRole("tab", { name: "财报图" })).toHaveCount(0);
+  await page.getByRole("button", { name: "2年", exact: true }).click();
+  await expect(page.getByText("CoinGecko · 仅提供近 365 天")).toBeVisible();
 });
 
 test("Subscription date fallback expires on rollover and subscription switch", async ({
@@ -564,7 +567,12 @@ test("Overview includes cached tokens and the tray offers only paired devices", 
               realTotalTokens: 930,
               successRate: 100,
             },
-            byApp: [],
+            byApp: ["claude", "codex", "gemini", "pi"].map(
+              (appType, index) => ({
+                appType,
+                summary: { totalCost: String(4 - index), totalRequests: 1 },
+              }),
+            ),
             trends: [
               {
                 date: "2026-12-01",
@@ -589,12 +597,19 @@ test("Overview includes cached tokens and the tray offers only paired devices", 
     "title",
     "12-01 · 930",
   );
+  await page.evaluate(() =>
+    localStorage.setItem("observatory.color-scheme", "dark"),
+  );
   await page.goto("/?surface=tray");
   const options = page.getByLabel("统计设备").locator("option");
   await expect(options).toHaveCount(3);
   await expect(options.first()).toHaveText("全部设备 · 2 台");
   await expect(options.last()).toContainText("已配对");
   await expect(page.getByText("等待配对")).toHaveCount(0);
+  await expect(page.getByText("费用前三 · USD")).toBeVisible();
+  const open = page.getByRole("button", { name: "打开观测台" });
+  await expect(open).toHaveCSS("background-color", "rgb(245, 245, 247)");
+  await expect(open).toHaveCSS("color", "rgb(0, 0, 0)");
 });
 
 test("History repair detects once and again only on request", async ({
@@ -1666,6 +1681,8 @@ test("Multi-device separates sync and read-only devices, skips read-only on sync
     }
   });
 
+  // Overview shares the LAN query key. Install the mock before its initial read.
+  await page.reload();
   await openPage(page, "多设备");
   // Local LAN IP is visible and sync/read-only groups are distinct.
   await expect(page.getByText("192.168.1.24:17891")).toBeVisible();
@@ -1695,10 +1712,12 @@ test("Multi-device separates sync and read-only devices, skips read-only on sync
   await expect(
     page.getByRole("button", { name: "同步全部 (0)" }),
   ).toBeDisabled();
-  expect(modeCalls).toContainEqual({
-    deviceId: "peer-sync",
-    mode: "readonly",
-  });
+  await expect
+    .poll(() => modeCalls)
+    .toContainEqual({
+      deviceId: "peer-sync",
+      mode: "readonly",
+    });
 
   // Inline 2-step removal works without native confirm().
   await roCard.getByRole("button", { name: "移除 旧工作站归档" }).click();
@@ -1717,11 +1736,265 @@ test("Multi-device separates sync and read-only devices, skips read-only on sync
     .getByRole("checkbox", { name: /首次同步完成后自动设为只读/ })
     .check();
   await page.getByRole("button", { name: "确认连接" }).click();
-  expect(connectCalls).toEqual([
-    {
-      host: "192.168.1.88:17891",
-      code: "482915",
-      readOnlyAfterSync: true,
-    },
-  ]);
+  await expect
+    .poll(() => connectCalls)
+    .toEqual([
+      {
+        host: "192.168.1.88:17891",
+        code: "482915",
+        readOnlyAfterSync: true,
+      },
+    ]);
+});
+
+test("Insights Token Audit displays all four bloat multipliers, saves scan dirs, and shows hygiene rules", async ({
+  page,
+}) => {
+  let savedDirs: string[] = ["~/code"];
+  const savedDirCalls: Array<{ dir: string; add: boolean }> = [];
+
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op === "token_audit_config_get") {
+      await route.fulfill({ json: { result: { scanDirs: savedDirs } } });
+    } else if (op === "token_audit") {
+      await route.fulfill({
+        json: {
+          result: {
+            days: args.days ?? 7,
+            scannedAt: 1764770000,
+            scanDurationMs: 42,
+            filesScanned: 18,
+            scanDirs: savedDirs,
+            healthScore: 48,
+            totalTokens: 1_240_000_000,
+            totalTurns: 6_200,
+            avgContextTokens: 200_000,
+            cacheHitRate: 96.4,
+            largeToolCalls: 42,
+            largeToolBytes: 18_500_000,
+            staticMarkdownBytes: 120_000,
+            automationMemoryBytes: 64_000,
+            tools: [
+              {
+                appType: "claude",
+                sourceKind: "raw_logs",
+                filesScanned: 10,
+                totalTokens: 800_000_000,
+                turns: 3_600,
+                avgContextTokens: 222_222,
+                cacheReadTokens: 760_000_000,
+                cacheWriteTokens: 28_000_000,
+                uncachedInputTokens: 6_000_000,
+                outputTokens: 6_000_000,
+                largeToolCalls: 28,
+                largeToolBytes: 12_000_000,
+              },
+              {
+                appType: "codex",
+                sourceKind: "raw_logs",
+                filesScanned: 8,
+                totalTokens: 440_000_000,
+                turns: 2_600,
+                avgContextTokens: 169_230,
+                cacheReadTokens: 420_000_000,
+                cacheWriteTokens: 0,
+                uncachedInputTokens: 14_000_000,
+                outputTokens: 6_000_000,
+                largeToolCalls: 14,
+                largeToolBytes: 6_500_000,
+              },
+              {
+                appType: "gemini",
+                sourceKind: "database",
+                filesScanned: 0,
+                totalTokens: 100,
+                turns: 1,
+                avgContextTokens: 100,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                uncachedInputTokens: 90,
+                outputTokens: 10,
+                largeToolCalls: 0,
+                largeToolBytes: 0,
+              },
+            ].filter((tool) => !args.appType || tool.appType === args.appType),
+            topSessions: [
+              {
+                sessionId: "sess-immortal-1",
+                appType: "claude",
+                displayPath: "~/.claude/projects/demo/sess-immortal-1.jsonl",
+                projectLabel: "demo-repo",
+                ageDays: 18,
+                fileBytes: 210_000_000,
+                turns: 3_200,
+                totalTokens: 760_000_000,
+                avgContextTokens: 237_500,
+                cacheReadTokens: 730_000_000,
+                cacheWriteTokens: 20_000_000,
+                uncachedInputTokens: 5_000_000,
+                outputTokens: 5_000_000,
+                largeToolCalls: 25,
+                largeToolBytes: 11_200_000,
+                immortal: true,
+                models: [
+                  {
+                    model: "claude-opus-4-6",
+                    turns: 3_200,
+                    tokens: 760_000_000,
+                  },
+                ],
+              },
+            ],
+            largeTools: [
+              {
+                appType: "claude",
+                toolName: "Bash",
+                calls: 28,
+                bytes: 12_000_000,
+                estimatedTokens: 3_000_000,
+                avgBytes: 428_571,
+              },
+            ],
+            markdownFiles: [
+              {
+                path: "~/code/demo/BOARD.md",
+                fileName: "BOARD.md",
+                bytes: 120_000,
+                lines: 2400,
+                maxLineBytes: 80_000,
+                estimatedTokens: 30_000,
+                severity: "critical",
+              },
+            ],
+            automations: [
+              {
+                source: "codex",
+                name: "nightly-pr-triage",
+                status: "active",
+                bytes: 64_000,
+                estimatedTokens: 16_000,
+                path: "~/.codex/automations/nightly-pr-triage/memory.md",
+                severity: "critical",
+              },
+            ],
+            checks: [
+              {
+                id: "context_per_turn",
+                status: "critical",
+                metricValue: "200.0k / 轮",
+                summary: "建议拆分为短会话",
+              },
+              {
+                id: "markdown_size",
+                status: "critical",
+                metricValue: "1 个超 50 KB",
+                summary: "禁止整文件读取",
+              },
+              {
+                id: "automation_memory",
+                status: "critical",
+                metricValue: "1 个超 50 KB",
+                summary: "建议滚动归档",
+              },
+              {
+                id: "large_tool_outputs",
+                status: "warning",
+                metricValue: "42 次 · 18.5 MB",
+                summary: "建议截断大输出",
+              },
+            ],
+          },
+        },
+      });
+    } else if (op === "token_audit_config_update") {
+      savedDirs = args.add
+        ? [...savedDirs, args.dir]
+        : savedDirs.filter((dir) => dir !== args.dir);
+      savedDirCalls.push(args);
+      await route.fulfill({ json: { result: { scanDirs: savedDirs } } });
+    } else {
+      await route.fallback();
+    }
+  });
+
+  await openPage(page, "洞察");
+  await page.getByRole("tab", { name: "Token 审计" }).click();
+
+  await expect(page.getByText("高膨胀风险")).toBeVisible();
+  await expect(page.getByText("不朽会话 · 18天")).toBeVisible();
+
+  const filters = page.getByRole("group", { name: "按工具筛选" });
+  const toolRows = page.locator(".ta-tool-split-row");
+  await expect(filters.getByRole("button")).toHaveCount(4);
+  for (const name of ["Claude Code", "Codex", /Gemini/i]) {
+    const tool = filters.getByRole("button", { name });
+    await tool.press("Space");
+    await expect(toolRows).toHaveCount(1);
+    await expect(toolRows.first()).toContainText(name);
+    await expect(tool).toHaveAttribute("aria-pressed", "true");
+    await expect(filters.getByRole("button")).toHaveCount(4);
+  }
+  await filters.getByRole("button", { name: "全部工具" }).click();
+  await expect(toolRows).toHaveCount(3);
+
+  // Open session inspection modal.
+  await page.getByText("demo-repo · sess-immorta").click();
+  await expect(page.getByText("瘦身预估与操作建议")).toBeVisible();
+  await page.getByRole("button", { name: "关闭" }).click();
+
+  // Switch across Large Tools, Markdown, and Automations tabs.
+  await page.getByRole("tab", { name: /工具大输出/ }).click();
+  await expect(page.getByText("Bash", { exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: /常驻 Markdown/ }).click();
+  await expect(page.getByText("~/code/demo/BOARD.md")).toBeVisible();
+  await expect(page.getByText("异常单行 80.0 KB")).toBeVisible();
+  await page.getByRole("tab", { name: /自动化 \/ 项目记忆/ }).click();
+  await expect(
+    page.getByText("nightly-pr-triage", { exact: true }),
+  ).toBeVisible();
+
+  // Add a custom scan directory.
+  await page.getByRole("button", { name: "添加目录" }).click();
+  await page.getByLabel("新增扫描目录").fill("~/work");
+  await page.getByRole("button", { name: "添加", exact: true }).click();
+  await expect
+    .poll(() => savedDirCalls)
+    .toEqual([{ dir: "~/work", add: true }]);
+  await expect(
+    page.getByRole("button", { name: "移除目录 ~/code" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "移除目录 ~/work" }),
+  ).toBeVisible();
+
+  // Open CONTEXT-HYGIENE.md rules modal and switch language.
+  await page.getByRole("button", { name: "瘦身规则模板" }).click();
+  const rules = page.getByRole("dialog", { name: /上下文卫生规则/ });
+  const preview = rules.getByRole("region", { name: "Markdown 预览" });
+  await expect(
+    preview.getByRole("heading", { name: /上下文卫生与按需读取/ }),
+  ).toBeVisible();
+  await expect(preview.getByRole("listitem")).toHaveCount(7);
+  await expect(preview.locator("strong").first()).toHaveText(
+    /禁止整文件读取大型任务板/,
+  );
+  await expect(preview.locator("code").first()).toHaveText(
+    "rg -n '<ID>' <file>",
+  );
+  await rules.getByRole("tab", { name: "English 原版" }).click();
+  await expect(
+    preview.getByRole("heading", {
+      name: "Context Hygiene & On-Demand Reading",
+    }),
+  ).toBeVisible();
+  await expect(preview.getByRole("listitem")).toHaveCount(7);
+  await expect(
+    preview.locator("strong").getByText("No immortal threads."),
+  ).toBeVisible();
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await rules.getByRole("button", { name: "复制到剪贴板" }).click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toContain("5. **No immortal threads.**");
 });

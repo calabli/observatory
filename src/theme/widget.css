@@ -117,10 +117,6 @@ body {
   font-weight: 500;
   letter-spacing: -0.02em;
 }
-#observatory-root .eyebrow {
-  letter-spacing: 0.08em;
-  color: var(--muted);
-}
 #observatory-root .context-bar {
   border-bottom: 0;
   padding-bottom: 0;
@@ -549,8 +545,6 @@ body {
 }
 #observatory-root .tray-primary {
   border-radius: 999px;
-  background: var(--text);
-  color: var(--surface);
 }
 
 /* ---------- Subscriptions & quota ---------- */
@@ -722,11 +716,6 @@ body {
 }
 #observatory-root .tray-stats div:nth-child(4) strong {
   color: var(--accent-green);
-}
-#observatory-root .tray-actions .tray-primary {
-  background: var(--text);
-  color: var(--surface);
-  font-weight: 500;
 }
 #observatory-root .tray-head,
 #observatory-root .tray-actions,

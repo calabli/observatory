@@ -553,10 +553,7 @@ export function ActivityLog() {
       <div className="panel-head">
         <div>
           <h2>活动记录</h2>
-          <p>
-            本机扫描读取的文件、外部接口调用、设备同步与关键操作；保留 7
-            天，只存本机。点一行查看细节。
-          </p>
+          <p>保留最近 7 天，仅存本机</p>
         </div>
         <div className="panel-actions">
           <label className="activity-routine">
@@ -662,9 +659,7 @@ export function ActivityLog() {
       </div>
       {!list.isLoading && rows.length === 0 && (
         <p className="hint activity-empty">
-          {all.length === 0
-            ? "还没有活动记录。扫描、同步、接口调用和设置修改都会出现在这里。"
-            : "当前筛选下没有记录。"}
+          {all.length === 0 ? "暂无活动记录" : "无匹配记录"}
         </p>
       )}
       <div className="activity-foot">

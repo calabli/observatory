@@ -42,7 +42,7 @@ type SettingsTab = "sharing" | "api" | "incoming";
 type ActivePairCode = {
   code: string;
   expiresAt: number;
-  generatedAt: number;
+  id: string;
 };
 
 const COUNT_FORMAT = new Intl.NumberFormat("zh-CN");
@@ -331,7 +331,6 @@ function DeviceManagerImpl() {
   const [pairCode, setPairCode] = useState<ActivePairCode | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const seenPairCodeActive = useRef(false);
 
   // Add / Re-pair modal state
   const [pairModalOpen, setPairModalOpen] = useState(false);
@@ -402,7 +401,6 @@ function DeviceManagerImpl() {
   const pairRemainingSecs = pairCode
     ? Math.max(0, pairCode.expiresAt - nowSec)
     : 0;
-  const pairExpired = pairCode !== null && pairRemainingSecs === 0;
 
   useEffect(() => {
     if (!pairOpen || !pairCode) return;
@@ -425,10 +423,15 @@ function DeviceManagerImpl() {
     staleTime: 5000,
     refetchInterval: !isVisible
       ? false
-      : pairOpen && pairCode && !pairExpired
+      : pairOpen && pairCode && pairRemainingSecs > 0
         ? 3000
         : 10000,
   });
+  const pairExpired =
+    pairCode !== null &&
+    (pairRemainingSecs === 0 ||
+      (state.data?.pairCodeId === pairCode.id &&
+        state.data?.pairCodeActive === false));
 
   const status = useQuery({
     queryKey: ["usage", "status"],
@@ -445,31 +448,15 @@ function DeviceManagerImpl() {
 
   // Detect pairing code consumption by a peer automatically.
   useEffect(() => {
-    if (!pairCode) {
-      seenPairCodeActive.current = false;
-      return;
-    }
-    const active = state.data?.pairCodeActive;
-    if (active === true) {
-      seenPairCodeActive.current = true;
-      return;
-    }
-    if (
-      active === false &&
-      nowSec < pairCode.expiresAt &&
-      (seenPairCodeActive.current || Date.now() - pairCode.generatedAt > 3500)
-    ) {
-      seenPairCodeActive.current = false;
-      setPairCode(null);
-      setPairOpen(false);
-      showNotice("ok", "已有新设备使用配对码连入，正在后台同步用量数据。");
-      void qc.invalidateQueries({ queryKey: ["usage"] });
-      scheduleUsageRefresh();
-    }
+    if (!pairCode || state.data?.pairCodeUsedId !== pairCode.id) return;
+    setPairCode(null);
+    setPairOpen(false);
+    showNotice("ok", "配对成功");
+    void qc.invalidateQueries({ queryKey: ["usage"] });
+    scheduleUsageRefresh();
   }, [
     pairCode,
-    state.data?.pairCodeActive,
-    nowSec,
+    state.data?.pairCodeUsedId,
     qc,
     showNotice,
     scheduleUsageRefresh,
@@ -579,15 +566,9 @@ function DeviceManagerImpl() {
   });
 
   const generateCode = useMutation({
-    mutationFn: () =>
-      usageCall<{ code: string; expiresAt: number }>("lan_pair_code"),
+    mutationFn: () => usageCall<ActivePairCode>("lan_pair_code"),
     onSuccess: (r) => {
-      seenPairCodeActive.current = false;
-      setPairCode({
-        code: r.code,
-        expiresAt: r.expiresAt,
-        generatedAt: Date.now(),
-      });
+      setPairCode(r);
       setNowSec(Math.floor(Date.now() / 1000));
       setPairOpen(true);
       setCopiedCode(false);
@@ -1103,7 +1084,7 @@ function DeviceManagerImpl() {
                 <small className="dm-pair-code-meta">
                   {pairExpired ? (
                     <span className="dm-status-err">
-                      配对码已过期，请点击刷新重新生成
+                      配对码已失效，请重新生成
                     </span>
                   ) : (
                     <>
@@ -1180,11 +1161,6 @@ function DeviceManagerImpl() {
                 <span className="dm-head-count">（{devices.length}）</span>
               )}
             </h2>
-            <p>
-              {devices.length === 0
-                ? "添加同一局域网下的其他观测台设备，汇总查看多台设备的 AI 用量"
-                : `同步 ${syncDevices.length} 台 · 只读 ${readOnlyDevices.length} 台${disabledDevices.length > 0 ? ` · 停用 ${disabledDevices.length} 台` : ""} — 只读设备仅用于查询，同步数据时自动跳过`}
-            </p>
           </div>
           {devices.length > 0 && (
             <button
@@ -1214,10 +1190,7 @@ function DeviceManagerImpl() {
             <span className="dm-empty-icon" aria-hidden="true">
               <Laptop size={22} />
             </span>
-            <strong>还没有连接其他设备</strong>
-            <p>
-              可以扫描同一局域网内的其他电脑自动发现，或在对方设备点击「添加设备」输入本机配对码。
-            </p>
+            <strong>尚未配对</strong>
             <div className="dm-empty-actions">
               <button
                 type="button"
@@ -1364,10 +1337,8 @@ function DeviceManagerImpl() {
             <div className="dm-settings-body">
               <div className="dm-setting-row">
                 <div>
-                  <strong>后台定时自动同步</strong>
-                  <small>
-                    仅定时拉取「同步」模式的设备，自动跳过只读与停用设备
-                  </small>
+                  <strong>定时同步</strong>
+                  <small>仅同步设为「同步」的设备</small>
                 </div>
                 <input
                   className="toggle"

@@ -631,6 +631,15 @@ fn resolve_request_start_ms(chain: &ChainNodes, first_parent: Option<uuid::Uuid>
 }
 
 /// Sync the Claude Code session logs into the usage statistics database
+pub(crate) fn prefer_claude_snapshot(
+    candidate_complete: bool,
+    candidate_output: u64,
+    current_complete: bool,
+    current_output: u64,
+) -> bool {
+    (candidate_complete, candidate_output) > (current_complete, current_output)
+}
+
 pub fn sync_claude_session_logs(db: &Database) -> Result<SessionSyncResult, AppError> {
     let projects_dir = get_claude_config_dir().join("projects");
     if !projects_dir.exists() {
@@ -1089,22 +1098,14 @@ fn sync_single_file(
             session_id: current_session_id.clone(),
         };
 
-        // Deduplicate by message.id: the entry with a stop_reason is preferred, otherwise the newest one is kept
-        let should_replace = match messages.get(&msg_id) {
-            None => true,
-            Some(existing) => {
-                // The new entry has a stop_reason and the old one has none -> replace
-                if parsed.stop_reason.is_some() && existing.stop_reason.is_none() {
-                    true
-                }
-                // Both have a stop_reason or neither has one -> take the one with the larger output_tokens
-                else if parsed.stop_reason.is_some() == existing.stop_reason.is_some() {
-                    parsed.output_tokens > existing.output_tokens
-                } else {
-                    false
-                }
-            }
-        };
+        let should_replace = messages.get(&msg_id).is_none_or(|existing| {
+            prefer_claude_snapshot(
+                parsed.stop_reason.is_some(),
+                u64::from(parsed.output_tokens),
+                existing.stop_reason.is_some(),
+                u64::from(existing.output_tokens),
+            )
+        });
 
         if should_replace {
             if parsed.reasoning_effort.is_none() {

@@ -110,6 +110,7 @@ export interface StockChartDetail {
   prevClose: number | null;
   source: string;
   points: ChartPoint[];
+  coverageLimitDays?: number;
   fiftyTwoWeekHigh?: number | null;
   fiftyTwoWeekLow?: number | null;
 }

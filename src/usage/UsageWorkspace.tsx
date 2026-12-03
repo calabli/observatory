@@ -806,7 +806,6 @@ function UsageWorkspaceImpl({
               ? `已连接 ${lan.data.devices.filter((d) => d.enabled && d.paired).length} 台局域网电脑`
               : "局域网伴侣 · 未配对电脑"}
           </strong>
-          <small>支持按时间范围、平台/应用、供应商与模型查询</small>
         </div>
         <div className="usage-android-banner-actions">
           <button

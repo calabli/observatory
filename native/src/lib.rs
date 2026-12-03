@@ -18,6 +18,7 @@ pub mod scan_jobs;
 pub mod services;
 pub mod session_manager;
 pub mod subscriptions;
+pub mod token_audit;
 pub mod trace;
 
 pub mod codex_config {

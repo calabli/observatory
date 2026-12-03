@@ -15,6 +15,16 @@ pub fn register_device(
     port: u16,
 ) -> Result<(), AppError> {
     let conn = lock_conn!(db.conn);
+    register_device_on_conn(&conn, device_id, device_name, host, port)
+}
+
+fn register_device_on_conn(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+    device_name: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO lan_devices (device_id, device_name, host, port, enabled, auto_sync, last_seen_at, created_at)
          VALUES (?1, ?2, ?3, ?4, 1, 1, ?5, ?5)
@@ -29,6 +39,49 @@ pub fn register_device(
         params![device_id, device_name, host, port, chrono::Utc::now().timestamp()],
     )
     .map_err(|e| AppError::Database(format!("登记局域网设备失败: {e}")))?;
+    Ok(())
+}
+
+fn read_only_after_sync_key(device_id: &str) -> String {
+    format!("lan_read_only_after_sync:{device_id}")
+}
+
+pub(crate) fn awaits_read_only_sync(db: &Database, id: &str) -> Result<bool, AppError> {
+    Ok(db.get_setting(&read_only_after_sync_key(id))?.is_some())
+}
+
+pub(crate) fn register_paired_device(
+    db: &Database,
+    peer: &super::DeviceInfo,
+    host: &str,
+    port: u16,
+    token: &str,
+    read_only_after_sync: bool,
+) -> Result<(), AppError> {
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let id = &peer.device_id;
+    register_device_on_conn(&tx, id, &peer.device_name, host, port)?;
+    tx.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![format!("lan_outgoing_token_v1:{id}"), token],
+    )?;
+    // A new pairing starts a new first-sync attempt even when a cache already exists.
+    tx.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        [format!("lan_last_snapshot_epoch:{id}")],
+    )?;
+    let key = read_only_after_sync_key(id);
+    if read_only_after_sync {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, '1')",
+            [&key],
+        )?;
+    } else {
+        tx.execute("DELETE FROM settings WHERE key = ?1", [&key])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -133,6 +186,13 @@ pub fn remove_device(db: &Database, device_id: &str) -> Result<(), AppError> {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
     }
+    tx.execute(
+        "DELETE FROM settings WHERE key IN (?1, ?2)",
+        params![
+            read_only_after_sync_key(device_id),
+            format!("lan_last_snapshot_epoch:{device_id}")
+        ],
+    )?;
     tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
     Ok(())
 }
@@ -165,27 +225,18 @@ pub fn device_sync_state(db: &Database, device_id: &str) -> Result<Option<(bool,
 
 /// Enable or disable one device (a disabled device is excluded from queries and syncs, while preserving its local cache).
 pub fn set_device_enabled(db: &Database, device_id: &str, enabled: bool) -> Result<(), AppError> {
-    let conn = lock_conn!(db.conn);
-    conn.execute(
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    tx.execute(
         "UPDATE lan_devices SET enabled = ?2, last_error = CASE WHEN ?2 = 0 THEN NULL ELSE last_error END WHERE device_id = ?1",
         params![device_id, if enabled { 1 } else { 0 }],
     )
     .map_err(|e| AppError::Database(e.to_string()))?;
-    Ok(())
-}
-
-/// Toggle whether one device participates in automatic and manual syncs (false = read-only query mode).
-pub fn set_device_sync_enabled(
-    db: &Database,
-    device_id: &str,
-    sync_enabled: bool,
-) -> Result<(), AppError> {
-    let conn = lock_conn!(db.conn);
-    conn.execute(
-        "UPDATE lan_devices SET auto_sync = ?2, last_error = CASE WHEN ?2 = 0 THEN NULL ELSE last_error END WHERE device_id = ?1",
-        params![device_id, if sync_enabled { 1 } else { 0 }],
-    )
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        [read_only_after_sync_key(device_id)],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -196,10 +247,11 @@ pub fn set_device_mode(
     enabled: bool,
     sync_enabled: bool,
 ) -> Result<(), AppError> {
-    let conn = lock_conn!(db.conn);
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
     let enabled_val = if enabled { 1 } else { 0 };
     let sync_val = if sync_enabled { 1 } else { 0 };
-    conn.execute(
+    tx.execute(
         "UPDATE lan_devices
          SET enabled = ?2,
              auto_sync = ?3,
@@ -208,6 +260,11 @@ pub fn set_device_mode(
         params![device_id, enabled_val, sync_val],
     )
     .map_err(|e| AppError::Database(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        [read_only_after_sync_key(device_id)],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -318,20 +375,6 @@ fn store_export_inner(
     // are always written in one transaction, and remove_device deletes all three together), which
     // skips the whole delete and rewrite round. The peer pulls every 300 seconds and in the vast
     // majority of rounds the content does not change.
-    {
-        let conn = lock_conn!(db.conn);
-        let unchanged: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM lan_usage_snapshots WHERE device_id = ?1 AND payload = ?2)",
-                params![device_id, payload],
-                |r| r.get(0),
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        drop(conn);
-        if unchanged {
-            return Ok(0);
-        }
-    }
     let mut conn = lock_conn!(db.conn);
     let tx = conn
         .transaction()
@@ -343,6 +386,27 @@ fn store_export_inner(
                 "设备已设为只读、已停用或配对已解除".into(),
             ));
         }
+        // Finalize the pairing preference in the same transaction as the first
+        // successful export, including an export identical to an existing cache.
+        let pending = tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            [read_only_after_sync_key(device_id)],
+        )?;
+        if pending > 0 {
+            tx.execute(
+                "UPDATE lan_devices SET auto_sync = 0, last_error = NULL WHERE device_id = ?1",
+                [device_id],
+            )?;
+        }
+    }
+    let unchanged: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lan_usage_snapshots WHERE device_id = ?1 AND payload = ?2)",
+        params![device_id, payload],
+        |r| r.get(0),
+    )?;
+    if unchanged {
+        tx.commit()?;
+        return Ok(0);
     }
     tx.execute(
         "INSERT INTO lan_usage_snapshots (device_id, payload) VALUES (?1, ?2)

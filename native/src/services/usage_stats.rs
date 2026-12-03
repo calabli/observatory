@@ -45,7 +45,7 @@ pub struct UsageSummaryByApp {
 
 /// Helper: compute (real_total, hit_rate) from the four token counters.
 /// All inputs must already be cache-normalized (i.e. input excludes cache).
-fn derive_real_total_and_hit_rate(
+pub(crate) fn derive_real_total_and_hit_rate(
     fresh_input: u64,
     output: u64,
     cache_creation: u64,

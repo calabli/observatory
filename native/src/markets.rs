@@ -480,6 +480,8 @@ pub struct StockChartDetail {
     pub source: String,
     pub points: Vec<ChartPoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_limit_days: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fifty_two_week_high: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fifty_two_week_low: Option<f64>,
@@ -2953,6 +2955,7 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
                 prev_close,
                 source: "Binance K线".into(),
                 points: downsample_points(points, 420),
+                coverage_limit_days: None,
                 fifty_two_week_high: wk52_hi,
                 fifty_two_week_low: wk52_lo,
             });
@@ -2981,6 +2984,7 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
                     .filter(|v| v.is_finite() && *v > 0.0),
                 source: "Yahoo Finance".into(),
                 points: downsample_points(points, 420),
+                coverage_limit_days: None,
                 fifty_two_week_high,
                 fifty_two_week_low,
             });
@@ -2996,6 +3000,7 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
             prev_close,
             source: "CoinGecko".into(),
             points: downsample_points(cg_points, 420),
+            coverage_limit_days: matches!(range, "2y" | "5y" | "max").then_some(365),
             fifty_two_week_high: None,
             fifty_two_week_low: None,
         });
@@ -3018,6 +3023,7 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
                         prev_close: q.prev_close,
                         source: "腾讯分时".into(),
                         points: q.sparkline,
+                        coverage_limit_days: None,
                         fifty_two_week_high: None,
                         fifty_two_week_low: None,
                     });
@@ -3055,6 +3061,7 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
             .filter(|v| v.is_finite() && *v > 0.0),
         source: "Yahoo Finance".into(),
         points: downsample_points(points, 420),
+        coverage_limit_days: None,
         fifty_two_week_high,
         fifty_two_week_low,
     })

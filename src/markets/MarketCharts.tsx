@@ -104,6 +104,7 @@ export function InteractivePriceChart({
   colorScheme = "cn",
   loading,
   error,
+  coverageLimitDays,
   extremes,
   fiftyTwoWeekHigh,
   fiftyTwoWeekLow,
@@ -124,6 +125,7 @@ export function InteractivePriceChart({
   colorScheme?: "cn" | "us";
   loading: boolean;
   error: string | null;
+  coverageLimitDays?: number;
   extremes?: LiveExtremes | null;
   fiftyTwoWeekHigh?: number | null;
   fiftyTwoWeekLow?: number | null;
@@ -503,6 +505,11 @@ export function InteractivePriceChart({
 
   return (
     <div className={`markets-kline-shell${expanded ? " expanded" : ""}`}>
+      {coverageLimitDays && (
+        <p className="markets-chart-coverage" role="status">
+          CoinGecko · 仅提供近 {coverageLimitDays} 天
+        </p>
+      )}
       {/* Chart Control Toolbar */}
       <div className="markets-kline-toolbar">
         <div className="markets-kline-toolbar-left">
