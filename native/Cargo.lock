@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "observatory-usage-core"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "axum",
  "chrono",

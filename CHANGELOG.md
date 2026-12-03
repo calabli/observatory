@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.40] - 2026-12-03
+
+- Markets: added live cryptocurrency quotes, K-line candlestick charts, coin search, and a built-in 60-coin pool backed by Binance, CoinGecko, CoinPaprika, and Yahoo Finance fallbacks.
+- Multi-device: separated peers into **Sync (同步)**, **Read-only (只读)**, and **Disabled (停用)** modes — read-only peers remain queryable from local snapshots (including archived or offline machines) while being skipped during automatic, manual, and multi-device syncs. Redesigned the Multi-device page with a local node hero card (inline rename, copyable LAN `IP:port`, live 5-minute pairing countdown with automatic consumption detection), grouped device lists with optimistic mode switches and inline confirmations, a unified Add/Re-pair modal with 6-box code input and optional post-sync read-only switch, visibility-gated polling, and tabbed sharing/API/inbound settings.
+- Usage & desktop polish: standardized modal dialogs on native `<dialog>` behavior and kept usage statistics, cycle navigation, insights, tray, and top bar updates consistent across windows.
+
 ## [0.1.39] - 2026-12-01
 
 - Instant updates across the app: the usage, insights and subscription pages, the overview, the tray panel and the macOS menu bar text now refresh within about a second of new usage being recorded, using the same signal as the top bar. Background checks drop from every 2 seconds to a 30-second fallback, so the app does less work while idle.
