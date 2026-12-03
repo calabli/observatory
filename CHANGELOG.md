@@ -6,6 +6,11 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.41] - 2026-12-03
+
+- Insights — Token & Context Bloat Audit (`Token 审计`): added a strictly local, read-only auditor (inspired by `arkheiaai/agent-token-audit`, with MIT attribution) inside Insights to diagnose context bloat across Claude Code, Codex (`.jsonl` and `.jsonl.zst`), and Observatory's other local tools. Surfaces a 0–100 context health score with exact deduction breakdown, avg context per turn vs. a 100k baseline, immortal multi-day/oversized sessions with direct jump to the call-chain waterfall, `>= 10 KB` tool outputs attributed to tool names (including Codex `custom_tool_call` / `local_shell_call`), always-on instruction/board Markdown files across global and saved workspace scan directories, Codex automation and Claude auto-memory bloat, dynamic threshold checks, and copyable `CONTEXT-HYGIENE.md` rules (Chinese & English).
+- Multi-device & Markets polish: hardened `readOnlyAfterSync` commit persistence and single-use pairing code consumption tracking (`pairCodeId` / `pairCodeUsedId`), surfaced CoinGecko 365-day chart coverage limits cleanly, and tightened copy and layout consistency across desktop and tray views.
+
 ## [0.1.40] - 2026-12-03
 
 - Markets: added live cryptocurrency quotes, K-line candlestick charts, coin search, and a built-in 60-coin pool backed by Binance, CoinGecko, CoinPaprika, and Yahoo Finance fallbacks.
