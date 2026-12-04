@@ -405,11 +405,16 @@ export function SessionDetailModal({
     null;
 
   const copyResume = () => {
-    if (!detail?.resumeCommand) return;
-    void navigator.clipboard?.writeText(detail.resumeCommand).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    });
+    if (!detail?.resumeCommand || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard
+      .writeText(detail.resumeCommand)
+      .then(() => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1600);
+      })
+      .catch(() => {
+        // Ignore clipboard denial in unfocused / non-HTTPS views.
+      });
   };
 
   return (

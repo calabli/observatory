@@ -478,26 +478,37 @@ function DeviceManagerImpl() {
   const saveChain = useRef<Promise<unknown>>(Promise.resolve());
 
   const saveSettings = useMutation({
-    mutationFn: (s: LanSettings) => {
+    mutationFn: ({
+      settings,
+    }: {
+      settings: LanSettings;
+      successNotice?: string;
+    }) => {
       const run = saveChain.current
         .catch(() => undefined)
-        .then(() => usageCall("lan_settings_save", s));
+        .then(() => usageCall("lan_settings_save", settings));
       saveChain.current = run;
       return run;
     },
-    onMutate: (s) => {
+    onMutate: async ({ settings }) => {
+      await qc.cancelQueries({ queryKey: ["usage", "lan"] });
       qc.setQueryData<LanStatus>(["usage", "lan"], (old) =>
-        old ? { ...old, settings: s } : old,
+        old ? { ...old, settings } : old,
       );
     },
+    onSuccess: (_res, { successNotice }) => {
+      if (successNotice) showNotice("ok", successNotice);
+    },
     onError: (err) => {
-      latestSettings.current = null;
+      if (pendingSaves.current <= 1) latestSettings.current = null;
       showNotice("err", `保存设置失败：${friendlyError(err)}`);
     },
     onSettled: async () => {
       pendingSaves.current = Math.max(0, pendingSaves.current - 1);
-      if (pendingSaves.current === 0) latestSettings.current = null;
-      await invalidateDevices();
+      if (pendingSaves.current === 0) {
+        latestSettings.current = null;
+        await invalidateDevices();
+      }
     },
   });
 
@@ -513,6 +524,7 @@ function DeviceManagerImpl() {
     patch:
       | Partial<LanSettings>
       | ((current: LanSettings) => Partial<LanSettings>),
+    successNotice?: string,
   ) => {
     const base = latestSettings.current ?? config;
     if (!base) return;
@@ -522,7 +534,7 @@ function DeviceManagerImpl() {
     };
     latestSettings.current = next;
     pendingSaves.current += 1;
-    saveSettings.mutate(next);
+    saveSettings.mutate({ settings: next, successNotice });
   };
 
   const discovery = useMutation({
@@ -625,8 +637,20 @@ function DeviceManagerImpl() {
       }
     },
     onError: (err, _vars, ctx) => {
-      if (ctx?.previous) {
-        qc.setQueryData(["usage", "lan"], ctx.previous);
+      const previousDevice = ctx?.previous?.devices.find(
+        (d) => d.deviceId === ctx.deviceId,
+      );
+      if (previousDevice) {
+        qc.setQueryData<LanStatus>(["usage", "lan"], (old) =>
+          old
+            ? {
+                ...old,
+                devices: old.devices.map((d) =>
+                  d.deviceId === previousDevice.deviceId ? previousDevice : d,
+                ),
+              }
+            : old,
+        );
       }
       showNotice("err", `切换模式失败：${friendlyError(err)}`);
     },
@@ -845,8 +869,7 @@ function DeviceManagerImpl() {
     setEditingName(false);
     if (!config) return;
     if (trimmed !== config.deviceName) {
-      updateSettings({ deviceName: trimmed });
-      showNotice("ok", "本机显示名称已更新。");
+      updateSettings({ deviceName: trimmed }, "本机显示名称已更新。");
     }
   };
 
@@ -860,8 +883,7 @@ function DeviceManagerImpl() {
     setPortError(null);
     setPortDraft(null);
     if (parsed !== config.port) {
-      updateSettings({ port: parsed });
-      showNotice("ok", `监听端口已更新为 ${parsed}。`);
+      updateSettings({ port: parsed }, `监听端口已更新为 ${parsed}。`);
     }
   };
 
@@ -870,7 +892,7 @@ function DeviceManagerImpl() {
     portDraft !== null && portDraft.trim() !== String(activePort);
 
   const apiUrlSample = `http://127.0.0.1:${activePort}/api/v1/usage/summary?days=7&groupBy=day`;
-  const curlSample = `curl -H "Authorization: Bearer <API_KEY>" "${apiUrlSample}"`;
+  const curlSample = `curl -H "X-API-Key: <API_KEY>" "${apiUrlSample}"`;
 
   const renderDeviceRow = (d: Peer) => {
     const m = deviceMode(d);
@@ -1467,17 +1489,26 @@ function DeviceManagerImpl() {
             <div className="dm-settings-body">
               <div className="dm-setting-row">
                 <div>
-                  <strong>只读用量 HTTP 接口（TinyPane 等本地组件）</strong>
+                  <strong>只读用量 HTTP 接口（TinyPane 等组件）</strong>
                   <small>
-                    仅监听本机回环地址，使用 Bearer Token
-                    鉴权；包含本机及已启用的同步/只读设备数据
+                    随局域网共享服务在 0.0.0.0:{activePort} 监听，支持 X-API-Key
+                    或 Bearer Token 鉴权；包含本机及已启用的同步/只读设备数据
+                    {!config?.enabled && "（需先开启局域网共享才可访问）"}
                   </small>
                 </div>
                 <span
-                  className={`dm-status-pill ${apiKeyStatus.data?.configured ? "online" : "offline"}`}
+                  className={`dm-status-pill ${
+                    apiKeyStatus.data?.configured && config?.enabled
+                      ? "online"
+                      : "offline"
+                  }`}
                 >
                   <ShieldCheck size={12} aria-hidden="true" />
-                  {apiKeyStatus.data?.configured ? "已配置密钥" : "未启用"}
+                  {!apiKeyStatus.data?.configured
+                    ? "未启用"
+                    : config?.enabled
+                      ? "已配置密钥"
+                      : "共享未开启"}
                 </span>
               </div>
 

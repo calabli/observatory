@@ -41,11 +41,7 @@ export function parseUsageError(error: unknown): UsageError {
   }
   return { code: "", message: raw };
 }
-export async function usageCall<T>(op: string, args: unknown = {}): Promise<T> {
-  if (window.__TAURI_INTERNALS__) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    return invoke<T>("usage_call", { operation: op, args });
-  }
+async function getSessionToken(): Promise<string> {
   session ??= fetch("/__observatory/session", {
     credentials: "same-origin",
     cache: "no-store",
@@ -61,15 +57,30 @@ export async function usageCall<T>(op: string, args: unknown = {}): Promise<T> {
       session = null;
       throw e;
     });
-  const response = await fetch("/__observatory/usage", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Observatory-Token": await session,
-    },
-    body: JSON.stringify({ op, args }),
-  });
+  return session;
+}
+
+export async function usageCall<T>(op: string, args: unknown = {}): Promise<T> {
+  if (window.__TAURI_INTERNALS__) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<T>("usage_call", { operation: op, args });
+  }
+  const body = JSON.stringify({ op, args });
+  const send = async () =>
+    fetch("/__observatory/usage", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Observatory-Token": await getSessionToken(),
+      },
+      body,
+    });
+  let response = await send();
+  if (response.status === 403) {
+    session = null;
+    response = await send();
+  }
   const data = await response
     .json()
     .catch(() => ({ error: "本地统计服务响应无效" }));

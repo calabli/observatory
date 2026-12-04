@@ -57,7 +57,10 @@ export async function syncModelsDevPricing(
     );
     const pricing = toModelPricing(selectedEntries);
     const changed = pricing.length
-      ? await usageApi.updateModelPricingBatch(pricing)
+      ? await usageApi.updateModelPricingBatch(pricing, {
+          skipDeleted: true,
+          skipExisting: !force,
+        })
       : 0;
     const syncedAt = Date.now();
     await usageApi.recordModelsDevSyncResult(syncedAt, null);
@@ -85,6 +88,11 @@ let startupSync: Promise<ModelsDevSyncResult> | null = null;
 
 /** Run once per renderer and at most once per interval across WebView rebuilds. */
 export function syncModelsDevPricingOnStartup(): Promise<ModelsDevSyncResult> {
-  startupSync ??= syncModelsDevPricing();
+  if (!startupSync) {
+    startupSync = syncModelsDevPricing().catch((error) => {
+      startupSync = null;
+      throw error;
+    });
+  }
   return startupSync;
 }

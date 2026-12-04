@@ -20,8 +20,81 @@ use crate::error::AppError;
 const COMPRESSED_SUFFIX: &str = ".zst";
 const PLAIN_SUFFIX: &str = ".jsonl";
 const READER_CAPACITY: usize = 1 << 20;
+/// Maximum decompressed size permitted when streaming a `.jsonl.zst` rollout file,
+/// guarding against decompression bombs while comfortably covering multi-day sessions.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum size permitted for a single JSONL line loaded into memory.
+pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Unrelated to the level Codex compresses with; only used when CC Switch rewrites a compressed file in place (historical bucketing migration).
 const WRITE_LEVEL: i32 = 3;
+
+struct CappedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decompressed rollout exceeds safety limit",
+                )),
+            };
+        }
+        let max_read = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Read up to one `\n`-terminated line into `buf`, capping in-memory growth at `max_bytes`.
+/// If a line exceeds `max_bytes`, the remainder of that line is drained to `\n` or EOF,
+/// `buf` is cleared so callers skip the oversized record, and `Ok(Some(total_bytes_consumed))`
+/// is returned (or `Ok(None)` on EOF).
+pub fn read_line_capped<R: BufRead + ?Sized>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<usize>> {
+    buf.clear();
+    let mut total = 0usize;
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if total == 0 {
+                Ok(None)
+            } else {
+                if exceeded {
+                    buf.clear();
+                }
+                Ok(Some(total))
+            };
+        }
+        let (chunk_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        total = total.saturating_add(chunk_len);
+        if !exceeded {
+            if buf.len().saturating_add(chunk_len) <= max_bytes {
+                buf.extend_from_slice(&available[..chunk_len]);
+            } else {
+                exceeded = true;
+                buf.clear();
+            }
+        }
+        reader.consume(chunk_len);
+        if found_newline {
+            return Ok(Some(total));
+        }
+    }
+}
 
 fn file_name(path: &Path) -> Option<&str> {
     path.file_name().and_then(|name| name.to_str())
@@ -72,7 +145,11 @@ pub fn open_reader(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
 pub fn reader_from_file(path: &Path, file: File) -> io::Result<Box<dyn BufRead + Send>> {
     if is_compressed(path) {
         let decoder = zstd::stream::read::Decoder::new(file)?;
-        Ok(Box::new(BufReader::with_capacity(READER_CAPACITY, decoder)))
+        let capped = CappedReader {
+            inner: decoder,
+            remaining: MAX_DECOMPRESSED_BYTES,
+        };
+        Ok(Box::new(BufReader::with_capacity(READER_CAPACITY, capped)))
     } else {
         Ok(Box::new(BufReader::with_capacity(READER_CAPACITY, file)))
     }
@@ -81,6 +158,13 @@ pub fn reader_from_file(path: &Path, file: File) -> io::Result<Box<dyn BufRead +
 /// Read the whole file (UTF-8); compressed files are decompressed first.
 pub fn read_to_string(path: &Path) -> io::Result<String> {
     if !is_compressed(path) {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rollout file exceeds safety limit",
+            ));
+        }
         return std::fs::read_to_string(path);
     }
     let mut text = String::new();

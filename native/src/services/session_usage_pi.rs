@@ -210,8 +210,9 @@ fn backfill_pi_efforts_from_files(
 
     let pending_hash =
         crate::services::session_usage::pending_set_hash(pending.iter().map(String::as_str));
-    let cutoff = chrono::Utc::now().timestamp();
-    let scope = ChildScope::new(files, cutoff);
+    // Backfill only updates request_ids already present in `pending`, so scan nested
+    // subagent/fork files across all historical timestamps rather than gating at `Utc::now()`.
+    let scope = ChildScope::new(files, i64::MIN);
     let mut updates = std::collections::HashMap::<String, String>::new();
     // Files read in full by an earlier run are skipped while unchanged.
     let mut memo =

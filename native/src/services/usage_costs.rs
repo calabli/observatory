@@ -353,7 +353,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT date, app_type, provider_id, model, request_model, pricing_model,
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                    input_token_semantics, total_cost_usd
+                    cache_creation_1h_tokens, input_token_semantics, total_cost_usd
              FROM usage_daily_rollups
              WHERE (input_tokens > 0 OR output_tokens > 0
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)",
@@ -381,6 +381,7 @@ impl Database {
             output_tokens: i64,
             cache_read_tokens: i64,
             cache_creation_tokens: i64,
+            cache_creation_1h_tokens: i64,
             input_token_semantics: i64,
             total_cost_usd: String,
         }
@@ -399,8 +400,9 @@ impl Database {
                     output_tokens: row.get(7)?,
                     cache_read_tokens: row.get(8)?,
                     cache_creation_tokens: row.get(9)?,
-                    input_token_semantics: row.get(10)?,
-                    total_cost_usd: row.get(11)?,
+                    cache_creation_1h_tokens: row.get(10)?,
+                    input_token_semantics: row.get(11)?,
+                    total_cost_usd: row.get(12)?,
                 })
             };
             if filter_provider_in_sql {
@@ -493,12 +495,25 @@ impl Database {
             } else {
                 (row.input_tokens.max(0) as u64).saturating_sub(row.cache_read_tokens.max(0) as u64)
             };
+            let cache_creation_component = if row.cache_creation_tokens > 0
+                && matches!(row.app_type.as_str(), "claude" | "claude-desktop")
+            {
+                let total_creation = row.cache_creation_tokens.max(0) as u64;
+                let one_hour = (row.cache_creation_1h_tokens.max(0) as u64).min(total_creation);
+                let standard = total_creation.saturating_sub(one_hour);
+                rust_decimal::Decimal::from(standard) * pricing.cache_creation
+                    + rust_decimal::Decimal::from(one_hour)
+                        * pricing.cache_creation
+                        * rust_decimal::Decimal::new(16, 1)
+            } else {
+                rust_decimal::Decimal::from(row.cache_creation_tokens.max(0) as u64)
+                    * pricing.cache_creation
+            };
             let total = (rust_decimal::Decimal::from(billable_input_tokens) * pricing.input
                 + rust_decimal::Decimal::from(row.output_tokens.max(0) as u64) * pricing.output
                 + rust_decimal::Decimal::from(row.cache_read_tokens.max(0) as u64)
                     * pricing.cache_read
-                + rust_decimal::Decimal::from(row.cache_creation_tokens.max(0) as u64)
-                    * pricing.cache_creation)
+                + cache_creation_component)
                 / million;
             let multiplier =
                 match multipliers.entry((row.app_type.clone(), effective_provider.to_string())) {
@@ -565,8 +580,7 @@ impl Database {
         include_priced: bool,
         write: bool,
     ) -> Result<bool, AppError> {
-        let existing_cost = rust_decimal::Decimal::from_str(&log.total_cost_usd)
-            .unwrap_or(rust_decimal::Decimal::ZERO);
+        let existing_cost = parse_cost_decimal(&log.total_cost_usd);
         let has_cost = existing_cost > rust_decimal::Decimal::ZERO;
         let has_usage = log.input_tokens > 0
             || log.output_tokens > 0
@@ -626,9 +640,27 @@ impl Database {
         let cache_read_cost = rust_decimal::Decimal::from(log.cache_read_tokens as u64)
             * pricing.cache_read
             / million;
-        let cache_creation_cost = rust_decimal::Decimal::from(log.cache_creation_tokens as u64)
-            * pricing.cache_creation
-            / million;
+        let cache_creation_cost = if log.cache_creation_tokens > 0
+            && matches!(log.app_type.as_str(), "claude" | "claude-desktop")
+        {
+            let one_hour_raw: i64 = conn
+                .prepare_cached(
+                    "SELECT COALESCE(cache_creation_1h_tokens, 0) FROM proxy_request_logs WHERE request_id = ?1",
+                )
+                .and_then(|mut stmt| stmt.query_row([&log.request_id], |r| r.get(0)))
+                .unwrap_or(0);
+            let total_creation = log.cache_creation_tokens as u64;
+            let one_hour = (one_hour_raw.max(0) as u64).min(total_creation);
+            let standard = total_creation.saturating_sub(one_hour);
+            (rust_decimal::Decimal::from(standard) * pricing.cache_creation
+                + rust_decimal::Decimal::from(one_hour)
+                    * pricing.cache_creation
+                    * rust_decimal::Decimal::new(16, 1))
+                / million
+        } else {
+            rust_decimal::Decimal::from(log.cache_creation_tokens as u64) * pricing.cache_creation
+                / million
+        };
         // The total cost = the sum of the base costs x the multiplier
         let base_total = input_cost + output_cost + cache_read_cost + cache_creation_cost;
         let total_cost = base_total * multiplier;
@@ -639,7 +671,7 @@ impl Database {
         let new_cache_creation = format!("{cache_creation_cost:.6}");
         let new_total = format!("{total_cost:.6}");
 
-        if include_priced && format!("{existing_cost:.6}") == new_total {
+        if format!("{existing_cost:.6}") == new_total {
             return Ok(false);
         }
 
@@ -1009,8 +1041,12 @@ const PLACEHOLDER_PROVIDERS: &[(&str, &str, bool)] = &[
     ("mcode", "_mcode_session", true),
 ];
 
-fn provider_prefix_of(model: &str) -> Option<String> {
-    let (prefix, _) = model.rsplit_once('/')?;
+fn provider_prefix_of(app_type: &str, model: &str) -> Option<String> {
+    let (prefix, _) = if app_type == "mcode" {
+        model.split_once('/')?
+    } else {
+        model.rsplit_once('/')?
+    };
     let prefix = prefix.trim();
     (!prefix.is_empty() && !prefix.eq_ignore_ascii_case("unknown") && !prefix.starts_with('_'))
         .then(|| prefix.chars().take(128).collect())
@@ -1087,7 +1123,7 @@ impl Database {
             }
             for (model, count) in models {
                 let target = use_prefix
-                    .then(|| provider_prefix_of(&model))
+                    .then(|| provider_prefix_of(app_type, &model))
                     .flatten()
                     .or_else(|| {
                         providers_by_model

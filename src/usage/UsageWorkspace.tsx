@@ -14,7 +14,12 @@ import {
   type UsageScope,
 } from "./usageShared";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   customTimeRange,
   parseRangePreset,
@@ -313,6 +318,7 @@ function UsageWorkspaceImpl({
       });
     },
     enabled: !!status.data && validPeriod && !noSelectedDevices,
+    placeholderData: keepPreviousData,
     staleTime: 5000,
     refetchOnWindowFocus: false,
     retry: false,
@@ -358,6 +364,7 @@ function UsageWorkspaceImpl({
         deviceIds: scope === "multi" ? (activeDevices ?? undefined) : undefined,
       }),
     enabled: !!status.data && range === "cycle" && !noSelectedDevices,
+    placeholderData: keepPreviousData,
     staleTime: 5000,
     refetchOnWindowFocus: false,
     retry: false,
@@ -530,15 +537,17 @@ function UsageWorkspaceImpl({
             enabled: true,
             paired: true,
           },
-          ...lan.data!.devices.map((d) => ({
-            deviceId: d.deviceId,
-            deviceName: d.deviceName,
-            local: false,
-            enabled: d.enabled,
-            syncEnabled: d.syncEnabled !== false,
-            paired: d.paired === true,
-            lastSyncAt: d.lastSyncAt,
-          })),
+          ...lan
+            .data!.devices.filter((d) => d.deviceId !== local.deviceId)
+            .map((d) => ({
+              deviceId: d.deviceId,
+              deviceName: d.deviceName,
+              local: false,
+              enabled: d.enabled,
+              syncEnabled: d.syncEnabled !== false,
+              paired: d.paired === true,
+              lastSyncAt: d.lastSyncAt,
+            })),
         ]);
         await qc.invalidateQueries({ queryKey: ["usage"] });
       } catch (e) {
@@ -658,11 +667,10 @@ function UsageWorkspaceImpl({
       setCyclePlanId(next.id);
       setCycleOffset(0);
       setManualAppOverride(false);
-      if (next.appType) {
-        setApp(next.appType);
-        setProvider("");
-        setModel("");
-      }
+      setApp(next.appType);
+      setProvider("");
+      setModel("");
+      setEffort("");
     });
   };
   const handleSaveCyclePlan = (savedPlan: UsageCyclePlan) => {
@@ -678,11 +686,10 @@ function UsageWorkspaceImpl({
           setCyclePlanId(savedPlan.id);
           setCycleOffset(0);
           setManualAppOverride(false);
-          if (savedPlan.appType) {
-            setApp(savedPlan.appType);
-            setProvider("");
-            setModel("");
-          }
+          setApp(savedPlan.appType);
+          setProvider("");
+          setModel("");
+          setEffort("");
         });
         setCycleModal(null);
       },

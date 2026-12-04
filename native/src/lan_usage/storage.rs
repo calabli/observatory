@@ -280,11 +280,19 @@ pub fn record_sync_result(
     // statistics result: they do not advance the write epoch, otherwise every sync round would
     // blow away all aggregation caches and make the peer think the local content changed.
     db.write_quietly(|conn| {
-        conn.execute(
-            "UPDATE lan_devices SET last_sync_at = CASE WHEN ?3 IS NULL THEN ?2 ELSE last_sync_at END, last_error = ?3, last_seen_at = CASE WHEN ?3 IS NULL THEN ?2 ELSE last_seen_at END WHERE device_id = ?1",
-            params![device_id, now, error],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        if error.is_some() {
+            conn.execute(
+                "UPDATE lan_devices SET last_error = ?2 WHERE device_id = ?1 AND enabled = 1 AND auto_sync != 0",
+                params![device_id, error],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        } else {
+            conn.execute(
+                "UPDATE lan_devices SET last_sync_at = ?2, last_error = NULL, last_seen_at = ?2 WHERE device_id = ?1",
+                params![device_id, now],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
         Ok(())
     })
 }

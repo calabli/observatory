@@ -122,24 +122,30 @@ export function ForecastSparkline({
         r={3.5}
         fill={projected > budget ? "var(--accent-red)" : "var(--accent-green)"}
       />
-      {dailyCosts.map((d, i) => (
-        <rect
-          key={d.date}
-          x={Math.max(0, xOf(i) - bandW / 2)}
-          y={0}
-          width={bandW}
-          height={50}
-          fill="transparent"
-          style={{ cursor: "crosshair" }}
-          onMouseMove={(e) => {
-            setHoverIdx(i);
-            onHover(e, d.date, [
-              `当日费用：${fmtUsd(d.cost)}`,
-              `范围累计：${fmtUsd(cumulative[i])}`,
-            ]);
-          }}
-        />
-      ))}
+      {dailyCosts.map((d, i) => {
+        const isHourlyBucket = d.date.includes("T");
+        const bucketTitle = isHourlyBucket
+          ? `${d.date.slice(5, 10)} ${d.date.slice(11, 16)}`
+          : d.date;
+        return (
+          <rect
+            key={d.date}
+            x={Math.max(0, xOf(i) - bandW / 2)}
+            y={0}
+            width={bandW}
+            height={50}
+            fill="transparent"
+            style={{ cursor: "crosshair" }}
+            onMouseMove={(e) => {
+              setHoverIdx(i);
+              onHover(e, bucketTitle, [
+                `${isHourlyBucket ? "该小时费用" : "当日费用"}：${fmtUsd(d.cost)}`,
+                `范围累计：${fmtUsd(cumulative[i])}`,
+              ]);
+            }}
+          />
+        );
+      })}
       <rect
         x={splitX + 2}
         y={0}
@@ -510,6 +516,13 @@ export function TokenMixArea({
           i % Math.max(1, Math.ceil(valid.length / 6)) === 0;
         const pcts = normalized[i];
         const sum = p.freshInput + p.output + p.cacheCreation + p.cacheRead;
+        const isHourlyBucket = p.date.includes("T");
+        const axisLabel = isHourlyBucket
+          ? p.date.slice(11, 16)
+          : p.date.slice(5);
+        const hoverLabel = isHourlyBucket
+          ? `${p.date.slice(5, 10)} ${p.date.slice(11, 16)}`
+          : p.date;
         return (
           <g key={p.date}>
             {showLabel && (
@@ -520,7 +533,7 @@ export function TokenMixArea({
                 fill="var(--muted)"
                 fontSize={11}
               >
-                {p.date.slice(5)}
+                {axisLabel}
               </text>
             )}
             <rect
@@ -532,7 +545,7 @@ export function TokenMixArea({
               style={{ cursor: "crosshair" }}
               onMouseMove={(e) => {
                 setHoverIdx(i);
-                onHover(e, p.date, [
+                onHover(e, hoverLabel, [
                   `总消耗 ${fmtTokens(sum)}`,
                   `缓存读取 ${pcts[0].toFixed(1)}% (${fmtTokens(p.cacheRead)})`,
                   `缓存写入 ${pcts[1].toFixed(1)}% (${fmtTokens(p.cacheCreation)})`,

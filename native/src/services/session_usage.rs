@@ -903,8 +903,10 @@ fn sync_single_file(
     let last_byte_offset = cursor.and_then(|c| c.last_byte_offset);
     let last_fingerprint = cursor.and_then(|c| c.last_tail_fingerprint);
 
-    // Skip the file when it did not change
-    if file_modified <= last_modified {
+    // Skip the file only when BOTH mtime and file size match the committed cursor;
+    // comparing size ensures same-tick appends (common on Windows) and previously
+    // deferred `incomplete_tail` bytes (`committed_offset < file_size`) are always re-checked.
+    if file_modified <= last_modified && last_byte_offset == Some(file_size) {
         return Ok(ClaudeFileSync::default());
     }
 
@@ -1366,16 +1368,34 @@ pub(crate) fn update_sync_state_on_conn(
     last_modified: i64,
     last_offset: i64,
 ) -> Result<(), AppError> {
+    update_sync_state_with_size_on_conn(conn, file_path, last_modified, last_offset, None)
+}
+
+pub(crate) fn update_sync_state_with_size_on_conn(
+    conn: &rusqlite::Connection,
+    file_path: &str,
+    last_modified: i64,
+    last_offset: i64,
+    last_byte_offset: Option<i64>,
+) -> Result<(), AppError> {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
     conn.prepare_cached(
-        "INSERT OR REPLACE INTO session_log_sync (file_path, last_modified, last_line_offset, last_synced_at)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR REPLACE INTO session_log_sync (file_path, last_modified, last_line_offset, last_synced_at, last_byte_offset)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )
-    .and_then(|mut stmt| stmt.execute(rusqlite::params![file_path, last_modified, last_offset, now]))
+    .and_then(|mut stmt| {
+        stmt.execute(rusqlite::params![
+            file_path,
+            last_modified,
+            last_offset,
+            now,
+            last_byte_offset
+        ])
+    })
     .map_err(|e| AppError::Database(format!("更新同步状态失败: {e}")))?;
     Ok(())
 }
@@ -1611,16 +1631,18 @@ fn refresh_session_log_entry_on_conn(
     conn.execute(
         "UPDATE proxy_request_logs SET
             input_tokens = ?1, output_tokens = ?2, cache_read_tokens = ?3,
-            cache_creation_tokens = ?4, input_cost_usd = ?5, output_cost_usd = ?6,
-            cache_read_cost_usd = ?7, cache_creation_cost_usd = ?8, total_cost_usd = ?9,
-            latency_ms = ?10, first_token_ms = ?11,
-            reasoning_effort = COALESCE(NULLIF(reasoning_effort, ''), ?12)
-         WHERE request_id = ?13",
+            cache_creation_tokens = ?4, cache_creation_1h_tokens = ?5,
+            input_cost_usd = ?6, output_cost_usd = ?7,
+            cache_read_cost_usd = ?8, cache_creation_cost_usd = ?9, total_cost_usd = ?10,
+            latency_ms = ?11, first_token_ms = ?12,
+            reasoning_effort = COALESCE(NULLIF(reasoning_effort, ''), ?13)
+         WHERE request_id = ?14",
         rusqlite::params![
             msg.input_tokens,
             msg.output_tokens,
             msg.cache_read_tokens,
             msg.cache_creation_tokens,
+            msg.cache_creation_1h_tokens,
             input_cost,
             output_cost,
             cache_read_cost,
@@ -1685,6 +1707,10 @@ fn upsert_session_log_entry_on_conn(
             pricing_cache,
         );
     }
+    if crate::services::usage_stats::is_pruned_session_request_id(conn, "session_log", request_id)?
+    {
+        return Ok(SessionRowOutcome::Skipped);
+    }
     if has_matching_proxy_usage_log(conn, &dedup_key)? {
         return Ok(SessionRowOutcome::Skipped);
     }
@@ -1696,11 +1722,11 @@ fn upsert_session_log_entry_on_conn(
         .execute(
             "INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model,
-            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
             provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             rusqlite::params![
                 request_id,
                 "_session",         // provider_id: marks the origin as a session
@@ -1711,6 +1737,7 @@ fn upsert_session_log_entry_on_conn(
                 msg.output_tokens,
                 msg.cache_read_tokens,
                 msg.cache_creation_tokens,
+                msg.cache_creation_1h_tokens,
                 input_cost,
                 output_cost,
                 cache_read_cost,

@@ -384,10 +384,35 @@ export function InteractivePriceChart({
     }
   }
 
+  const subPlotTop = subTop + 14;
+  const subPlotBottom = subBottom - 2;
+  const subPlotH = Math.max(10, subPlotBottom - subPlotTop);
   const subYMacd = (v: number) =>
-    subTop + (0.5 - (v / (macdAbsMax * 1.15)) * 0.48) * subH;
-  const subY0to100 = (v: number) =>
-    subTop + (1 - Math.max(-10, Math.min(110, v)) / 100) * subH;
+    subPlotTop + (0.5 - (v / (macdAbsMax * 1.15)) * 0.48) * subPlotH;
+  const subYRsi = (v: number) =>
+    subPlotTop + (1 - Math.max(0, Math.min(100, v)) / 100) * subPlotH;
+  let kdjMin = 0;
+  let kdjMax = 100;
+  if (subMode === "kdj") {
+    for (let i = startIdx; i <= endIdx; i++) {
+      for (const val of [
+        fullIndicators.kdj.k[i],
+        fullIndicators.kdj.d[i],
+        fullIndicators.kdj.j[i],
+      ]) {
+        if (val != null && Number.isFinite(val)) {
+          if (val < kdjMin) kdjMin = val;
+          if (val > kdjMax) kdjMax = val;
+        }
+      }
+    }
+    kdjMin = Math.max(-50, Math.floor(kdjMin));
+    kdjMax = Math.min(150, Math.ceil(kdjMax));
+  }
+  const kdjSpan = Math.max(1, kdjMax - kdjMin);
+  const subYKdj = (v: number) =>
+    subPlotTop +
+    (1 - (Math.max(kdjMin, Math.min(kdjMax, v)) - kdjMin) / kdjSpan) * subPlotH;
 
   const candleW = Math.max(
     1.8,
@@ -1049,15 +1074,15 @@ export function InteractivePriceChart({
                     <g key={`rl-${lvl}`}>
                       <line
                         x1={padL}
-                        y1={subY0to100(lvl)}
+                        y1={subYRsi(lvl)}
                         x2={W - padR}
-                        y2={subY0to100(lvl)}
+                        y2={subYRsi(lvl)}
                         stroke="var(--line)"
                         strokeDasharray="3 3"
                       />
                       <text
                         x={padL - 6}
-                        y={subY0to100(lvl) + 3}
+                        y={subYRsi(lvl) + 3}
                         textAnchor="end"
                         fill="var(--muted)"
                         fontSize={9}
@@ -1073,7 +1098,7 @@ export function InteractivePriceChart({
                   ].map((s, si) =>
                     buildPolyline(
                       s.arr.slice(startIdx, endIdx + 1),
-                      subY0to100,
+                      subYRsi,
                     ).map((seg, idx) => (
                       <polyline
                         key={`rsi-${si}-${idx}`}
@@ -1093,15 +1118,15 @@ export function InteractivePriceChart({
                     <g key={`kl-${lvl}`}>
                       <line
                         x1={padL}
-                        y1={subY0to100(lvl)}
+                        y1={subYKdj(lvl)}
                         x2={W - padR}
-                        y2={subY0to100(lvl)}
+                        y2={subYKdj(lvl)}
                         stroke="var(--line)"
                         strokeDasharray="3 3"
                       />
                       <text
                         x={padL - 6}
-                        y={subY0to100(lvl) + 3}
+                        y={subYKdj(lvl) + 3}
                         textAnchor="end"
                         fill="var(--muted)"
                         fontSize={9}
@@ -1117,7 +1142,7 @@ export function InteractivePriceChart({
                   ].map((s, si) =>
                     buildPolyline(
                       s.arr.slice(startIdx, endIdx + 1),
-                      subY0to100,
+                      subYKdj,
                     ).map((seg, idx) => (
                       <polyline
                         key={`kdj-${si}-${idx}`}

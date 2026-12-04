@@ -353,7 +353,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
 
       {subView === "audit" ? (
         <TokenAuditPanel
-          sources={sources}
+          sources={resolvedSources}
           onInspectSession={(sessionId, appType) =>
             setSelectedSession({ sessionId, appType, localOnly: true })
           }

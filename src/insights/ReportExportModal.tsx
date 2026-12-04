@@ -29,10 +29,16 @@ export function ReportExportModal({
 
   const copyCurrent = () => {
     const content = mode === "html" ? html : markdown;
-    void navigator.clipboard?.writeText(content).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    });
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard
+      .writeText(content)
+      .then(() => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1600);
+      })
+      .catch(() => {
+        // Ignore clipboard denial in unfocused / non-HTTPS views.
+      });
   };
 
   const downloadFile = (content: string, mime: string, ext: "html" | "md") => {
@@ -43,7 +49,8 @@ export function ReportExportModal({
     a.href = url;
     a.download = `observatory-report-${stamp}.${ext}`;
     a.click();
-    URL.revokeObjectURL(url);
+    // Defer revocation so WebKit / Tauri WKWebView completes the async download handoff.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (

@@ -73,14 +73,12 @@ pub fn sync_gemini_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     let needs_latency_backfill = !cursors.contains_key(LATENCY_BACKFILL_KEY);
 
     for file_path in &files {
-        let last_modified = if needs_latency_backfill {
-            0
+        let cursor = if needs_latency_backfill {
+            None
         } else {
-            cursors
-                .get(file_path.to_string_lossy().as_ref())
-                .map_or(0, |c| c.last_modified)
+            cursors.get(file_path.to_string_lossy().as_ref())
         };
-        match sync_single_gemini_file(db, file_path, last_modified) {
+        match sync_single_gemini_file(db, file_path, cursor) {
             Ok((imported, skipped)) => {
                 result.imported += imported;
                 result.skipped += skipped;
@@ -158,7 +156,7 @@ fn collect_gemini_session_files(gemini_dir: &Path) -> Vec<PathBuf> {
 fn sync_single_gemini_file(
     db: &Database,
     file_path: &Path,
-    last_modified: i64,
+    cursor: Option<&crate::services::session_usage::SyncCursor>,
 ) -> Result<(u32, u32), AppError> {
     let file_path_str = file_path.to_string_lossy().to_string();
 
@@ -166,9 +164,14 @@ fn sync_single_gemini_file(
     let metadata = fs::metadata(file_path)
         .map_err(|e| AppError::Config(format!("无法读取文件元数据: {e}")))?;
     let file_modified = metadata_modified_nanos(&metadata);
+    let file_size = metadata.len() as i64;
+    let last_modified = cursor.map_or(0, |c| c.last_modified);
+    let last_byte_offset = cursor.and_then(|c| c.last_byte_offset);
 
-    // Skip the file when it did not change
-    if file_modified <= last_modified {
+    // Skip the file only when mtime and file size both match (or legacy cursor with no recorded size).
+    if file_modified <= last_modified
+        && (last_byte_offset.is_none() || last_byte_offset == Some(file_size))
+    {
         return Ok((0, 0));
     }
 
@@ -282,7 +285,13 @@ fn sync_single_gemini_file(
     }
 
     // Update the sync state: committed atomically in the same transaction as the data.
-    update_sync_state_on_conn(&tx, &file_path_str, file_modified, gemini_msg_count)?;
+    crate::services::session_usage::update_sync_state_with_size_on_conn(
+        &tx,
+        &file_path_str,
+        file_modified,
+        gemini_msg_count,
+        Some(file_size),
+    )?;
     tx.commit()
         .map_err(|e| AppError::Database(format!("提交 Gemini 会话导入事务失败: {e}")))?;
 
@@ -634,7 +643,7 @@ mod tests {
         )
         .unwrap();
         let db = Database::memory().unwrap();
-        let (imported, _) = sync_single_gemini_file(&db, &file, 0).unwrap();
+        let (imported, _) = sync_single_gemini_file(&db, &file, None).unwrap();
         assert_eq!(imported, 2);
         let conn = db.conn.lock().unwrap();
         let mut stmt = conn

@@ -73,3 +73,10 @@ test("empty and legacy bucket labels remain valid", () => {
   assert.equal(trendLabel("2026-10-27", false), "10-27");
   assert.equal(trendLabel("08:00", true), "08:00");
 });
+test("23-hour DST spring-forward daily buckets stay classified as daily", () => {
+  const dstDay = [
+    { date: "2026-03-08T00:00:00-05:00" },
+    { date: "2026-03-09T00:00:00-04:00" },
+  ];
+  assert.equal(isHourlyTrend(dstDay), false);
+});

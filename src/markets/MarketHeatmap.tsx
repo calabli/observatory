@@ -238,7 +238,7 @@ export function MarketHeatmap({
           ? `${MARKET_META[key]?.label ?? key} · ${key}`
           : `${key} (${list.length})`;
       const groupWeight =
-        sizeMode === "cap" && groupBy === "sector"
+        sizeMode !== "equal"
           ? list.reduce((acc, it) => acc + (weights.get(it.symbol) ?? 1), 0)
           : Math.max(1, list.length);
       return {

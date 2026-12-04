@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { scanRevisionInterval, useUsageRefresh } from "../native/usageEvents";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -330,9 +330,17 @@ function SubscriptionWorkspaceImpl() {
       new Date(now),
     );
   }, [item, now]);
+  const selectedItemId = item?.id;
+  useEffect(() => {
+    if (!selectedItemId) return;
+    setOffset((cur) => {
+      if (cur < cycleBounds.min) return cycleBounds.min;
+      if (cur > cycleBounds.max) return cycleBounds.max;
+      return cur;
+    });
+  }, [selectedItemId, cycleBounds.min, cycleBounds.max]);
   // The dropdown lists only cycles inside the validity period, plus the
-  // current cycle — it may be an in-progress cycle that straddles the
-  // boundary.
+  // current cycle when it overlaps the window.
   const cycleOptions = useMemo(() => {
     const list: number[] = [];
     const seen = new Set<number>();
@@ -348,7 +356,7 @@ function SubscriptionWorkspaceImpl() {
       value--
     )
       push(value);
-    push(0);
+    if (0 >= cycleBounds.min && 0 <= cycleBounds.max) push(0);
     push(offset);
     return list.sort((a, b) => b - a);
   }, [cycleBounds.min, cycleBounds.max, offset]);
@@ -502,12 +510,21 @@ function SubscriptionWorkspaceImpl() {
           billingPeriod.end.getTime(),
         ])
       : null;
+  // Omit the ticking `now`-clamped end from the query key so idle 30s clock
+  // ticks / window focus do not re-fire up to 53+ SQLite queries; real data
+  // changes still invalidate via `refreshFromRevision` on epoch bumps.
+  const billingWeekKeys = useMemo(
+    () => billingWeeks.windows.map((w) => [iso(w.start), iso(w.cycleEnd)]),
+    [billingWeeks.windows],
+  );
+  const billingWindowsRef = useRef(billingWeeks.windows);
+  billingWindowsRef.current = billingWeeks.windows;
   const weeklyRows = useQuery({
     queryKey: [
       "subscriptions",
       "billing-weeks",
       billingWeeksScopeKey,
-      billingWeeks.windows.map((w) => [iso(w.start), iso(w.end)]),
+      billingWeekKeys,
     ],
     enabled: billingWeeksScopeKey !== null,
     queryFn: async () => {
@@ -515,7 +532,7 @@ function SubscriptionWorkspaceImpl() {
       // All periods use the same attribution. Mixing exact and day-based
       // results can count the boundary day's detailed requests twice.
       return aggregateConsistently(
-        billingWeeks.windows,
+        billingWindowsRef.current,
         async (window) => ({
           usage: await usageCall<Summary>("subscription_usage", {
             startTime: iso(window.start),

@@ -68,6 +68,23 @@ pub(crate) fn code_status(db: &Database) -> Result<PairCodeStatus, AppError> {
     })
 }
 
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub(crate) fn has_active_code(db: &Database) -> bool {
+    code_status(db)
+        .map(|status| status.expires_at.is_some())
+        .unwrap_or(false)
+}
+
 fn digest(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
@@ -150,6 +167,16 @@ fn accept_inner(
     }
     let mut conn = lock_conn!(db.conn);
     let tx = conn.transaction()?;
+    let own_id: Option<String> = tx
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'lan_device_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if own_id.as_deref().map(str::trim) == Some(peer) {
+        return Err(AppError::InvalidInput("不能与本机配对".into()));
+    }
     let raw: Option<String> = tx
         .query_row("SELECT value FROM settings WHERE key=?1", [CODE_KEY], |r| {
             r.get(0)
@@ -171,7 +198,8 @@ fn accept_inner(
         return Err(AppError::InvalidInput("配对码无效或已过期".into()));
     }
     let id = parts.get(3).copied().filter(|id| !id.is_empty());
-    if parts.first().copied() != Some(code) {
+    let expected_code = parts.first().copied().unwrap_or_default();
+    if !constant_time_eq(expected_code.as_bytes(), code.as_bytes()) {
         tx.execute(
             "UPDATE settings SET value=?2 WHERE key=?1",
             params![
@@ -200,6 +228,13 @@ fn accept_inner(
         let now = chrono::Utc::now().timestamp();
         tx.execute("INSERT INTO lan_devices (device_id,device_name,host,port,enabled,auto_sync,last_seen_at,created_at) VALUES (?1,?2,?3,?4,1,1,?5,?5) ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name,host=excluded.host,port=excluded.port,enabled=1,auto_sync=1,last_error=NULL,last_seen_at=excluded.last_seen_at", params![peer,name,host,port,now])?;
         tx.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![format!("lan_outgoing_token_v1:{peer}"), reverse_token])?;
+        tx.execute(
+            "DELETE FROM settings WHERE key IN (?1, ?2)",
+            params![
+                format!("lan_last_snapshot_epoch:{peer}"),
+                format!("lan_read_only_after_sync:{peer}"),
+            ],
+        )?;
     }
     tx.commit()?;
     Ok(token)
@@ -209,13 +244,30 @@ pub fn authorized(db: &Database, peer: &str, token: &str) -> Result<bool, AppErr
     if peer.is_empty() || peer.len() > 128 || token.len() != 64 {
         return Ok(false);
     }
+    let expected = digest(token);
     Ok(db
         .get_setting(&format!("lan_grant_v1:{peer}"))?
-        .is_some_and(|saved| saved == digest(token)))
+        .is_some_and(|saved| constant_time_eq(saved.as_bytes(), expected.as_bytes())))
 }
 
 pub fn revoke(db: &Database, peer: &str) -> Result<(), AppError> {
     db.delete_setting(&format!("lan_grant_v1:{peer}"))
+}
+
+/// Atomically revoke both incoming and outgoing pairing credentials for `peer`
+/// without deleting locally cached snapshots or the `lan_devices` record.
+pub(crate) fn revoke_both_atomic(db: &Database, peer: &str) -> Result<(), AppError> {
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM settings WHERE key IN (?1, ?2)",
+        params![
+            format!("lan_grant_v1:{peer}"),
+            format!("lan_outgoing_token_v1:{peer}"),
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn incoming(db: &Database) -> Result<Vec<String>, AppError> {

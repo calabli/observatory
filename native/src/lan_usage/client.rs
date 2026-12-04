@@ -3,7 +3,25 @@
 use super::{identity, storage, DeviceInfo, UsageExport};
 use crate::database::Database;
 use crate::error::AppError;
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// Per-device async mutex serializing concurrent syncs so slower older exports cannot
+/// overwrite newer snapshots or regress the persisted fingerprint.
+static DEVICE_SYNC_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn device_sync_lock(device_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = DEVICE_SYNC_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    map.entry(device_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 /// The HTTP client shared by all peer requests: it reuses the connection pool and saves the
 /// repeated TCP handshake of every 300 second round. connect_timeout identifies unreachable
@@ -84,9 +102,11 @@ async fn read_limited(
     {
         return Err(too_large());
     }
+    // Cap initial pre-allocation so an untrusted Content-Length header cannot force a
+    // 256 MB allocation before any payload bytes actually arrive.
     let mut body = Vec::with_capacity(
         resp.content_length()
-            .map_or(0, |length| length as usize)
+            .map_or(0, |length| length.min(64 * 1024) as usize)
             .min(limit),
     );
     while let Some(chunk) = resp
@@ -201,25 +221,35 @@ pub async fn pair(
 }
 
 pub async fn scan_request(
-    db: &Database,
+    db: &Arc<Database>,
     device_id: &str,
     key: &str,
     start: bool,
 ) -> Result<serde_json::Value, AppError> {
-    match storage::device_sync_state(db, device_id)? {
-        Some((true, true)) => {}
-        Some((true, false)) => {
-            return Err(AppError::Message("设备当前为只读模式，不会参与同步".into()))
-        }
-        Some((false, _)) => return Err(AppError::Message("设备已停用，不会参与同步".into())),
-        None => return Err(AppError::Message("设备未登记".into())),
-    }
-    let (host, port) = storage::device_endpoint(db, device_id)?
-        .ok_or_else(|| AppError::Message("设备未登记".into()))?;
-    let token = db
-        .get_setting(&format!("lan_outgoing_token_v1:{device_id}"))?
-        .ok_or_else(|| AppError::Message("设备未配对".into()))?;
-    let own_id = identity::device_id(db)?;
+    let db_read = db.clone();
+    let dev_id = device_id.to_string();
+    let (host, port, token, own_id) =
+        tokio::task::spawn_blocking(move || -> Result<(String, u16, String, String), AppError> {
+            match storage::device_sync_state(&db_read, &dev_id)? {
+                Some((true, true)) => {}
+                Some((true, false)) => {
+                    return Err(AppError::Message("设备当前为只读模式，不会参与同步".into()))
+                }
+                Some((false, _)) => {
+                    return Err(AppError::Message("设备已停用，不会参与同步".into()))
+                }
+                None => return Err(AppError::Message("设备未登记".into())),
+            }
+            let (host, port) = storage::device_endpoint(&db_read, &dev_id)?
+                .ok_or_else(|| AppError::Message("设备未登记".into()))?;
+            let token = db_read
+                .get_setting(&format!("lan_outgoing_token_v1:{dev_id}"))?
+                .ok_or_else(|| AppError::Message("设备未配对".into()))?;
+            let own_id = identity::device_id(&db_read)?;
+            Ok((host, port, token, own_id))
+        })
+        .await
+        .map_err(|e| AppError::Message(e.to_string()))??;
     let route = if start { "scan" } else { "scan-status" };
     let response = HTTP
         .post(format!("http://{host}:{port}/api/lan/{route}"))
@@ -231,7 +261,12 @@ pub async fn scan_request(
         .await
         .map_err(|e| AppError::Message(connect_failure(&e, &host, port)))?;
     if response.status() == reqwest::StatusCode::FORBIDDEN {
-        clear_revoked_token(db, device_id, &token)?;
+        let db_clear = db.clone();
+        let dev_id = device_id.to_string();
+        let token_clone = token.clone();
+        tokio::task::spawn_blocking(move || clear_revoked_token(&db_clear, &dev_id, &token_clone))
+            .await
+            .map_err(|e| AppError::Message(e.to_string()))??;
         return Err(AppError::Message("对端已撤销授权，请重新配对".into()));
     }
     if !response.status().is_success() {
@@ -243,16 +278,25 @@ pub async fn scan_request(
     small_json(response, &format!("/api/lan/{route}")).await
 }
 
-pub async fn revoke_remote(db: &Database, device_id: &str) -> Result<(), AppError> {
-    let (host, port) = storage::device_endpoint(db, device_id)?
-        .ok_or_else(|| AppError::Message("设备未登记".into()))?;
-    let token = db
-        .get_setting(&format!("lan_outgoing_token_v1:{device_id}"))?
-        .ok_or_else(|| AppError::Message("设备未配对".into()))?;
+pub async fn revoke_remote(db: &Arc<Database>, device_id: &str) -> Result<(), AppError> {
+    let db_read = db.clone();
+    let dev_id = device_id.to_string();
+    let (host, port, token, own_id) =
+        tokio::task::spawn_blocking(move || -> Result<(String, u16, String, String), AppError> {
+            let (host, port) = storage::device_endpoint(&db_read, &dev_id)?
+                .ok_or_else(|| AppError::Message("设备未登记".into()))?;
+            let token = db_read
+                .get_setting(&format!("lan_outgoing_token_v1:{dev_id}"))?
+                .ok_or_else(|| AppError::Message("设备未配对".into()))?;
+            let own_id = identity::device_id(&db_read)?;
+            Ok((host, port, token, own_id))
+        })
+        .await
+        .map_err(|e| AppError::Message(e.to_string()))??;
     let response = HTTP
         .post(format!("http://{host}:{port}/api/lan/revoke"))
         .timeout(std::time::Duration::from_secs(5))
-        .header("x-observatory-device", identity::device_id(db)?)
+        .header("x-observatory-device", own_id)
         .header("x-observatory-token", token)
         .send()
         .await
@@ -290,6 +334,8 @@ pub async fn fetch_info(host: &str, port: u16) -> Result<DeviceInfo, AppError> {
 /// request answers with 404, which is treated as "not supported" and the full pull happens as
 /// usual.
 pub async fn sync_device(db: &Arc<Database>, device_id: &str) -> Result<usize, AppError> {
+    let device_lock = device_sync_lock(device_id);
+    let _device_guard = device_lock.lock().await;
     let started = std::time::Instant::now();
     let mut trace = SyncTrace::default();
     let result = sync_device_inner(db, device_id, &mut trace).await;
@@ -350,39 +396,77 @@ async fn sync_device_inner(
     device_id: &str,
     trace: &mut SyncTrace,
 ) -> Result<usize, AppError> {
-    match storage::device_sync_state(db, device_id)? {
-        Some((true, true)) => {}
-        Some((true, false)) => {
-            return Err(AppError::Message("设备当前为只读模式，不会参与同步".into()));
-        }
-        Some((false, _)) => {
-            return Err(AppError::Message("设备已停用，不会参与同步".into()));
-        }
-        None => {
-            let _ = storage::record_sync_result(db, device_id, 0, Some("设备未登记"));
-            return Err(AppError::Message("设备未登记".to_string()));
-        }
+    struct SyncPreload {
+        host: String,
+        port: u16,
+        token: String,
+        own_id: String,
+        last_fingerprint: Option<String>,
+        awaits_read_only: bool,
     }
-    let (host, port) = match storage::device_endpoint(db, device_id)? {
-        Some(v) => v,
-        None => {
-            let _ = storage::record_sync_result(db, device_id, 0, Some("设备未登记"));
-            return Err(AppError::Message("设备未登记".to_string()));
+    let db_read = db.clone();
+    let dev_id = device_id.to_string();
+    let preload = tokio::task::spawn_blocking(move || -> Result<SyncPreload, AppError> {
+        match storage::device_sync_state(&db_read, &dev_id)? {
+            Some((true, true)) => {}
+            Some((true, false)) => {
+                return Err(AppError::Message("设备当前为只读模式，不会参与同步".into()));
+            }
+            Some((false, _)) => {
+                return Err(AppError::Message("设备已停用，不会参与同步".into()));
+            }
+            None => {
+                let _ = storage::record_sync_result(&db_read, &dev_id, 0, Some("设备未登记"));
+                return Err(AppError::Message("设备未登记".to_string()));
+            }
         }
-    };
+        let (host, port) = match storage::device_endpoint(&db_read, &dev_id)? {
+            Some(v) => v,
+            None => {
+                let _ = storage::record_sync_result(&db_read, &dev_id, 0, Some("设备未登记"));
+                return Err(AppError::Message("设备未登记".to_string()));
+            }
+        };
+        let token = db_read
+            .get_setting(&format!("lan_outgoing_token_v1:{dev_id}"))?
+            .ok_or_else(|| AppError::Message("设备未配对，请重新连接".into()))?;
+        let own_id = identity::device_id(&db_read)?;
+        let last_fingerprint = db_read.get_setting(&format!("lan_last_snapshot_epoch:{dev_id}"))?;
+        let awaits_read_only = storage::awaits_read_only_sync(&db_read, &dev_id)?;
+        Ok(SyncPreload {
+            host,
+            port,
+            token,
+            own_id,
+            last_fingerprint,
+            awaits_read_only,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Message(e.to_string()))??;
+
+    let SyncPreload {
+        host,
+        port,
+        token,
+        own_id,
+        last_fingerprint,
+        awaits_read_only,
+    } = preload;
 
     trace.host = Some(host.clone());
     trace.port = Some(port);
-    let token = db
-        .get_setting(&format!("lan_outgoing_token_v1:{device_id}"))?
-        .ok_or_else(|| AppError::Message("设备未配对，请重新连接".into()))?;
-    let own_id = identity::device_id(db)?;
-    let peer_epoch = fetch_peer_epoch(&host, port, &own_id, &token).await;
-    if let Some(epoch) = peer_epoch {
-        let last = db
-            .get_setting(&format!("lan_last_snapshot_epoch:{device_id}"))?
-            .and_then(|value| value.parse::<u64>().ok());
-        if last == Some(epoch) && !storage::awaits_read_only_sync(db, device_id)? {
+    let peer_fingerprint = fetch_peer_fingerprint(&host, port, &own_id, &token).await;
+    if let Some(ref fp) = peer_fingerprint {
+        if last_fingerprint.as_deref() == Some(fp.as_str()) && !awaits_read_only {
+            // Clear any prior transient error and refresh last_seen_at/last_sync_at on a
+            // confirmed healthy fingerprint check.
+            let blocking_db = db.clone();
+            let blocking_device = device_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                storage::record_sync_result(&blocking_db, &blocking_device, 0, None)
+            })
+            .await;
             trace.skipped = true;
             return Ok(0);
         }
@@ -397,48 +481,45 @@ async fn sync_device_inner(
             // database handle.
             let blocking_db = db.clone();
             let blocking_device = device_id.to_string();
-            let outcome =
-                tokio::task::spawn_blocking(move || -> Result<(usize, Option<u64>), AppError> {
-                    // The device_id of the peer is the authoritative one: it prevents somebody from pointing the
-                    // URL at another machine and mixing the data into the wrong device.
-                    if export.device.device_id != blocking_device {
-                        let error = "设备身份不匹配，请重新连接设备";
-                        storage::record_sync_result(
-                            &blocking_db,
-                            &blocking_device,
-                            0,
-                            Some(error),
-                        )?;
-                        return Err(AppError::Message(error.to_string()));
-                    }
-                    let written = storage::store_authorized_export(&blocking_db, &export, &token)?;
-                    storage::record_sync_result(
-                        &blocking_db,
-                        &blocking_device,
-                        written as i64,
-                        None,
+            let outcome = tokio::task::spawn_blocking(move || -> Result<usize, AppError> {
+                // The device_id of the peer is the authoritative one: it prevents somebody from pointing the
+                // URL at another machine and mixing the data into the wrong device.
+                if export.device.device_id != blocking_device {
+                    let error = "设备身份不匹配，请重新连接设备";
+                    storage::record_sync_result(&blocking_db, &blocking_device, 0, Some(error))?;
+                    return Err(AppError::Message(error.to_string()));
+                }
+                let written = storage::store_authorized_export(&blocking_db, &export, &token)?;
+                storage::record_sync_result(&blocking_db, &blocking_device, written as i64, None)?;
+                // Remember the fingerprint that belongs to the content of this round: when the content was
+                // written to between the download and the store, the peer epoch keeps advancing, so the next
+                // round sees a different fingerprint, pulls again automatically and never skips by mistake.
+                if let Some(fp) = peer_fingerprint {
+                    blocking_db.set_setting_quietly(
+                        &format!("lan_last_snapshot_epoch:{blocking_device}"),
+                        &fp,
                     )?;
-                    Ok((written, peer_epoch))
-                })
-                .await
-                .map_err(|e| AppError::Message(e.to_string()))?;
-            let (written, epoch) = outcome?;
-            // Remember the fingerprint that belongs to the content of this round: when the content was
-            // written to between the download and the store, the peer epoch keeps advancing, so the next
-            // round sees a different fingerprint, pulls again automatically and never skips by mistake.
-            if let Some(epoch) = epoch {
-                db.set_setting_quietly(
-                    &format!("lan_last_snapshot_epoch:{device_id}"),
-                    &epoch.to_string(),
-                )?;
-            }
-            Ok(written)
+                }
+                Ok(written)
+            })
+            .await
+            .map_err(|e| AppError::Message(e.to_string()))?;
+            outcome
         }
         Err(e) => {
-            if matches!(e, AppError::HttpStatus { status: 403, .. }) {
-                clear_revoked_token(db, device_id, &token)?;
-            }
-            let _ = storage::record_sync_result(db, device_id, 0, Some(&e.to_string()));
+            let err_text = e.to_string();
+            let is_forbidden = matches!(e, AppError::HttpStatus { status: 403, .. });
+            let blocking_db = db.clone();
+            let blocking_device = device_id.to_string();
+            let token_clone = token.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if is_forbidden {
+                    let _ = clear_revoked_token(&blocking_db, &blocking_device, &token_clone);
+                }
+                let _ =
+                    storage::record_sync_result(&blocking_db, &blocking_device, 0, Some(&err_text));
+            })
+            .await;
             Err(e)
         }
     }
@@ -446,7 +527,17 @@ async fn sync_device_inner(
 
 /// Query the peer's write epoch fingerprint; returns None when the peer does not support it
 /// (404 on older versions) or the request fails, and the caller falls back to a full pull.
-async fn fetch_peer_epoch(host: &str, port: u16, own_id: &str, token: &str) -> Option<u64> {
+///
+/// Modern servers include a per-process `boot` identifier alongside `epoch`, so restarting a peer
+/// (which resets its in-memory `export_epoch` back to 0) produces a distinct fingerprint and never
+/// triggers a false skip. Older servers that omit `boot` return `None` when `epoch == 0` so a
+/// post-restart peer is always pulled at least once.
+async fn fetch_peer_fingerprint(
+    host: &str,
+    port: u16,
+    own_id: &str,
+    token: &str,
+) -> Option<String> {
     let url = format!("http://{host}:{port}/api/lan/usage/fingerprint");
     let resp = HTTP
         .get(&url)
@@ -460,7 +551,16 @@ async fn fetch_peer_epoch(host: &str, port: u16, own_id: &str, token: &str) -> O
         return None;
     }
     let value: serde_json::Value = small_json(resp, &url).await.ok()?;
-    value.get("epoch").and_then(|v| v.as_u64())
+    let epoch = value.get("epoch").and_then(|v| v.as_u64())?;
+    match value
+        .get("boot")
+        .and_then(|v| v.as_str())
+        .filter(|b| !b.is_empty())
+    {
+        Some(boot) => Some(format!("{boot}:{epoch}")),
+        None if epoch > 0 => Some(epoch.to_string()),
+        None => None,
+    }
 }
 
 fn clear_revoked_token(db: &Database, device_id: &str, token: &str) -> Result<(), AppError> {
@@ -474,11 +574,18 @@ fn clear_revoked_token(db: &Database, device_id: &str, token: &str) -> Result<()
 
 /// Sync every enabled, paired sync-mode device (skipping read-only, disabled, unpaired, and local devices).
 pub async fn sync_all(db: &Arc<Database>) -> Vec<(String, Result<usize, String>)> {
-    let devices = match storage::list_devices(db) {
-        Ok(v) => v,
+    let db_read = db.clone();
+    let (devices, own_id) = match tokio::task::spawn_blocking(move || {
+        let devices = storage::list_devices(&db_read)?;
+        let own_id = identity::device_id(&db_read).unwrap_or_default();
+        Ok::<_, AppError>((devices, own_id))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return vec![(String::new(), Err(e.to_string()))],
         Err(e) => return vec![(String::new(), Err(e.to_string()))],
     };
-    let own_id = identity::device_id(db).unwrap_or_default();
     let mut out = Vec::new();
     for device in devices {
         if !device.enabled || !device.sync_enabled || !device.paired {

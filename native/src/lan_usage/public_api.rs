@@ -41,12 +41,13 @@ pub fn revoke_key(db: &Database) -> Result<(), AppError> {
 }
 
 pub fn key_matches(db: &Database, key: &str) -> bool {
-    key.len() == 64
-        && db
-            .get_setting(API_KEY)
-            .ok()
-            .flatten()
-            .is_some_and(|saved| saved == format!("{:x}", Sha256::digest(key.as_bytes())))
+    if key.len() != 64 {
+        return false;
+    }
+    let expected = format!("{:x}", Sha256::digest(key.as_bytes()));
+    db.get_setting(API_KEY).ok().flatten().is_some_and(|saved| {
+        super::pairing::constant_time_eq(saved.as_bytes(), expected.as_bytes())
+    })
 }
 
 /// An API error: HTTP status + a stable error code + optional details.
@@ -150,7 +151,10 @@ impl From<AppError> for ApiError {
         match error {
             AppError::InvalidInput(message) => Self::invalid(message),
             AppError::HttpStatus { status: 403, body } => Self::not_shared(body),
-            other => Self::new(500, "USAGE_QUERY_FAILED", other.to_string()),
+            other => {
+                log::warn!("Usage public API internal error: {other}");
+                Self::new(500, "USAGE_QUERY_FAILED", "查询失败，请稍后重试")
+            }
         }
     }
 }
@@ -471,7 +475,7 @@ fn device_labels(devices: &DeviceSelection) -> Vec<String> {
 /// The devices that are enabled and queryable (paired sync devices and read-only devices).
 fn known_devices(db: &Database) -> Result<Vec<String>, AppError> {
     let queryable = super::queryable_device_sql("lan_devices");
-    db.with_connection(|conn| {
+    db.with_read_connection(|conn| {
         let mut statement = conn.prepare(&format!(
             "SELECT device_id FROM lan_devices WHERE {queryable}"
         ))?;
@@ -598,6 +602,10 @@ fn resolve_range(query: &SummaryQuery, now: DateTime<Local>) -> Result<ResolvedR
         let end_ts = end.timestamp();
         let first_date = local_datetime(start_ts).date_naive();
         let last_date = local_datetime(end_ts - 1).date_naive();
+        let day_count = last_date.signed_duration_since(first_date).num_days() + 1;
+        if day_count > 366 {
+            return Err(ApiError::date_range("查询范围不能超过 366 天"));
+        }
         return Ok(ResolvedRange {
             start_ts,
             end_ts_exclusive: end_ts,
@@ -1055,7 +1063,7 @@ fn daily_metrics(
     models_by_app: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Result<BTreeMap<NaiveDate, Metrics>, ApiError> {
     let partial_dates = partial_local_dates(range)?;
-    let (rows, precision_dates): (Vec<DailyUsageRow>, Vec<String>) = source.with_connection(
+    let (rows, precision_dates): (Vec<DailyUsageRow>, Vec<String>) = source.with_read_connection(
         |conn| -> Result<(Vec<DailyUsageRow>, Vec<String>), ApiError> {
             let precision = rollup_dates(conn, &partial_dates, app_refs, models, models_by_app)?;
             if !precision.is_empty() {
@@ -1238,7 +1246,7 @@ fn summary_inner(
     let end_ts = range.end_ts_exclusive;
 
     // Done within a single connection snapshot: the precision check comes first, then the data is fetched.
-    let (rows, precision_dates): (Vec<DailyUsageRow>, Vec<String>) = source.with_connection(
+    let (rows, precision_dates): (Vec<DailyUsageRow>, Vec<String>) = source.with_read_connection(
         |conn| -> Result<(Vec<DailyUsageRow>, Vec<String>), ApiError> {
             let precision = rollup_dates(
                 conn,
@@ -1417,7 +1425,7 @@ fn summary_inner(
                         end_time: Some(window_end.clone()),
                         ..Default::default()
                     },
-                    true,
+                    enforce_share,
                 )?;
                 by_model_items.push(json!({"appType":app,"model":model,"usage":usage}));
             }
@@ -1842,4 +1850,23 @@ fn prefix_models(
         }
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_range_caps_instant_span_to_366_days() {
+        let query = SummaryQuery {
+            start_time: Some("2020-01-01T00:00:00Z".into()),
+            end_time: Some("2026-01-01T00:00:00Z".into()),
+            ..SummaryQuery::default()
+        };
+        let err = match resolve_range(&query, Local::now()) {
+            Ok(_) => panic!("multi-year instant range must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status, 400);
+    }
 }

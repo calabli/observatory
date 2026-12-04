@@ -105,11 +105,22 @@ impl Default for FileParseCache {
 pub fn parse_timestamp_to_ms(value: &Value) -> Option<i64> {
     // Integer: milliseconds (>1e12) or seconds
     if let Some(n) = value.as_i64() {
-        return Some(if n > 1_000_000_000_000 { n } else { n * 1000 });
+        return if n.unsigned_abs() > 1_000_000_000_000 {
+            Some(n)
+        } else {
+            n.checked_mul(1000)
+        };
     }
     if let Some(n) = value.as_f64() {
+        if !n.is_finite() || n < (i64::MIN as f64) || n >= (i64::MAX as f64) {
+            return None;
+        }
         let n = n as i64;
-        return Some(if n > 1_000_000_000_000 { n } else { n * 1000 });
+        return if n.unsigned_abs() > 1_000_000_000_000 {
+            Some(n)
+        } else {
+            n.checked_mul(1000)
+        };
     }
     // RFC3339 string
     let raw = value.as_str()?;

@@ -269,19 +269,21 @@ function SessionAuditModal({
           <Copy size={13} />
           <span>复制交接提示词</span>
         </button>
-        {onInspectSession && session.sessionId && (
-          <button
-            type="button"
-            className="button primary"
-            onClick={() => {
-              onClose();
-              onInspectSession(session.sessionId, session.appType);
-            }}
-          >
-            <Sparkles size={13} />
-            <span>查看调用链</span>
-          </button>
-        )}
+        {onInspectSession &&
+          session.sessionId &&
+          session.canInspect !== false && (
+            <button
+              type="button"
+              className="button primary"
+              onClick={() => {
+                onClose();
+                onInspectSession(session.sessionId, session.appType);
+              }}
+            >
+              <Sparkles size={13} />
+              <span>查看调用链</span>
+            </button>
+          )}
       </div>
     </ModalDialog>
   );

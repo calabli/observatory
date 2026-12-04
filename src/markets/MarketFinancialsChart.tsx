@@ -187,8 +187,12 @@ export function MarketFinancialsChart({
     (p) => p.operatingCashFlow != null || p.freeCashFlow != null,
   );
   const hasEps = periods.some((p) => p.dilutedEps != null);
+  const effectiveChartTab: FinancialChartTab =
+    (chartTab === "cashflow" && !hasCashflow) || (chartTab === "eps" && !hasEps)
+      ? "income"
+      : chartTab;
   const hasMargins =
-    chartTab === "income" &&
+    effectiveChartTab === "income" &&
     periods.some((p) => p.grossMarginPct != null || p.netMarginPct != null);
 
   // Dimensions
@@ -203,10 +207,10 @@ export function MarketFinancialsChart({
 
   const barValues: number[] = [];
   for (const p of periods) {
-    if (chartTab === "income") {
+    if (effectiveChartTab === "income") {
       if (p.revenue != null) barValues.push(p.revenue);
       if (p.netIncome != null) barValues.push(p.netIncome);
-    } else if (chartTab === "cashflow") {
+    } else if (effectiveChartTab === "cashflow") {
       if (p.operatingCashFlow != null) barValues.push(p.operatingCashFlow);
       if (p.freeCashFlow != null) barValues.push(p.freeCashFlow);
     } else {
@@ -356,14 +360,14 @@ export function MarketFinancialsChart({
           <div className="markets-pill-group">
             <button
               type="button"
-              className={`markets-pill-btn${chartTab === "income" ? " active" : ""}`}
+              className={`markets-pill-btn${effectiveChartTab === "income" ? " active" : ""}`}
               onClick={() => setChartTab("income")}
             >
               营收与利润
             </button>
             <button
               type="button"
-              className={`markets-pill-btn${chartTab === "cashflow" ? " active" : ""}`}
+              className={`markets-pill-btn${effectiveChartTab === "cashflow" ? " active" : ""}`}
               disabled={!hasCashflow}
               onClick={() => setChartTab("cashflow")}
             >
@@ -371,7 +375,7 @@ export function MarketFinancialsChart({
             </button>
             <button
               type="button"
-              className={`markets-pill-btn${chartTab === "eps" ? " active" : ""}`}
+              className={`markets-pill-btn${effectiveChartTab === "eps" ? " active" : ""}`}
               disabled={!hasEps}
               onClick={() => setChartTab("eps")}
             >
@@ -445,7 +449,7 @@ export function MarketFinancialsChart({
           <span>报告期</span>
           <strong>{active.asOfDate}</strong>
         </div>
-        {chartTab === "income" && (
+        {effectiveChartTab === "income" && (
           <>
             <div className="markets-fin-kpi">
               <span>营业收入</span>
@@ -493,7 +497,7 @@ export function MarketFinancialsChart({
             )}
           </>
         )}
-        {chartTab === "cashflow" && (
+        {effectiveChartTab === "cashflow" && (
           <>
             <div className="markets-fin-kpi">
               <span>经营现金流</span>
@@ -529,7 +533,7 @@ export function MarketFinancialsChart({
               )}
           </>
         )}
-        {chartTab === "eps" && (
+        {effectiveChartTab === "eps" && (
           <>
             <div className="markets-fin-kpi">
               <span>稀释 EPS</span>
@@ -549,7 +553,7 @@ export function MarketFinancialsChart({
 
       {/* Legend */}
       <div className="markets-fin-legend">
-        {chartTab === "income" && (
+        {effectiveChartTab === "income" && (
           <>
             <span>
               <i style={{ background: COLOR_REVENUE }} />
@@ -573,7 +577,7 @@ export function MarketFinancialsChart({
             )}
           </>
         )}
-        {chartTab === "cashflow" && (
+        {effectiveChartTab === "cashflow" && (
           <>
             <span>
               <i style={{ background: COLOR_OCF }} />
@@ -585,7 +589,7 @@ export function MarketFinancialsChart({
             </span>
           </>
         )}
-        {chartTab === "eps" && (
+        {effectiveChartTab === "eps" && (
           <span>
             <i style={{ background: COLOR_EPS }} />
             稀释每股收益 ({currency})
@@ -630,7 +634,7 @@ export function MarketFinancialsChart({
                   fontSize="10"
                   fill="var(--muted)"
                 >
-                  {chartTab === "eps"
+                  {effectiveChartTab === "eps"
                     ? fmtEps(tv, currency)
                     : fmtFinancialValue(tv, currency)}
                 </text>
@@ -690,7 +694,7 @@ export function MarketFinancialsChart({
             const isDim = hoverIdx != null && hoverIdx !== i;
             const opacity = isDim ? 0.55 : 0.94;
 
-            if (chartTab === "income") {
+            if (effectiveChartTab === "income") {
               const leftX = cx - pairedBarW - pairGap / 2;
               const rightX = cx + pairGap / 2;
               const revBox =
@@ -729,7 +733,7 @@ export function MarketFinancialsChart({
               );
             }
 
-            if (chartTab === "cashflow") {
+            if (effectiveChartTab === "cashflow") {
               const leftX = cx - pairedBarW - pairGap / 2;
               const rightX = cx + pairGap / 2;
               const ocfBox =
@@ -934,7 +938,7 @@ export function MarketFinancialsChart({
                   </span>
                 </div>
 
-                {chartTab === "income" && (
+                {effectiveChartTab === "income" && (
                   <>
                     <div className="markets-chart-tip-row">
                       <span className="markets-chart-tip-label">
@@ -1064,7 +1068,7 @@ export function MarketFinancialsChart({
                   </>
                 )}
 
-                {chartTab === "cashflow" && (
+                {effectiveChartTab === "cashflow" && (
                   <>
                     <div className="markets-chart-tip-row">
                       <span className="markets-chart-tip-label">
@@ -1148,7 +1152,7 @@ export function MarketFinancialsChart({
                   </>
                 )}
 
-                {chartTab === "eps" && (
+                {effectiveChartTab === "eps" && (
                   <>
                     <div className="markets-chart-tip-row">
                       <span className="markets-chart-tip-label">

@@ -566,14 +566,26 @@ export function TopBar() {
     }
   }, []);
 
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(
+    () => () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    },
+    [],
+  );
+
   const handleDragStart = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
       if (config.mode !== "floating" || e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      dragCleanupRef.current?.();
       const startScreenX = e.screenX;
       const startOffset = config.dragOffsetX;
       let latestOffset = startOffset;
+      let settled = false;
 
       const onMove = (ev: PointerEvent) => {
         latestOffset = Math.max(
@@ -587,20 +599,33 @@ export function TopBar() {
         });
       };
 
-      const onUp = () => {
+      const cleanup = (commit: boolean) => {
+        if (settled) return;
+        settled = true;
         window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        window.removeEventListener("blur", onEnd);
+        if (dragCleanupRef.current === teardown) {
+          dragCleanupRef.current = null;
+        }
         if (dragRafRef.current !== null) {
           window.cancelAnimationFrame(dragRafRef.current);
           dragRafRef.current = null;
         }
-        if (latestOffset !== startOffset) {
+        if (commit && latestOffset !== startOffset) {
           updateConfig({ dragOffsetX: latestOffset });
         }
       };
 
+      const onEnd = () => cleanup(true);
+      const teardown = () => cleanup(false);
+      dragCleanupRef.current = teardown;
+
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+      window.addEventListener("blur", onEnd);
     },
     [config.dragOffsetX, config.mode, updateConfig],
   );

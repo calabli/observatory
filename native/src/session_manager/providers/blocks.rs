@@ -286,7 +286,9 @@ pub fn title_shell(command: &str) -> String {
 /// read: the title is the path; the `detail` is the line range `:start-end` (the offset counts from 1, the limit is the number of lines).
 pub fn title_read(path: &str, offset: Option<u64>, limit: Option<u64>) -> (String, Option<String>) {
     let detail = match (offset, limit) {
-        (Some(start), Some(limit)) if limit > 0 => Some(format!(":{start}-{}", start + limit - 1)),
+        (Some(start), Some(limit)) if limit > 0 => {
+            Some(format!(":{start}-{}", start.saturating_add(limit - 1)))
+        }
         (Some(start), None) => Some(format!(":{start}")),
         (None, Some(limit)) if limit > 0 => Some(format!(":1-{limit}")),
         _ => None,

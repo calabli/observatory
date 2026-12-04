@@ -50,7 +50,7 @@ use crate::error::AppError;
 use crate::proxy::usage::calculator::CostCalculator;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
-    metadata_modified_nanos, update_sync_state_on_conn, SessionPricingCache, SessionSyncResult,
+    metadata_modified_nanos, SessionPricingCache, SessionSyncResult,
 };
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_TOTAL;
 use crate::services::usage_stats::{
@@ -228,8 +228,13 @@ fn sync_single_grok_file(
         return Ok(SessionSyncResult::default());
     }
 
-    let last_modified = cursors.get(&file_path_str).map_or(0, |c| c.last_modified);
-    if file_modified <= last_modified {
+    let file_size = metadata.len() as i64;
+    let cursor = cursors.get(&file_path_str);
+    let last_modified = cursor.map_or(0, |c| c.last_modified);
+    let last_byte_offset = cursor.and_then(|c| c.last_byte_offset);
+    if file_modified <= last_modified
+        && (last_byte_offset.is_none() || last_byte_offset == Some(file_size))
+    {
         return Ok(SessionSyncResult::default());
     }
 
@@ -347,7 +352,13 @@ fn sync_single_grok_file(
         // Do not record a sync state: the next round re-reads the whole file and adds the settled events.
         result.deferred_files += 1;
     } else {
-        update_sync_state_on_conn(&tx, &file_path_str, file_modified, events.len() as i64)?;
+        crate::services::session_usage::update_sync_state_with_size_on_conn(
+            &tx,
+            &file_path_str,
+            file_modified,
+            events.len() as i64,
+            Some(file_size),
+        )?;
     }
     tx.commit()
         .map_err(|e| AppError::Database(format!("提交 Grok 会话写入事务失败: {e}")))?;
@@ -474,6 +485,10 @@ fn insert_grok_session_entry_on_conn(
     created_at: i64,
     pricing_cache: &mut SessionPricingCache,
 ) -> Result<bool, AppError> {
+    if crate::services::usage_stats::is_pruned_session_request_id(conn, "grok_session", request_id)?
+    {
+        return Ok(false);
+    }
     let clamp = |v: u64| v.min(u32::MAX as u64) as u32;
     let usage = TokenUsage {
         input_tokens: clamp(turn.input),

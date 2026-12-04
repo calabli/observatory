@@ -495,11 +495,20 @@ pub struct PricingKeyRef {
     pub model_id: String,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchUpdateOptions {
+    /// Do not resurrect global models recorded in `deleted_model_ids`.
+    pub skip_deleted: bool,
+    /// Do not overwrite existing global models (preserves user manual price overrides during background sync).
+    pub skip_existing: bool,
+}
+
 fn update_model_pricing_batch_inner(
     db: &Database,
     entries: Vec<ModelPricingInfo>,
     backfill_all: bool,
     remove_previous: Option<PricingKeyRef>,
+    options: BatchUpdateOptions,
 ) -> Result<usize, AppError> {
     if entries.is_empty() {
         return Ok(0);
@@ -563,11 +572,28 @@ fn update_model_pricing_batch_inner(
                     .map(|pid| ((pid, entry.model_id.clone()), entry))
             })
             .collect::<BTreeMap<_, _>>();
-        let updated_global_ids = global_entries
+        let deleted_set: BTreeSet<String> = file
+            .deleted_model_ids
+            .iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .collect();
+        let effective_global_entries: Vec<ModelPricingInfo> = global_entries
+            .into_iter()
+            .filter(|entry| {
+                if options.skip_deleted && deleted_set.contains(&entry.model_id) {
+                    return false;
+                }
+                if options.skip_existing && file_models.contains_key(&entry.model_id) {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        let updated_global_ids = effective_global_entries
             .iter()
             .map(|entry| entry.model_id.clone())
             .collect::<BTreeSet<_>>();
-        for entry in &global_entries {
+        for entry in &effective_global_entries {
             file_models.insert(entry.model_id.clone(), entry.clone());
         }
         for entry in &provider_entries {
@@ -588,13 +614,15 @@ fn update_model_pricing_batch_inner(
         }
         file.models = file_models.into_values().collect();
         file.provider_models = file_provider_models.into_values().collect();
-        file.deleted_model_ids
-            .retain(|model_id| !updated_global_ids.contains(model_id));
+        if !options.skip_deleted {
+            file.deleted_model_ids
+                .retain(|model_id| !updated_global_ids.contains(model_id));
+        }
 
         let mut conn = lock_conn!(db.conn);
         let transaction = conn.transaction()?;
         let mut changed = 0;
-        for entry in &global_entries {
+        for entry in &effective_global_entries {
             changed += upsert_pricing(&transaction, entry)?;
         }
         for entry in &provider_entries {
@@ -644,7 +672,7 @@ fn update_model_pricing_batch_inner(
 }
 
 pub fn update_model_pricing(db: &Database, entry: ModelPricingInfo) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, vec![entry], false, None)
+    update_model_pricing_batch_inner(db, vec![entry], false, None, BatchUpdateOptions::default())
 }
 
 pub fn update_model_pricing_with_previous(
@@ -652,14 +680,28 @@ pub fn update_model_pricing_with_previous(
     entry: ModelPricingInfo,
     previous: Option<PricingKeyRef>,
 ) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, vec![entry], false, previous)
+    update_model_pricing_batch_inner(
+        db,
+        vec![entry],
+        false,
+        previous,
+        BatchUpdateOptions::default(),
+    )
 }
 
 pub fn update_model_pricing_batch(
     db: &Database,
     entries: Vec<ModelPricingInfo>,
 ) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, entries, true, None)
+    update_model_pricing_batch_inner(db, entries, true, None, BatchUpdateOptions::default())
+}
+
+pub fn update_model_pricing_batch_with_options(
+    db: &Database,
+    entries: Vec<ModelPricingInfo>,
+    options: BatchUpdateOptions,
+) -> Result<usize, AppError> {
+    update_model_pricing_batch_inner(db, entries, true, None, options)
 }
 
 pub fn delete_model_pricing_scoped(

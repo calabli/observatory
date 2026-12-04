@@ -17,8 +17,7 @@ use serde_json::Value;
 
 use crate::error::AppError;
 use crate::insights::{
-    clean_title, find_codex_rollout, query_session_turns_on_conn, safe_session_token,
-    SessionTurnRow,
+    clean_title, query_session_turns_on_conn, safe_session_token, SessionTurnRow,
 };
 use crate::session_manager::providers::utils::parse_timestamp_to_ms;
 
@@ -176,7 +175,7 @@ fn filter_tasks_by_range(
         return cap_and_reindex(tasks);
     }
     let start_ms = start_date.map(|s| s * 1000);
-    let end_ms = end_date.map(|e| e * 1000);
+    let end_ms = end_date.map(|e| e.saturating_add(1).saturating_mul(1000));
     let kept: Vec<TaskTrace> = tasks
         .iter()
         .filter(|t| {
@@ -466,16 +465,24 @@ fn finalize_task(
 // ---------------------------------------------------------------------------
 
 fn find_agy_transcript(session_id: &str) -> Option<PathBuf> {
+    if !crate::insights::safe_session_token(session_id) {
+        return None;
+    }
     let roots = [
         crate::gemini_config::get_gemini_dir().join("antigravity/brain"),
         crate::agy_config::agy_dir().join("brain"),
     ];
     for root in roots {
+        let Ok(canon_root) = fs::canonicalize(&root) else {
+            continue;
+        };
         let logs = root.join(session_id).join(".system_generated/logs");
         for name in ["transcript.jsonl", "transcript_full.jsonl"] {
             let candidate = logs.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+            if let Ok(canon) = fs::canonicalize(&candidate) {
+                if canon.starts_with(&canon_root) && canon.is_file() {
+                    return Some(canon);
+                }
             }
         }
     }
@@ -791,7 +798,10 @@ fn build_agy_tasks(steps: &[AgyStep], turns: &[SessionTurnRow]) -> Vec<TaskTrace
 // ---------------------------------------------------------------------------
 
 fn find_claude_session_file(session_id: &str) -> Option<PathBuf> {
-    let projects_dir = crate::config::get_home_dir().join(".claude/projects");
+    if !crate::insights::safe_session_token(session_id) {
+        return None;
+    }
+    let projects_dir = crate::config::get_claude_config_dir().join("projects");
     let entries = fs::read_dir(projects_dir).ok()?;
     let filename = format!("{session_id}.jsonl");
     for entry in entries.flatten() {
@@ -997,8 +1007,7 @@ fn parse_claude_trace_file(path: &Path, turns: &[SessionTurnRow]) -> Option<Vec<
 // ---------------------------------------------------------------------------
 
 fn extract_codex_trace(session_id: &str, turns: &[SessionTurnRow]) -> Option<Vec<TaskTrace>> {
-    let sessions_dir = crate::codex_config::get_codex_config_dir().join("sessions");
-    let path = find_codex_rollout(&sessions_dir, session_id, 0)?;
+    let path = crate::insights::find_codex_rollout_any(session_id)?;
     let mut reader = crate::codex_rollout_file::open_reader(&path).ok()?;
     let mut matcher = TurnMatcher::new(turns);
     let mut tasks = Vec::new();
@@ -1009,13 +1018,17 @@ fn extract_codex_trace(session_id: &str, turns: &[SessionTurnRow]) -> Option<Vec
     let mut last_event_ms: Option<i64> = None;
     let mut current_model = String::from("codex");
     let mut seq = 0u64;
-    let mut line = String::new();
+    let mut raw_buf = Vec::with_capacity(8192);
 
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+    while let Ok(Some(_)) = crate::codex_rollout_file::read_line_capped(
+        &mut reader,
+        &mut raw_buf,
+        crate::codex_rollout_file::MAX_LINE_BYTES,
+    ) {
+        if raw_buf.is_empty() {
+            continue;
         }
+        let line = String::from_utf8_lossy(&raw_buf);
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };

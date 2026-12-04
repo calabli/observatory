@@ -55,10 +55,12 @@ fn scan(conn: &Connection, data_dir: &Path) -> rusqlite::Result<Vec<SessionMeta>
         Ok(SessionMeta {
             provider_id: "mcode".into(),
             source_path: Some(format!("mcode:{id}")),
-            resume_command: id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                .then(|| format!("{command} --session {id}")),
+            resume_command: (!id.is_empty()
+                && !id.starts_with('-')
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .then(|| format!("{command} --session {id}")),
             session_id: id,
             title: row.get(1)?,
             summary: None,

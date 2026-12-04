@@ -523,11 +523,12 @@ export function ActivityLog() {
   // the 接口请求 filter still shows every one.
   const hidePolling = hideRoutine && kind === "";
   const list = useInfiniteQuery({
-    queryKey: ["activity", "list", kind, hidePolling],
+    queryKey: ["activity", "list", kind, hidePolling, hideRoutine],
     queryFn: ({ pageParam }) =>
       usageCall<Entry[]>("activity_list", {
         kind: kind || undefined,
         hidePolling,
+        hideRoutine,
         beforeId: pageParam,
         limit: PAGE,
       }),

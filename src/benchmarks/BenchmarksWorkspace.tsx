@@ -88,6 +88,7 @@ export function BenchmarksWorkspace() {
   const [keyInput, setKeyInput] = useState<string>("");
   const [tierInput, setTierInput] = useState<"free" | "pro">("free");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [mobileCardLimit, setMobileCardLimit] = useState<number>(80);
   const autoFetchedRef = useRef(false);
 
   const stateQuery = useQuery({
@@ -143,6 +144,7 @@ export function BenchmarksWorkspace() {
       } else {
         setStatusMessage("配置已保存");
         if (next.keyConfigured && !next.snapshot) {
+          autoFetchedRef.current = true;
           fetchMutation.mutate();
         }
       }
@@ -171,6 +173,19 @@ export function BenchmarksWorkspace() {
       setTierInput(state.tier);
     }
   }, [state?.tier]);
+
+  useEffect(() => {
+    setMobileCardLimit(80);
+  }, [
+    viewMode,
+    dimension,
+    searchText,
+    onlyScored,
+    onlyLocal,
+    onlyCompared,
+    selectedCreators,
+    selectedTiers,
+  ]);
 
   useEffect(() => {
     if (!statusMessage) return;
@@ -1229,112 +1244,234 @@ export function BenchmarksWorkspace() {
 
             <div className="bm-table-scroll">
               <div className="bm-mobile-cards">
-                {filteredFamilies.length === 0 ? (
+                {viewMode === "grouped" ? (
+                  filteredFamilies.length === 0 ? (
+                    <div className="bm-table-empty">
+                      没有符合当前筛选条件的模型。
+                    </div>
+                  ) : (
+                    <>
+                      {filteredFamilies.slice(0, mobileCardLimit).map((f) => {
+                        const rep = representativeOfFamily(f);
+                        const rank = familyRankMap.get(f.familyKey);
+                        const score =
+                          onlyComparedActive || selectedTiers.length > 0
+                            ? rep.score
+                            : f.bestScore;
+                        const tps = effectiveTps(rep.model);
+                        const pct =
+                          score != null
+                            ? Math.max(
+                                4,
+                                Math.min(100, (score / maxDimScore) * 100),
+                              )
+                            : 0;
+                        const isFamilySelected = f.variants.some(
+                          (v) => v.model.id === selectedId,
+                        );
+                        const isFamilyCompared = f.variants.some((v) =>
+                          comparedIdSet.has(v.model.id),
+                        );
+                        return (
+                          <div
+                            key={`mb-${f.familyKey}`}
+                            className={`bm-mobile-card${isFamilySelected ? " selected" : ""}${isFamilyCompared ? " compared" : ""}`}
+                            onClick={() =>
+                              setSelectedId((cur) =>
+                                cur === rep.model.id ? null : rep.model.id,
+                              )
+                            }
+                          >
+                            <div className="bm-mobile-card-head">
+                              <div className="bm-mobile-card-title">
+                                <button
+                                  type="button"
+                                  className={`bm-row-check-btn ${isFamilyCompared ? "checked" : ""}`}
+                                  aria-label={`选择对比 ${f.familyName}`}
+                                  aria-pressed={isFamilyCompared}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleFamilyCompare(f, rep);
+                                  }}
+                                >
+                                  {isFamilyCompared && <Check size={11} />}
+                                </button>
+                                {rank != null && (
+                                  <span
+                                    className={`bm-rank-num ${rank <= 3 ? `top-${rank}` : ""}`}
+                                  >
+                                    {rank}
+                                  </span>
+                                )}
+                                <div className="bm-mobile-card-name">
+                                  <strong>{f.familyName}</strong>
+                                  <small>
+                                    <i
+                                      className="bm-creator-dot"
+                                      style={{
+                                        background: creatorColor(f.creatorName),
+                                      }}
+                                    />
+                                    {f.creatorName}
+                                    {f.variants.length > 1
+                                      ? ` · ${f.variants.length} 档`
+                                      : ""}
+                                  </small>
+                                </div>
+                              </div>
+                              <div className="bm-mobile-card-score">
+                                <strong
+                                  style={{ color: creatorColor(f.creatorName) }}
+                                >
+                                  {formatScore(score)}
+                                </strong>
+                                <small>{activeDimDef.shortLabel}</small>
+                              </div>
+                            </div>
+                            {score != null && (
+                              <div className="bm-bar-track">
+                                <div
+                                  className="bm-bar-fill"
+                                  style={{
+                                    width: `${pct}%`,
+                                    background: creatorColor(f.creatorName),
+                                  }}
+                                />
+                              </div>
+                            )}
+                            <div className="bm-mobile-card-meta">
+                              <span>速度 {formatTps(tps)}</span>
+                              <span>
+                                价格{" "}
+                                {rep.model.priceInput1m != null ||
+                                rep.model.priceOutput1m != null
+                                  ? `${formatPrice1m(rep.model.priceInput1m)}/${formatPrice1m(rep.model.priceOutput1m)}`
+                                  : "—"}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {filteredFamilies.length > mobileCardLimit && (
+                        <button
+                          type="button"
+                          className="bm-btn"
+                          onClick={() => setMobileCardLimit((n) => n + 80)}
+                        >
+                          显示更多（剩余{" "}
+                          {filteredFamilies.length - mobileCardLimit} 项）
+                        </button>
+                      )}
+                    </>
+                  )
+                ) : filteredModels.length === 0 ? (
                   <div className="bm-table-empty">
                     没有符合当前筛选条件的模型。
                   </div>
                 ) : (
-                  filteredFamilies.slice(0, 80).map((f) => {
-                    const rep = representativeOfFamily(f);
-                    const rank = familyRankMap.get(f.familyKey);
-                    const score =
-                      onlyComparedActive || selectedTiers.length > 0
-                        ? rep.score
-                        : f.bestScore;
-                    const tps = effectiveTps(rep.model);
-                    const pct =
-                      score != null
-                        ? Math.max(
-                            4,
-                            Math.min(100, (score / maxDimScore) * 100),
-                          )
-                        : 0;
-                    const isFamilySelected = f.variants.some(
-                      (v) => v.model.id === selectedId,
-                    );
-                    const isFamilyCompared = f.variants.some((v) =>
-                      comparedIdSet.has(v.model.id),
-                    );
-                    return (
-                      <div
-                        key={`mb-${f.familyKey}`}
-                        className={`bm-mobile-card${isFamilySelected ? " selected" : ""}${isFamilyCompared ? " compared" : ""}`}
-                        onClick={() =>
-                          setSelectedId((cur) =>
-                            cur === rep.model.id ? null : rep.model.id,
-                          )
-                        }
-                      >
-                        <div className="bm-mobile-card-head">
-                          <div className="bm-mobile-card-title">
-                            <button
-                              type="button"
-                              className={`bm-row-check-btn ${isFamilyCompared ? "checked" : ""}`}
-                              aria-label={`选择对比 ${f.familyName}`}
-                              aria-pressed={isFamilyCompared}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleFamilyCompare(f, rep);
-                              }}
-                            >
-                              {isFamilyCompared && <Check size={11} />}
-                            </button>
-                            {rank != null && (
-                              <span
-                                className={`bm-rank-num ${rank <= 3 ? `top-${rank}` : ""}`}
+                  <>
+                    {filteredModels.slice(0, mobileCardLimit).map((m) => {
+                      const parsed = parseModelVariant(m);
+                      const score = getDimensionScore(m, activeDimKey);
+                      const rank = globalRankMap.get(m.id);
+                      const tps = effectiveTps(m);
+                      const pct =
+                        score != null
+                          ? Math.max(
+                              4,
+                              Math.min(100, (score / maxDimScore) * 100),
+                            )
+                          : 0;
+                      const isSelected = m.id === selectedId;
+                      const isCompared = comparedIdSet.has(m.id);
+                      return (
+                        <div
+                          key={`mb-flat-${m.id}`}
+                          className={`bm-mobile-card${isSelected ? " selected" : ""}${isCompared ? " compared" : ""}`}
+                          onClick={() =>
+                            setSelectedId((cur) => (cur === m.id ? null : m.id))
+                          }
+                        >
+                          <div className="bm-mobile-card-head">
+                            <div className="bm-mobile-card-title">
+                              <button
+                                type="button"
+                                className={`bm-row-check-btn ${isCompared ? "checked" : ""}`}
+                                aria-label={`选择对比 ${m.name}`}
+                                aria-pressed={isCompared}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleCompare(m.id);
+                                }}
                               >
-                                {rank}
-                              </span>
-                            )}
-                            <div className="bm-mobile-card-name">
-                              <strong>{f.familyName}</strong>
-                              <small>
-                                <i
-                                  className="bm-creator-dot"
-                                  style={{
-                                    background: creatorColor(f.creatorName),
-                                  }}
-                                />
-                                {f.creatorName}
-                                {f.variants.length > 1
-                                  ? ` · ${f.variants.length} 档`
-                                  : ""}
-                              </small>
+                                {isCompared && <Check size={11} />}
+                              </button>
+                              {rank != null && (
+                                <span
+                                  className={`bm-rank-num ${rank <= 3 ? `top-${rank}` : ""}`}
+                                >
+                                  {rank}
+                                </span>
+                              )}
+                              <div className="bm-mobile-card-name">
+                                <strong>{m.name}</strong>
+                                <small>
+                                  <i
+                                    className="bm-creator-dot"
+                                    style={{
+                                      background: creatorColor(m.creatorName),
+                                    }}
+                                  />
+                                  {m.creatorName}
+                                  {parsed.tierLabel
+                                    ? ` · ${parsed.tierLabel}`
+                                    : ""}
+                                </small>
+                              </div>
+                            </div>
+                            <div className="bm-mobile-card-score">
+                              <strong
+                                style={{ color: creatorColor(m.creatorName) }}
+                              >
+                                {formatScore(score)}
+                              </strong>
+                              <small>{activeDimDef.shortLabel}</small>
                             </div>
                           </div>
-                          <div className="bm-mobile-card-score">
-                            <strong
-                              style={{ color: creatorColor(f.creatorName) }}
-                            >
-                              {formatScore(score)}
-                            </strong>
-                            <small>{activeDimDef.shortLabel}</small>
+                          {score != null && (
+                            <div className="bm-bar-track">
+                              <div
+                                className="bm-bar-fill"
+                                style={{
+                                  width: `${pct}%`,
+                                  background: creatorColor(m.creatorName),
+                                }}
+                              />
+                            </div>
+                          )}
+                          <div className="bm-mobile-card-meta">
+                            <span>速度 {formatTps(tps)}</span>
+                            <span>
+                              价格{" "}
+                              {m.priceInput1m != null || m.priceOutput1m != null
+                                ? `${formatPrice1m(m.priceInput1m)}/${formatPrice1m(m.priceOutput1m)}`
+                                : "—"}
+                            </span>
                           </div>
                         </div>
-                        {score != null && (
-                          <div className="bm-bar-track">
-                            <div
-                              className="bm-bar-fill"
-                              style={{
-                                width: `${pct}%`,
-                                background: creatorColor(f.creatorName),
-                              }}
-                            />
-                          </div>
-                        )}
-                        <div className="bm-mobile-card-meta">
-                          <span>速度 {formatTps(tps)}</span>
-                          <span>
-                            价格{" "}
-                            {rep.model.priceInput1m != null ||
-                            rep.model.priceOutput1m != null
-                              ? `${formatPrice1m(rep.model.priceInput1m)}/${formatPrice1m(rep.model.priceOutput1m)}`
-                              : "—"}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })
+                      );
+                    })}
+                    {filteredModels.length > mobileCardLimit && (
+                      <button
+                        type="button"
+                        className="bm-btn"
+                        onClick={() => setMobileCardLimit((n) => n + 80)}
+                      >
+                        显示更多（剩余 {filteredModels.length - mobileCardLimit}{" "}
+                        项）
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
               {viewMode === "grouped" ? (

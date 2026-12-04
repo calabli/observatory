@@ -224,10 +224,13 @@ impl TokenUsage {
                             // When the delta lacks the cache fields, the cache values of the start are kept as a
                             // best-effort fallback.
                             if let Some(input) = delta_input {
-                                let should_use_delta_input = input > 0
+                                let has_delta_cache = delta_cache_read.unwrap_or(0) > 0
+                                    || delta_cache_creation.unwrap_or(0) > 0;
+                                let should_use_delta_input = (input > 0
                                     && (usage.input_tokens == 0
                                         || input < usage.input_tokens
-                                        || (input_from_delta && input <= usage.input_tokens));
+                                        || (input_from_delta && input <= usage.input_tokens)))
+                                    || (input == 0 && has_delta_cache && usage.input_tokens > 0);
 
                                 if should_use_delta_input {
                                     usage.input_tokens = input;

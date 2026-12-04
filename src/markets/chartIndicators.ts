@@ -61,14 +61,24 @@ export function calcRSI(
   }
   avgGain /= period;
   avgLoss /= period;
-  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  out[period] =
+    avgLoss === 0
+      ? avgGain === 0
+        ? 50
+        : 100
+      : 100 - 100 / (1 + avgGain / avgLoss);
   for (let i = period + 1; i < closes.length; i++) {
     const diff = closes[i] - closes[i - 1];
     const gain = diff > 0 ? diff : 0;
     const loss = diff < 0 ? -diff : 0;
     avgGain = (avgGain * (period - 1) + gain) / period;
     avgLoss = (avgLoss * (period - 1) + loss) / period;
-    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    out[i] =
+      avgLoss === 0
+        ? avgGain === 0
+          ? 50
+          : 100
+        : 100 - 100 / (1 + avgGain / avgLoss);
   }
   return out;
 }
@@ -148,10 +158,18 @@ export function calcRangeStats(
     const l = pt.low ?? pt.price;
     if (h > high) high = h;
     if (l < low) low = l;
+    // Measure intrabar lows strictly against the *prior* peak before updating peak
+    // with the current bar's high, then measure the bar's close against the updated
+    // peak so multi-bar high->low drawdowns stay exact while a single bullish rally
+    // candle (open=low -> high=close) never fabricates an artificial drawdown.
+    if (peak > 0) {
+      const ddLow = ((l - peak) / peak) * 100;
+      if (ddLow < maxDd) maxDd = ddLow;
+    }
     if (h > peak) peak = h;
     if (peak > 0) {
-      const dd = ((l - peak) / peak) * 100;
-      if (dd < maxDd) maxDd = dd;
+      const ddClose = ((pt.price - peak) / peak) * 100;
+      if (ddClose < maxDd) maxDd = ddClose;
     }
     if (pt.volume != null && pt.volume > 0) {
       volSum += pt.volume;
@@ -181,21 +199,37 @@ export interface AlignedBenchmark {
   alphaPct: number | null;
 }
 
+function medianStepSeconds(points: ChartPoint[]): number {
+  const diffs: number[] = [];
+  for (let i = 1; i < points.length; i++) {
+    const dt = points[i].ts - points[i - 1].ts;
+    if (dt > 0) diffs.push(dt);
+  }
+  if (diffs.length === 0) return 86_400;
+  diffs.sort((a, b) => a - b);
+  return diffs[Math.floor((diffs.length - 1) / 2)];
+}
+
 /**
- * Align benchmark points to stock timestamps using nearest-neighbor lookup,
- * normalizing both series to 0% at the first point of the visible slice.
+ * Align benchmark points to stock timestamps using tolerance-bounded nearest-neighbor
+ * lookup, normalizing both series to 0% at their first mutually overlapping point.
  */
 export function alignBenchmarkReturns(
   stockPoints: ChartPoint[],
   benchPoints: ChartPoint[],
 ): AlignedBenchmark | null {
   if (stockPoints.length < 2 || benchPoints.length < 2) return null;
-  const stockBase = stockPoints[0].price;
-  if (!(stockBase > 0)) return null;
 
-  const stockPct = stockPoints.map(
-    (p) => ((p.price - stockBase) / stockBase) * 100,
+  const stepSec = Math.max(
+    medianStepSeconds(stockPoints),
+    medianStepSeconds(benchPoints),
   );
+  // Intraday bars allow up to 4 hours; daily/weekly/monthly allow at least 7 days
+  // (covers weekends/holidays while rejecting multi-year IPO/history mismatches).
+  const maxGapSec =
+    stepSec <= 3600
+      ? Math.max(stepSec * 4, 4 * 3600)
+      : Math.max(stepSec * 2, 7 * 86_400);
 
   // Two-pointer nearest-timestamp alignment (benchPoints is sorted by ts asc)
   let j = 0;
@@ -208,21 +242,37 @@ export function alignBenchmarkReturns(
     ) {
       j++;
     }
-    matchedBench.push(benchPoints[j].price);
+    const gap = Math.abs(benchPoints[j].ts - sp.ts);
+    const bp = benchPoints[j].price;
+    matchedBench.push(gap <= maxGapSec && bp > 0 ? bp : null);
   }
-  const benchBase = matchedBench.find((v): v is number => v != null && v > 0);
-  if (!benchBase) return null;
 
-  const benchPct = matchedBench.map((v) =>
-    v != null && v > 0 ? ((v - benchBase) / benchBase) * 100 : null,
+  let firstMutualIdx = -1;
+  let lastMutualIdx = -1;
+  for (let i = 0; i < stockPoints.length; i++) {
+    if (stockPoints[i].price > 0 && matchedBench[i] != null) {
+      if (firstMutualIdx === -1) firstMutualIdx = i;
+      lastMutualIdx = i;
+    }
+  }
+  if (firstMutualIdx === -1) return null;
+
+  const stockBase = stockPoints[firstMutualIdx].price;
+  const benchBase = matchedBench[firstMutualIdx]!;
+  const stockPct = stockPoints.map(
+    (p) => ((p.price - stockBase) / stockBase) * 100,
   );
-  const stockTotalPct = stockPct[stockPct.length - 1];
-  const lastBench = [...benchPct].reverse().find((v): v is number => v != null);
+  const benchPct = matchedBench.map((v) =>
+    v != null ? ((v - benchBase) / benchBase) * 100 : null,
+  );
+
+  const stockTotalPct = stockPct[lastMutualIdx];
+  const benchTotalPct = benchPct[lastMutualIdx];
   return {
     stockPct,
     benchPct,
     stockTotalPct,
-    benchTotalPct: lastBench ?? null,
-    alphaPct: lastBench != null ? stockTotalPct - lastBench : null,
+    benchTotalPct,
+    alphaPct: benchTotalPct != null ? stockTotalPct - benchTotalPct : null,
   };
 }

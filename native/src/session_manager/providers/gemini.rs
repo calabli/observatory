@@ -43,7 +43,10 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
         };
 
         let project_root_file = entry.path().join(".project_root");
-        let project_dir = std::fs::read_to_string(project_root_file).ok();
+        let project_dir = std::fs::read_to_string(project_root_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         for file_entry in chat_files.flatten() {
             let path = file_entry.path();
@@ -178,7 +181,25 @@ fn is_injected_user_text(text: &str) -> bool {
     t.starts_with("<session_context>") || t.starts_with("<hook_context>")
 }
 
+const MAX_SESSION_BYTES: u64 = 128 * 1024 * 1024;
+
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 fn read_session_document(path: &Path) -> Result<Value, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to inspect session: {e}"))?;
+    if meta.len() > MAX_SESSION_BYTES {
+        return Err(format!(
+            "Gemini session exceeds {MAX_SESSION_BYTES}-byte safety limit"
+        ));
+    }
     let data = std::fs::read_to_string(path).map_err(|e| format!("Failed to read session: {e}"))?;
     parse_session_document(&data).ok_or_else(|| "Failed to parse session JSON".to_string())
 }
@@ -479,8 +500,45 @@ fn gemini_meta(msg: &Value) -> Option<MessageMeta> {
     (meta != MessageMeta::default()).then_some(meta)
 }
 
-pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
-    let meta = parse_session(path).ok_or_else(|| {
+pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
+    let canonical_root = root.canonicalize().map_err(|e| {
+        format!(
+            "Failed to resolve Gemini session root {}: {e}",
+            root.display()
+        )
+    })?;
+    let path_meta = std::fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "Failed to inspect Gemini session file {}: {e}",
+            path.display()
+        )
+    })?;
+    if !path_meta.file_type().is_file() {
+        return Err(format!(
+            "Gemini session source is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let canonical_path = path.canonicalize().map_err(|e| {
+        format!(
+            "Failed to resolve Gemini session file {}: {e}",
+            path.display()
+        )
+    })?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(format!(
+            "Gemini session source is outside the session root: {}",
+            path.display()
+        ));
+    }
+    if !is_session_file(&canonical_path) {
+        return Err(format!(
+            "Unexpected Gemini session source: {}",
+            path.display()
+        ));
+    }
+
+    let meta = parse_session(&canonical_path).ok_or_else(|| {
         format!(
             "Failed to parse Gemini session metadata: {}",
             path.display()
@@ -495,22 +553,28 @@ pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<boo
     }
 
     // The old `.json` that is left over after the resume migration is deleted first: if that fails everything fails, otherwise it would show up in the list again once the `.jsonl` is gone
-    if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-        let legacy = path.with_extension("json");
-        if legacy.is_file() {
-            std::fs::remove_file(&legacy).map_err(|e| {
-                format!(
-                    "Failed to delete legacy Gemini session file {}: {e}",
-                    legacy.display()
-                )
-            })?;
+    if canonical_path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+        let legacy = canonical_path.with_extension("json");
+        if let Ok(legacy_meta) = std::fs::symlink_metadata(&legacy) {
+            if legacy_meta.file_type().is_file()
+                && legacy
+                    .canonicalize()
+                    .is_ok_and(|c| c.starts_with(&canonical_root))
+            {
+                std::fs::remove_file(&legacy).map_err(|e| {
+                    format!(
+                        "Failed to delete legacy Gemini session file {}: {e}",
+                        legacy.display()
+                    )
+                })?;
+            }
         }
     }
 
-    std::fs::remove_file(path).map_err(|e| {
+    std::fs::remove_file(&canonical_path).map_err(|e| {
         format!(
             "Failed to delete Gemini session file {}: {e}",
-            path.display()
+            canonical_path.display()
         )
     })?;
 
@@ -548,7 +612,8 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
         created_at,
         last_active_at: last_active_at.or(created_at),
         source_path: Some(source_path),
-        resume_command: Some(format!("gemini --resume {session_id}")),
+        resume_command: is_safe_session_id(&session_id)
+            .then(|| format!("gemini --resume {session_id}")),
     })
 }
 

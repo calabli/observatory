@@ -21,6 +21,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 static SERVER_HANDLE: LazyLock<Mutex<Option<server::LanServerHandle>>> =
     LazyLock::new(|| Mutex::new(None));
 
+/// Serializes concurrent `ensure_server` transitions so enable/disable/port changes cannot race.
+static ENSURE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// The port the service currently uses (None when it is not running).
 ///
 /// The guard only lives inside this function and is never held across an await point -- a
@@ -59,11 +63,15 @@ pub async fn ensure_server(
     db: Arc<crate::database::Database>,
     scan_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<bool, crate::error::AppError> {
-    let settings = identity::share_settings(&db);
+    let _ensure_guard = ENSURE_LOCK.lock().await;
+    let db_for_settings = db.clone();
+    let settings = tokio::task::spawn_blocking(move || identity::share_settings(&db_for_settings))
+        .await
+        .map_err(|e| crate::error::AppError::Message(e.to_string()))?;
 
     if !settings.enabled {
         if let Some(handle) = take_running() {
-            handle.stop();
+            handle.stop_and_wait().await;
             log::info!("局域网用量服务已停止");
         }
         return Ok(false);
@@ -73,14 +81,31 @@ pub async fn ensure_server(
         return Ok(true);
     }
 
-    // The port changed or the service is not running: stop the old one first, then start the new one.
-    if let Some(handle) = take_running() {
-        handle.stop();
+    // The port changed or the service is not running: stop the old one and wait for its sockets
+    // to close before binding the new port.
+    let previous_port = if let Some(handle) = take_running() {
+        let old_port = handle.port;
+        handle.stop_and_wait().await;
+        Some(old_port)
+    } else {
+        None
+    };
+    match server::start_with_lock(db.clone(), settings.port, scan_lock.clone()).await {
+        Ok(handle) => {
+            let port = install_running(handle)?;
+            log::info!("局域网用量服务已启动，端口 {port}");
+            Ok(true)
+        }
+        Err(err) => {
+            // If switching ports failed, try to restore the previous working listener.
+            if let Some(old_port) = previous_port.filter(|&p| p != settings.port) {
+                if let Ok(restored) = server::start_with_lock(db, old_port, scan_lock).await {
+                    let _ = install_running(restored);
+                }
+            }
+            Err(err)
+        }
     }
-    let handle = server::start_with_lock(db.clone(), settings.port, scan_lock).await?;
-    let port = install_running(handle)?;
-    log::info!("局域网用量服务已启动，端口 {port}");
-    Ok(true)
 }
 
 /// Stop the LAN service (called when the application exits).
@@ -128,7 +153,11 @@ async fn spawn_auto_sync(db: Arc<crate::database::Database>) {
                     settings.clone()
                 }
                 _ => {
-                    let settings = identity::share_settings(&db);
+                    let db_clone = db.clone();
+                    let settings =
+                        tokio::task::spawn_blocking(move || identity::share_settings(&db_clone))
+                            .await
+                            .unwrap_or_default();
                     cached_settings = Some((tokio::time::Instant::now(), settings.clone()));
                     settings
                 }

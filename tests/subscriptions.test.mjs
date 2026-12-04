@@ -604,3 +604,28 @@ test("precision fallback uses one consistent attribution for all weeks", async (
     [1, 2],
   );
 });
+
+test("cycleOffsetRange returns negative max for long-expired subscriptions and positive min for future ones", () => {
+  const rule = {
+    startDay: 4,
+    startTime: "19:00:00",
+    endDay: 4,
+    endTime: "19:00:00",
+  };
+  const now = new Date(2026, 10, 1, 12, 0, 0);
+  const expired = cycleOffsetRange(
+    rule,
+    { startDate: "2026-09-01", endDate: "2026-10-01" },
+    now,
+  );
+  assert.ok(expired.max < 0, `expired max should be < 0, got ${expired.max}`);
+  assert.ok(expired.min <= expired.max);
+
+  const future = cycleOffsetRange(
+    rule,
+    { startDate: "2026-11-25", endDate: "2026-12-25" },
+    now,
+  );
+  assert.ok(future.min > 0, `future min should be > 0, got ${future.min}`);
+  assert.ok(future.max >= future.min);
+});

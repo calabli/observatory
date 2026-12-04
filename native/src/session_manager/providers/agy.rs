@@ -352,8 +352,8 @@ pub(crate) fn lookup_all_summaries(
         let Ok(rows) = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
             ))
         }) else {
             continue;
@@ -393,7 +393,12 @@ pub(crate) fn lookup_session_summary(session_id: &str) -> Option<(Option<String>
         let row: Result<(String, String), _> = conn.query_row(
             "SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
             [session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            },
         );
         if let Ok((title, uris)) = row {
             let project_dir = serde_json::from_str::<Vec<String>>(&uris)
@@ -418,10 +423,10 @@ fn read_summaries(path: &Path, gemini_dir: Option<&Path>) -> BTreeMap<String, Se
     let Ok(rows) = query.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         ))
     }) else {
         return result;

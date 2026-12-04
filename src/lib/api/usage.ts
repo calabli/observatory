@@ -5,8 +5,15 @@ import type {
   ModelsDevSyncState,
 } from "../../types/usage";
 export const usageApi = {
-  updateModelPricingBatch: (entries: ModelPricing[]) =>
-    usageCall<number>("pricing_batch", { entries }),
+  updateModelPricingBatch: (
+    entries: ModelPricing[],
+    options?: { skipDeleted?: boolean; skipExisting?: boolean },
+  ) =>
+    usageCall<number>("pricing_batch", {
+      entries,
+      skipDeleted: options?.skipDeleted,
+      skipExisting: options?.skipExisting,
+    }),
   getModelsDevSyncConfig: () =>
     usageCall<ModelsDevSyncState>("modelsdev_config_get"),
   saveModelsDevSyncConfig: (config: ModelsDevSyncConfig) =>

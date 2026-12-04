@@ -95,3 +95,34 @@ test("resolveLiveExtremes merges live highs/lows and computes drawdown/rebound",
   assert.equal(r2.fromAthPct, 0);
   assert.equal(shared.fmtExtremePct(1250), "+12.5倍");
 });
+
+test("calcRSI returns 50 on flat series and calcRangeStats avoids bullish single-candle fake drawdowns", () => {
+  const flat = [100, 100, 100, 100, 100, 100, 100, 100];
+  const rsi6 = ind.calcRSI(flat, 6);
+  assert.equal(rsi6[6], 50);
+  assert.equal(rsi6[7], 50);
+
+  const bullishOnly = [
+    { ts: 100, price: 190, open: 100, high: 190, low: 100 },
+    { ts: 200, price: 250, open: 190, high: 250, low: 190 },
+  ];
+  const stats = ind.calcRangeStats(bullishOnly);
+  assert.equal(stats.maxDrawdownPct, 0);
+
+  // Benchmark alignment leaves unmatched historical points null and normalizes at first mutual overlap
+  const stock = [
+    { ts: 1_000_000_000, price: 10 }, // far before benchmark history
+    { ts: 1_700_000_000, price: 100 },
+    { ts: 1_700_086_400, price: 110 },
+  ];
+  const bench = [
+    { ts: 1_700_000_000, price: 500 },
+    { ts: 1_700_086_400, price: 525 },
+  ];
+  const aligned = ind.alignBenchmarkReturns(stock, bench);
+  assert.equal(aligned.benchPct[0], null);
+  assert.equal(aligned.stockPct[1], 0);
+  assert.equal(aligned.benchPct[1], 0);
+  assert.ok(Math.abs(aligned.stockTotalPct - 10) < 0.01);
+  assert.ok(Math.abs(aligned.benchTotalPct - 5) < 0.01);
+});

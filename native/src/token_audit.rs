@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +21,7 @@ use crate::error::AppError;
 use crate::services::session_usage::prefer_claude_snapshot;
 use crate::services::session_usage_codex::{build_rollout_index, read_codex_audit_usage};
 use crate::services::sql_helpers::fresh_input_sql;
-use crate::services::usage_stats::{derive_real_total_and_hit_rate, effective_usage_log_filter};
+use crate::services::usage_stats::derive_real_total_and_hit_rate;
 
 pub const SCAN_DIRS_SETTING_KEY: &str = "token_audit_scan_dirs_v1";
 
@@ -152,6 +152,7 @@ pub struct SessionAuditRow {
     pub large_tool_calls: u64,
     pub large_tool_bytes: u64,
     pub immortal: bool,
+    pub can_inspect: bool,
     pub models: Vec<ModelBurnRow>,
 }
 
@@ -260,7 +261,15 @@ pub fn normalize_scan_dirs(dirs: &[String]) -> Vec<String> {
             continue;
         }
         let cleaned = trimmed.trim_end_matches(['/', '\\']);
-        let display = if cleaned.is_empty() { trimmed } else { cleaned };
+        let display = if cleaned.is_empty()
+            || (cleaned.len() == 2
+                && cleaned.as_bytes()[0].is_ascii_alphabetic()
+                && cleaned.as_bytes()[1] == b':')
+        {
+            trimmed
+        } else {
+            cleaned
+        };
         if seen.insert(display.to_string()) {
             out.push(display.to_string());
         }
@@ -285,17 +294,45 @@ pub fn expand_user_path(raw: &str, home: &Path) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+fn strip_win_verbatim(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
+}
+
 pub fn home_short(path: &Path, home: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(home) {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() {
+        return if rel_str.is_empty() {
             "~".to_string()
         } else {
             format!("~/{rel_str}")
-        }
-    } else {
-        path.to_string_lossy().replace('\\', "/")
+        };
     }
+    if let Ok(canon_home) = std::fs::canonicalize(home) {
+        if let Ok(rel) = path.strip_prefix(&canon_home) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            return if rel_str.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{rel_str}")
+            };
+        }
+    }
+    let path_norm = strip_win_verbatim(path);
+    let home_norm = strip_win_verbatim(home);
+    let home_trimmed = home_norm.trim_end_matches('/');
+    if !home_trimmed.is_empty() {
+        if path_norm == home_trimmed {
+            return "~".to_string();
+        }
+        if let Some(rest) = path_norm
+            .strip_prefix(home_trimmed)
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            return format!("~/{rest}");
+        }
+    }
+    path_norm
 }
 
 fn parse_ts_secs(raw: &str) -> Option<i64> {
@@ -352,8 +389,18 @@ impl SessionAcc {
         self.last_ts = Some(self.last_ts.map_or(ts, |prev| prev.max(ts)));
     }
 
-    fn into_row(self, app_type: &str, display_path: String, fallback_ts: i64) -> SessionAuditRow {
-        let avg_context_tokens = self.total_tokens.checked_div(self.turns).unwrap_or(0);
+    fn into_row(
+        self,
+        app_type: &str,
+        display_path: String,
+        fallback_ts: i64,
+        can_inspect: bool,
+    ) -> SessionAuditRow {
+        let context_tokens = self
+            .uncached_in
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write);
+        let avg_context_tokens = context_tokens.checked_div(self.turns).unwrap_or(0);
         let last = self.last_ts.unwrap_or(fallback_ts);
         let first = self.first_ts.unwrap_or(last);
         let span_secs = last.saturating_sub(first);
@@ -388,6 +435,7 @@ impl SessionAcc {
             large_tool_calls: self.large_tool_calls,
             large_tool_bytes: self.large_tool_bytes,
             immortal,
+            can_inspect,
             models,
         }
     }
@@ -418,14 +466,7 @@ fn collect_files_recursive(
 }
 
 fn label_from_cwd(cwd: &str) -> Option<String> {
-    let trimmed = cwd.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_string)
+    crate::session_manager::providers::utils::path_basename(cwd.trim())
 }
 
 struct ClaudeAuditTurn {
@@ -448,25 +489,31 @@ fn raw_tool_summary(
         .iter()
         .map(|session| session.total_tokens)
         .sum::<u64>();
+    let cache_read_tokens: u64 = sessions
+        .iter()
+        .map(|session| session.cache_read_tokens)
+        .sum();
+    let cache_write_tokens: u64 = sessions
+        .iter()
+        .map(|session| session.cache_write_tokens)
+        .sum();
+    let uncached_input_tokens: u64 = sessions
+        .iter()
+        .map(|session| session.uncached_input_tokens)
+        .sum();
+    let context_tokens = uncached_input_tokens
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
     Some(ToolAuditSummary {
         app_type: app_type.to_string(),
         source_kind: "raw_logs".to_string(),
         files_scanned,
         total_tokens,
         turns,
-        avg_context_tokens: total_tokens.checked_div(turns)?,
-        cache_read_tokens: sessions
-            .iter()
-            .map(|session| session.cache_read_tokens)
-            .sum(),
-        cache_write_tokens: sessions
-            .iter()
-            .map(|session| session.cache_write_tokens)
-            .sum(),
-        uncached_input_tokens: sessions
-            .iter()
-            .map(|session| session.uncached_input_tokens)
-            .sum(),
+        avg_context_tokens: context_tokens.checked_div(turns)?,
+        cache_read_tokens,
+        cache_write_tokens,
+        uncached_input_tokens,
         output_tokens: sessions.iter().map(|session| session.output_tokens).sum(),
         large_tool_calls: large_tools.iter().map(|tool| tool.calls).sum(),
         large_tool_bytes: large_tools.iter().map(|tool| tool.bytes).sum(),
@@ -523,17 +570,18 @@ fn audit_claude_dir(
         };
         let mut messages: HashMap<String, ClaudeAuditTurn> = HashMap::new();
         let mut tool_id_to_name: HashMap<String, String> = HashMap::new();
+        let mut file_large_by_tool: HashMap<String, (u64, u64)> = HashMap::new();
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut raw_buf = Vec::with_capacity(8192);
         let mut line_index = 0usize;
 
-        loop {
-            raw_buf.clear();
-            let Ok(read_n) = reader.read_until(b'\n', &mut raw_buf) else {
-                break;
-            };
-            if read_n == 0 {
-                break;
+        while let Ok(Some(_)) = codex_rollout_file::read_line_capped(
+            &mut reader,
+            &mut raw_buf,
+            codex_rollout_file::MAX_LINE_BYTES,
+        ) {
+            if raw_buf.is_empty() {
+                continue;
             }
             line_index += 1;
             let line = String::from_utf8_lossy(&raw_buf);
@@ -602,8 +650,9 @@ fn audit_claude_dir(
                                 _ => 0,
                             };
                             if sz >= LARGE_TOOL_MIN_BYTES {
-                                let entry =
-                                    large_by_tool.entry(tname.to_string()).or_insert((0, 0));
+                                let entry = file_large_by_tool
+                                    .entry(tname.to_string())
+                                    .or_insert((0, 0));
                                 entry.0 += 1;
                                 entry.1 += sz;
                                 acc.large_tool_calls += 1;
@@ -639,6 +688,9 @@ fn audit_claude_dir(
                     .unwrap_or(0),
                 output: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
             };
+            if turn.fresh == 0 && turn.read == 0 && turn.write == 0 && turn.output == 0 {
+                continue;
+            }
             if let Some(id) = msg
                 .get("id")
                 .and_then(Value::as_str)
@@ -658,7 +710,12 @@ fn audit_claude_dir(
         }
 
         if acc.turns > 0 {
-            sessions.push(acc.into_row("claude", home_short(&path, home), now_ts));
+            for (tname, (calls, bytes)) in file_large_by_tool {
+                let entry = large_by_tool.entry(tname).or_insert((0, 0));
+                entry.0 += calls;
+                entry.1 += bytes;
+            }
+            sessions.push(acc.into_row("claude", home_short(&path, home), now_ts, true));
         }
     }
 
@@ -729,39 +786,43 @@ fn audit_codex_dir(
             ..Default::default()
         };
         let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+        let mut candidate_outputs: Vec<(i64, String, u64)> = Vec::new();
+        let mut meta_ts: Option<i64> = None;
         let mut raw_buf = Vec::with_capacity(8192);
         let mut line_index = 0usize;
 
-        loop {
-            raw_buf.clear();
-            let Ok(read_n) = reader.read_until(b'\n', &mut raw_buf) else {
-                break;
-            };
-            if read_n == 0 {
-                break;
+        while let Ok(Some(line_len_usize)) = codex_rollout_file::read_line_capped(
+            &mut reader,
+            &mut raw_buf,
+            codex_rollout_file::MAX_LINE_BYTES,
+        ) {
+            if raw_buf.is_empty() {
+                continue;
             }
             line_index += 1;
-            let line_len = raw_buf.len() as u64;
+            let line_len = line_len_usize as u64;
             let line = String::from_utf8_lossy(&raw_buf);
 
             if line_index <= 3 || line.contains("\"session_meta\"") {
                 if let Ok(obj) = serde_json::from_str::<Value>(&line) {
-                    if let Some(ts) = obj
-                        .get("timestamp")
-                        .and_then(Value::as_str)
-                        .and_then(parse_ts_secs)
-                    {
-                        acc.observe_ts(ts);
-                    }
-                    if let Some(payload) = obj.get("payload").and_then(Value::as_object) {
-                        if let Some(id) = payload.get("id").and_then(Value::as_str) {
-                            if !id.is_empty() {
-                                acc.session_id = id.to_string();
-                            }
+                    if obj.get("type").and_then(Value::as_str) == Some("session_meta") {
+                        if let Some(ts) = obj
+                            .get("timestamp")
+                            .and_then(Value::as_str)
+                            .and_then(parse_ts_secs)
+                        {
+                            meta_ts = Some(meta_ts.map_or(ts, |prev| prev.min(ts)));
                         }
-                        if acc.project_label.is_none() {
-                            if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
-                                acc.project_label = label_from_cwd(cwd);
+                        if let Some(payload) = obj.get("payload").and_then(Value::as_object) {
+                            if let Some(id) = payload.get("id").and_then(Value::as_str) {
+                                if !id.is_empty() {
+                                    acc.session_id = id.to_string();
+                                }
+                            }
+                            if acc.project_label.is_none() {
+                                if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                                    acc.project_label = label_from_cwd(cwd);
+                                }
                             }
                         }
                     }
@@ -806,23 +867,16 @@ fn audit_codex_dir(
                                     .get("timestamp")
                                     .and_then(Value::as_str)
                                     .and_then(parse_ts_secs);
-                                if let Some(ts) = ts_opt {
-                                    acc.observe_ts(ts);
-                                }
-                                if ts_opt.is_none_or(|ts| (cutoff_ts..=now_ts).contains(&ts)) {
+                                if let Some(ts) =
+                                    ts_opt.filter(|ts| (cutoff_ts..=now_ts).contains(ts))
+                                {
                                     let tool_name = payload
                                         .get("call_id")
                                         .and_then(Value::as_str)
                                         .and_then(|cid| call_id_to_name.get(cid))
                                         .map(String::as_str)
                                         .unwrap_or(ptype);
-                                    let entry = large_by_tool
-                                        .entry(tool_name.to_string())
-                                        .or_insert((0, 0));
-                                    entry.0 += 1;
-                                    entry.1 += line_len;
-                                    acc.large_tool_calls += 1;
-                                    acc.large_tool_bytes += line_len;
+                                    candidate_outputs.push((ts, tool_name.to_string(), line_len));
                                 }
                                 continue;
                             }
@@ -837,6 +891,13 @@ fn audit_codex_dir(
             if let Some(session_id) = session_id {
                 acc.session_id = session_id;
             }
+            if let Some(ts) = meta_ts {
+                acc.observe_ts(ts);
+            }
+            // Earliest non-replayed turn timestamp (used to exclude forked parent replay outputs).
+            let min_own_ts = meta_ts
+                .or_else(|| turns.iter().map(|t| t.timestamp).min())
+                .unwrap_or(cutoff_ts);
             for turn in turns {
                 acc.observe_ts(turn.timestamp);
                 if (cutoff_ts..=now_ts).contains(&turn.timestamp) {
@@ -849,10 +910,19 @@ fn audit_codex_dir(
                     );
                 }
             }
-        }
-
-        if acc.turns > 0 {
-            sessions.push(acc.into_row("codex", home_short(&path, home), now_ts));
+            if acc.turns > 0 {
+                for (ts, tool_name, bytes) in candidate_outputs {
+                    if ts < min_own_ts {
+                        continue;
+                    }
+                    let entry = large_by_tool.entry(tool_name).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += bytes;
+                    acc.large_tool_calls += 1;
+                    acc.large_tool_bytes += bytes;
+                }
+                sessions.push(acc.into_row("codex", home_short(&path, home), now_ts, true));
+            }
         }
     }
 
@@ -882,24 +952,30 @@ fn audit_db_apps(
     app_filter: Option<&str>,
 ) -> Result<(Vec<ToolAuditSummary>, Vec<SessionAuditRow>), AppError> {
     let fresh_input = fresh_input_sql("l");
-    let effective = effective_usage_log_filter("l");
-    let sql = format!(
-        "SELECT l.app_type,
-                COALESCE(NULLIF(TRIM(l.session_id), ''), l.request_id) AS sid,
-                l.model,
-                ({fresh_input}) AS unc_in,
-                l.cache_read_tokens,
-                l.cache_creation_tokens,
-                l.output_tokens,
-                l.created_at
-         FROM proxy_request_logs l
-         WHERE l.created_at BETWEEN ?1 AND ?2 AND (?3 IS NULL OR l.app_type = ?3) AND {effective}"
-    );
-
     let mut per_tool: BTreeMap<String, (u64, u64, u64, u64, u64, u64)> = BTreeMap::new();
-    let mut per_session: HashMap<(String, String), SessionAcc> = HashMap::new();
+    let mut per_session: HashMap<(String, String), (SessionAcc, bool)> = HashMap::new();
 
     db.with_read_connection(|conn| -> Result<(), AppError> {
+        let effective = crate::services::usage_stats::effective_usage_log_filter_for_range(
+            conn,
+            "l",
+            Some(cutoff_ts),
+            Some(now_ts),
+        )?;
+        let app_expr = "CASE WHEN l.app_type = 'claude-desktop' THEN 'claude' ELSE l.app_type END";
+        let sql = format!(
+            "SELECT {app_expr} AS app_norm,
+                    COALESCE(NULLIF(TRIM(l.session_id), ''), l.request_id) AS sid,
+                    NULLIF(TRIM(l.session_id), '') IS NOT NULL AS has_sid,
+                    l.model,
+                    ({fresh_input}) AS unc_in,
+                    l.cache_read_tokens,
+                    l.cache_creation_tokens,
+                    l.output_tokens,
+                    l.created_at
+             FROM proxy_request_logs l
+             WHERE l.created_at BETWEEN ?1 AND ?2 AND (?3 IS NULL OR {app_expr} = ?3) AND {effective}"
+        );
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -912,12 +988,13 @@ fn audit_db_apps(
                 continue;
             }
             let sid: String = row.get(1).map_err(|e| AppError::Database(e.to_string()))?;
-            let model: String = row.get(2).map_err(|e| AppError::Database(e.to_string()))?;
-            let unc = row.get::<_, i64>(3).unwrap_or(0).max(0) as u64;
-            let cr = row.get::<_, i64>(4).unwrap_or(0).max(0) as u64;
-            let cw = row.get::<_, i64>(5).unwrap_or(0).max(0) as u64;
-            let out = row.get::<_, i64>(6).unwrap_or(0).max(0) as u64;
-            let ts = row.get::<_, i64>(7).unwrap_or(now_ts);
+            let has_sid: bool = row.get(2).unwrap_or(false);
+            let model: String = row.get(3).map_err(|e| AppError::Database(e.to_string()))?;
+            let unc = row.get::<_, i64>(4).unwrap_or(0).max(0) as u64;
+            let cr = row.get::<_, i64>(5).unwrap_or(0).max(0) as u64;
+            let cw = row.get::<_, i64>(6).unwrap_or(0).max(0) as u64;
+            let out = row.get::<_, i64>(7).unwrap_or(0).max(0) as u64;
+            let ts = row.get::<_, i64>(8).unwrap_or(now_ts);
             let tot = unc
                 .saturating_add(cr)
                 .saturating_add(cw)
@@ -933,14 +1010,20 @@ fn audit_db_apps(
             t_entry.4 = t_entry.4.saturating_add(unc);
             t_entry.5 = t_entry.5.saturating_add(out);
 
-            let acc = per_session
+            let entry = per_session
                 .entry((app_type, sid.clone()))
-                .or_insert_with(|| SessionAcc {
-                    session_id: sid,
-                    ..Default::default()
+                .or_insert_with(|| {
+                    (
+                        SessionAcc {
+                            session_id: sid,
+                            ..Default::default()
+                        },
+                        has_sid,
+                    )
                 });
-            acc.observe_ts(ts);
-            acc.add_turn(model, unc, cr, cw, out);
+            entry.1 |= has_sid;
+            entry.0.observe_ts(ts);
+            entry.0.add_turn(model, unc, cr, cw, out);
         }
         Ok(())
     })?;
@@ -948,29 +1031,30 @@ fn audit_db_apps(
     let tools = per_tool
         .into_iter()
         .filter(|(_, (_, turns, ..))| *turns > 0)
-        .map(
-            |(app_type, (tot, turns, cr, cw, unc, out))| ToolAuditSummary {
+        .map(|(app_type, (tot, turns, cr, cw, unc, out))| {
+            let ctx = unc.saturating_add(cr).saturating_add(cw);
+            ToolAuditSummary {
                 app_type,
                 source_kind: "database".to_string(),
                 files_scanned: 0,
                 total_tokens: tot,
                 turns,
-                avg_context_tokens: tot / turns,
+                avg_context_tokens: ctx / turns,
                 cache_read_tokens: cr,
                 cache_write_tokens: cw,
                 uncached_input_tokens: unc,
                 output_tokens: out,
                 large_tool_calls: 0,
                 large_tool_bytes: 0,
-            },
-        )
+            }
+        })
         .collect();
 
     let sessions = per_session
         .into_iter()
-        .map(|((app_type, sid), acc)| {
+        .map(|((app_type, sid), (acc, has_sid))| {
             let display = format!("{app_type} · {sid}");
-            acc.into_row(&app_type, display, now_ts)
+            acc.into_row(&app_type, display, now_ts, has_sid)
         })
         .collect();
 
@@ -985,20 +1069,20 @@ fn measure_markdown_file(path: &Path) -> Option<(u64, u64, u64)> {
     let mut buf = Vec::with_capacity(4096);
     let mut lines = 0u64;
     let mut max_line_bytes = 0u64;
-    loop {
-        buf.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
+    while let Ok(Some(total_len)) = codex_rollout_file::read_line_capped(
+        &mut reader,
+        &mut buf,
+        codex_rollout_file::MAX_LINE_BYTES,
+    ) {
         lines += 1;
-        let line_len = buf
-            .iter()
-            .rev()
-            .skip_while(|&&b| b == b'\n' || b == b'\r')
-            .count() as u64;
+        let line_len = if buf.is_empty() {
+            total_len as u64
+        } else {
+            buf.iter()
+                .rev()
+                .skip_while(|&&b| b == b'\n' || b == b'\r')
+                .count() as u64
+        };
         if line_len > max_line_bytes {
             max_line_bytes = line_len;
         }
@@ -1020,9 +1104,9 @@ fn audit_instruction_files(
     home: &Path,
     claude_dir: &Path,
     codex_dir: &Path,
+    gemini_dir: &Path,
     scan_dirs: &[String],
 ) -> Vec<MarkdownAuditRow> {
-    let gemini_dir = crate::gemini_config::get_gemini_dir();
     let global_candidates = [
         home.join("AGENTS.md"),
         home.join("CLAUDE.md"),
@@ -1048,14 +1132,14 @@ fn audit_instruction_files(
         }
         let mut visited = 0usize;
         let mut stack: Vec<(PathBuf, usize)> = vec![(base, 0)];
-        while let Some((dir, depth)) = stack.pop() {
+        'walk: while let Some((dir, depth)) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
                 visited += 1;
                 if visited > MAX_ENTRIES_PER_SCAN_DIR {
-                    break;
+                    break 'walk;
                 }
                 let Ok(ft) = entry.file_type() else {
                     continue;
@@ -1109,6 +1193,13 @@ fn audit_instruction_files(
 }
 
 fn parse_automation_status(toml_path: &Path) -> String {
+    const MAX_AUTOMATION_TOML_BYTES: u64 = 1024 * 1024;
+    let Ok(meta) = std::fs::symlink_metadata(toml_path) else {
+        return "unknown".to_string();
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_AUTOMATION_TOML_BYTES {
+        return "unknown".to_string();
+    }
     let Ok(text) = std::fs::read_to_string(toml_path) else {
         return "unknown".to_string();
     };
@@ -1145,13 +1236,21 @@ fn audit_memory_files(
     let auto_dir = codex_dir.join("automations");
     if let Ok(entries) = std::fs::read_dir(&auto_dir) {
         for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
+            let dir = entry.path();
             let toml_path = dir.join("automation.toml");
             let mem_path = dir.join("memory.md");
-            if !toml_path.is_file() && !mem_path.is_file() {
+            let toml_is_file =
+                std::fs::symlink_metadata(&toml_path).is_ok_and(|m| m.file_type().is_file());
+            let mem_meta = std::fs::symlink_metadata(&mem_path)
+                .ok()
+                .filter(|m| m.file_type().is_file());
+            if !toml_is_file && mem_meta.is_none() {
                 continue;
             }
             let name = dir
@@ -1159,12 +1258,12 @@ fn audit_memory_files(
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let status = if toml_path.is_file() {
+            let status = if toml_is_file {
                 parse_automation_status(&toml_path)
             } else {
                 "unknown".to_string()
             };
-            let bytes = std::fs::metadata(&mem_path).map(|m| m.len()).unwrap_or(0);
+            let bytes = mem_meta.map(|m| m.len()).unwrap_or(0);
             rows.push(AutomationMemoryRow {
                 source: "codex".to_string(),
                 name,
@@ -1182,12 +1281,15 @@ fn audit_memory_files(
     let claude_projects = claude_dir.join("projects");
     if let Ok(entries) = std::fs::read_dir(&claude_projects) {
         for entry in entries.flatten() {
-            let proj_dir = entry.path();
-            if !proj_dir.is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
+            let proj_dir = entry.path();
             let mem_dir = proj_dir.join("memory");
-            if !mem_dir.is_dir() {
+            if !std::fs::symlink_metadata(&mem_dir).is_ok_and(|m| m.file_type().is_dir()) {
                 continue;
             }
             let proj_name = proj_dir
@@ -1201,9 +1303,15 @@ fn audit_memory_files(
             let mut total_bytes = 0u64;
             let mut file_count = 0usize;
             for mf in mem_files.flatten() {
+                let Ok(mft) = mf.file_type() else {
+                    continue;
+                };
+                if mft.is_symlink() || !mft.is_file() {
+                    continue;
+                }
                 let mp = mf.path();
-                if mp.is_file() && mp.extension().and_then(|e| e.to_str()) == Some("md") {
-                    if let Ok(meta) = std::fs::metadata(&mp) {
+                if mp.extension().and_then(|e| e.to_str()) == Some("md") {
+                    if let Ok(meta) = std::fs::symlink_metadata(&mp) {
                         total_bytes = total_bytes.saturating_add(meta.len());
                         file_count += 1;
                     }
@@ -1332,7 +1440,15 @@ pub(crate) fn run_audit_with_roots(
 
     let total_tokens: u64 = tools.iter().map(|t| t.total_tokens).sum();
     let total_turns: u64 = tools.iter().map(|t| t.turns).sum();
-    let avg_context_tokens = total_tokens.checked_div(total_turns).unwrap_or(0);
+    let total_context_tokens: u64 = tools
+        .iter()
+        .map(|t| {
+            t.uncached_input_tokens
+                .saturating_add(t.cache_read_tokens)
+                .saturating_add(t.cache_write_tokens)
+        })
+        .sum();
+    let avg_context_tokens = total_context_tokens.checked_div(total_turns).unwrap_or(0);
     let (_, cache_hit_rate) = derive_real_total_and_hit_rate(
         tools.iter().map(|t| t.uncached_input_tokens).sum(),
         0,
@@ -1344,7 +1460,13 @@ pub(crate) fn run_audit_with_roots(
     let large_tool_bytes: u64 = large_tools.iter().map(|t| t.bytes).sum();
 
     // 4. Instruction & Shared Markdown files
-    let markdown_files = audit_instruction_files(home, claude_dir, codex_dir, &scan_dirs);
+    let gemini_dir = if home == get_home_dir().as_path() {
+        crate::gemini_config::get_gemini_dir()
+    } else {
+        home.join(".gemini")
+    };
+    let markdown_files =
+        audit_instruction_files(home, claude_dir, codex_dir, &gemini_dir, &scan_dirs);
     let static_markdown_bytes: u64 = markdown_files.iter().map(|m| m.bytes).sum();
 
     // 5. Codex Automation & Claude Auto-Memory files

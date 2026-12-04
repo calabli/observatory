@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { usageCall } from "../native/usageClient";
 import {
   USAGE_PUSHED,
@@ -123,10 +127,12 @@ export function useTopBarData({
   useEffect(() => {
     if (!live) return;
     const refreshMs = hiddenNow ? 60_000 : 30_000;
-    const delay =
+    const rawDelay =
       activePlan.type === "rolling"
         ? refreshMs
         : Math.min(refreshMs, Math.max(0, cycleEndMs - Date.now()));
+    // Floor at 1s so an expiring/stale cycleEndMs can never trigger a 0ms timer spin.
+    const delay = Math.max(1000, rawDelay);
     const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
     return () => window.clearTimeout(timer);
   }, [live, hiddenNow, activePlan.type, cycleEndMs, nowMs]);
@@ -177,6 +183,7 @@ export function useTopBarData({
         appType: cycleApp,
       }),
     enabled: live && !!status.data && (!cycleRange || !!cyclesQuery.data),
+    placeholderData: keepPreviousData,
     // The hourly spend slides with time even without new records.
     refetchInterval: live
       ? hiddenNow
@@ -214,6 +221,7 @@ export function useTopBarData({
       !!status.data &&
       !cycleRange &&
       (config.modules.quota || expanded),
+    placeholderData: keepPreviousData,
     refetchInterval: live
       ? hiddenNow || USAGE_PUSHED
         ? 120_000

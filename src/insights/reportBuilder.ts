@@ -220,8 +220,10 @@ export function buildMarkdownReport(opts: ReportOptions): string {
 
   if (data.subscriptions.length > 0) {
     lines.push("", "## 订阅回本仪", "");
-    lines.push("| 订阅 | 账单价 | 本周期等效 API 价值 | 回本倍数 |");
-    lines.push("| --- | --- | ---: | ---: |");
+    lines.push(
+      "| 订阅 | 账单价 | 统计区间等效 API 价值 | 本周期等效 API 价值 | 回本倍数 |",
+    );
+    lines.push("| --- | --- | ---: | ---: | ---: |");
     for (const sub of data.subscriptions) {
       const priceStr = formatSubscriptionPrice(
         sub.price,
@@ -234,7 +236,7 @@ export function buildMarkdownReport(opts: ReportOptions): string {
           ? `${sub.usdRoiMultiple.toFixed(1)}×`
           : "原币种";
       lines.push(
-        `| ${sub.name.replace(/\|/g, "/")} | ${priceStr} | ${fmtUsd(sub.cycleApiCostUsd)} | ${roiStr} |`,
+        `| ${sub.name.replace(/\|/g, "/")} | ${priceStr} | ${fmtUsd(sub.rangeApiCostUsd)} | ${fmtUsd(sub.cycleApiCostUsd)} | ${roiStr} |`,
       );
     }
   }
@@ -284,12 +286,19 @@ function buildDailyCostSvg(
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
+  const isHourly = dailyCosts.some((d) => d.date.includes("T"));
+  const fmtBucketAxis = (raw: string) =>
+    raw.includes("T") ? raw.slice(11, 16) : raw.slice(5);
+  const fmtBucketTitle = (raw: string) =>
+    raw.includes("T") ? `${raw.slice(5, 10)} ${raw.slice(11, 16)}` : raw;
+
   const maxVal = Math.max(
     0.01,
-    dailyAvg * 1.15,
+    isHourly ? 0 : dailyAvg * 1.15,
     ...dailyCosts.map((d) => d.cost),
   );
-  const showBudgetLine = dailyBudget > 0 && dailyBudget <= maxVal * 1.4;
+  const showBudgetLine =
+    !isHourly && dailyBudget > 0 && dailyBudget <= maxVal * 1.4;
   const scaleMax = showBudgetLine
     ? Math.max(maxVal, dailyBudget * 1.08)
     : maxVal;
@@ -322,7 +331,7 @@ function buildDailyCostSvg(
     const color = isPeak ? "#7c3aed" : "#8b5cf6";
     const xLabel =
       i % labelStep === 0 || i === dailyCosts.length - 1
-        ? `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#6b7280">${esc(d.date.slice(5))}</text>`
+        ? `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#6b7280">${esc(fmtBucketAxis(d.date))}</text>`
         : "";
     const peakTag = isPeak
       ? `<text x="${cx.toFixed(1)}" y="${Math.max(11, y - 5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#6d28d9">${esc(fmtUsd(d.cost))}</text>`
@@ -331,24 +340,32 @@ function buildDailyCostSvg(
       dailyAvg > 0
         ? `较日均 ${d.cost >= dailyAvg ? "+" : ""}${(((d.cost - dailyAvg) / dailyAvg) * 100).toFixed(0)}%`
         : "—";
-    const tip = tipAttrs(d.date, [
-      `当日费用：${fmtUsd(d.cost)}`,
-      `有效日均：${fmtUsd(dailyAvg)}（${vsAvg}）`,
-      ...(dailyBudget > 0
-        ? [`占日预算：${((d.cost / dailyBudget) * 100).toFixed(0)}%`]
-        : []),
-    ]);
+    const titleLabel = fmtBucketTitle(d.date);
+    const tip = tipAttrs(
+      titleLabel,
+      isHourly
+        ? [`该小时费用：${fmtUsd(d.cost)}`]
+        : [
+            `当日费用：${fmtUsd(d.cost)}`,
+            `有效日均：${fmtUsd(dailyAvg)}（${vsAvg}）`,
+            ...(dailyBudget > 0
+              ? [`占日预算：${((d.cost / dailyBudget) * 100).toFixed(0)}%`]
+              : []),
+          ],
+    );
     return `
       <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}" opacity="${isPeak ? "1" : "0.78"}" />
       <rect class="hover-band" x="${(padL + i * barStep).toFixed(1)}" y="${padT}" width="${barStep.toFixed(1)}" height="${plotH}" ${tip}>
-        <title>${esc(d.date)}: ${esc(fmtUsd(d.cost))}</title>
+        <title>${esc(titleLabel)}: ${esc(fmtUsd(d.cost))}</title>
       </rect>
       ${peakTag}
       ${xLabel}`;
   });
 
   const avgY = yOf(dailyAvg);
-  const avgLine = `
+  const avgLine = isHourly
+    ? ""
+    : `
     <line x1="${padL}" y1="${avgY.toFixed(1)}" x2="${W - padR}" y2="${avgY.toFixed(1)}" stroke="#0891b2" stroke-width="1.4" stroke-dasharray="4 3" />
     <text x="${W - padR}" y="${Math.max(11, avgY - 4).toFixed(1)}" text-anchor="end" font-size="10" fill="#0891b2">日均 ${esc(fmtUsd(dailyAvg))}</text>`;
 
@@ -412,18 +429,24 @@ function buildTokenMixSvg(tokenMix: ReportDailyTokenMix[]): string {
         return `<rect x="${x.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.8, h).toFixed(1)}" fill="${color}" />`;
       })
       .join("");
+    const axisLabel = d.date.includes("T")
+      ? d.date.slice(11, 16)
+      : d.date.slice(5);
+    const titleLabel = d.date.includes("T")
+      ? `${d.date.slice(5, 10)} ${d.date.slice(11, 16)}`
+      : d.date;
     const xLabel =
       i % labelStep === 0 || i === tokenMix.length - 1
-        ? `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#6b7280">${esc(d.date.slice(5))}</text>`
+        ? `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#6b7280">${esc(axisLabel)}</text>`
         : "";
-    const tip = tipAttrs(d.date, [
+    const tip = tipAttrs(titleLabel, [
       `总消耗：${fmtTokens(dayTotal)}`,
       `缓存读取：${fmtTokens(d.cacheRead)}`,
       `缓存写入：${fmtTokens(d.cacheCreation)}`,
       `新输入：${fmtTokens(d.freshInput)}`,
       `模型输出：${fmtTokens(d.output)}`,
     ]);
-    return `${rects}<rect class="hover-band" x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" ${tip}><title>${esc(d.date)}: ${esc(fmtTokens(dayTotal))}</title></rect>${xLabel}`;
+    return `${rects}<rect class="hover-band" x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" ${tip}><title>${esc(titleLabel)}: ${esc(fmtTokens(dayTotal))}</title></rect>${xLabel}`;
   });
 
   return `<svg viewBox="0 0 ${W} ${H}" class="svg-chart" role="img" aria-label="每日 Token 结构">

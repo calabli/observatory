@@ -225,10 +225,26 @@ impl Database {
         if !cols.iter().any(|c| c == "reasoning_effort") {
             conn.execute_batch("ALTER TABLE proxy_request_logs ADD COLUMN reasoning_effort TEXT;")?;
         }
+        if !cols.iter().any(|c| c == "cache_creation_1h_tokens") {
+            conn.execute_batch(
+                "ALTER TABLE proxy_request_logs ADD COLUMN cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         // Always ensure the index after column migration so both fresh and legacy DBs have it.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_request_logs_effort ON proxy_request_logs(reasoning_effort);",
         )?;
+
+        let mut rollup_stmt = conn.prepare("PRAGMA table_info(usage_daily_rollups)")?;
+        let rollup_cols: Vec<String> = rollup_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(rollup_stmt);
+        if !rollup_cols.iter().any(|c| c == "cache_creation_1h_tokens") {
+            conn.execute_batch(
+                "ALTER TABLE usage_daily_rollups ADD COLUMN cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         Ok(())
     }
 
@@ -355,15 +371,16 @@ impl Database {
     /// analysis_limit sampling restriction from open). Holding the lock usually takes milliseconds;
     /// failures (including lock poisoning) are only logged and do not block the scheduler.
     pub fn maintenance_checkpoint(&self) {
-        let Ok(conn) = self.conn.lock() else {
-            return;
-        };
-        if let Err(e) = Self::reclaim_free_pages(&conn) {
-            log::warn!("数据库维护（回收空闲页）失败: {e}");
-        }
-        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;") {
-            log::warn!("数据库维护（checkpoint/optimize）失败: {e}");
-        }
+        let _ = self.write_quietly(|conn| {
+            if let Err(e) = Self::reclaim_free_pages(conn) {
+                log::warn!("数据库维护（回收空闲页）失败: {e}");
+            }
+            if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")
+            {
+                log::warn!("数据库维护（checkpoint/optimize）失败: {e}");
+            }
+            Ok(())
+        });
     }
 
     /// Give pages freed by pruning (detail rollups, the activity log) back to the file system.

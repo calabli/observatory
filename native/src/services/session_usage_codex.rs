@@ -212,6 +212,7 @@ struct ParsedTokenEvent {
     /// which avoids pushing the `event_index` of every later request further back.
     request_suffix: Option<String>,
     model: String,
+    raw_model: String,
     reasoning_effort: Option<String>,
     timestamp: Option<String>,
     /// The request duration (including the wait for the first token) and the time to the first token estimated from the event timestamps; None when it cannot be estimated.
@@ -875,6 +876,7 @@ struct PendingUsageRecord {
     line_offset: i64,
     timestamp: Option<String>,
     model: String,
+    raw_model: String,
     reasoning_effort: Option<String>,
 }
 
@@ -895,6 +897,7 @@ fn push_unmatched_usage(
         event_index: None,
         request_suffix: Some(format!("usage:{}", pending.key)),
         model: pending.model,
+        raw_model: pending.raw_model,
         reasoning_effort: pending.reasoning_effort,
         timestamp: pending.timestamp,
         timing: None,
@@ -1450,7 +1453,7 @@ pub(crate) fn build_rollout_index(files: &[PathBuf]) -> RolloutIndex {
         }
     }
     for paths in index.values_mut() {
-        paths.sort();
+        paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
         paths.dedup();
     }
     index
@@ -1638,6 +1641,7 @@ fn parse_codex_file_with_index(
     let mut meta_provider = None;
     let mut parent = ParentResolution::None;
     let mut current_model = "unknown".to_string();
+    let mut current_raw_model = "unknown".to_string();
     let mut current_effort: Option<String> = None;
     // `total_token_usage` is session-cumulative, including across model and
     // rate-limit bucket changes. Divergent snapshots are handled by preferring
@@ -1823,6 +1827,12 @@ fn parse_codex_file_with_index(
                         .or_else(|| payload.get("info").and_then(|info| info.get("model")))
                         .and_then(serde_json::Value::as_str)
                     {
+                        let trimmed = model.trim();
+                        current_raw_model = if trimmed.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            trimmed.to_string()
+                        };
                         current_model = normalize_codex_model(model);
                     }
                     if let Some(effort) = extract_codex_effort(payload) {
@@ -1847,6 +1857,7 @@ fn parse_codex_file_with_index(
                             .map(str::trim)
                             .filter(|model| !model.is_empty())
                         {
+                            current_raw_model = model.to_string();
                             current_model = normalize_codex_model(model);
                         }
                         if let Some(effort) = extract_codex_effort(settings) {
@@ -1871,6 +1882,12 @@ fn parse_codex_file_with_index(
                     .or_else(|| payload.get("model"))
                     .and_then(serde_json::Value::as_str)
                 {
+                    let trimmed = model.trim();
+                    current_raw_model = if trimmed.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
                     current_model = normalize_codex_model(model);
                 }
                 if let Some(effort) =
@@ -2008,6 +2025,7 @@ fn parse_codex_file_with_index(
                     event_index: nonzero_index,
                     request_suffix: None,
                     model: current_model.clone(),
+                    raw_model: current_raw_model.clone(),
                     reasoning_effort: current_effort.clone(),
                     timestamp,
                     timing,
@@ -2042,6 +2060,7 @@ fn parse_codex_file_with_index(
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned),
                     model: current_model.clone(),
+                    raw_model: current_raw_model.clone(),
                     reasoning_effort: current_effort.clone(),
                 });
             }
@@ -2658,6 +2677,7 @@ fn sync_single_codex_file(
                 &event.delta,
                 parsed.meta_provider.as_deref(),
                 &event.model,
+                &event.raw_model,
                 event.reasoning_effort.as_deref(),
                 Some(session_thread_id),
                 event.timestamp.as_deref(),
@@ -2708,11 +2728,13 @@ fn insert_codex_session_entry(
     suspected_duplicates: &mut u32,
 ) -> Result<bool, AppError> {
     let conn = lock_conn!(db.conn);
+    let normalized = normalize_codex_model(model);
     insert_codex_session_entry_on_conn(
         &conn,
         request_id,
         delta,
         None,
+        &normalized,
         model,
         None,
         session_id,
@@ -2753,6 +2775,7 @@ fn insert_codex_session_entry_on_conn(
     delta: &DeltaTokens,
     session_provider: Option<&str>,
     model: &str,
+    raw_model: &str,
     reasoning_effort: Option<&str>,
     session_id: Option<&str>,
     timestamp: Option<&str>,
@@ -2806,7 +2829,7 @@ fn insert_codex_session_entry_on_conn(
         message_id: None,
     };
 
-    let provider_id = resolve_codex_provider_id(session_provider, model);
+    let provider_id = resolve_codex_provider_id(session_provider, raw_model);
     let pricing = pricing_cache
         .entry((provider_id.to_ascii_lowercase(), model.to_string()))
         .or_insert_with(|| find_codex_pricing(conn, &provider_id, model));
@@ -2848,7 +2871,7 @@ fn insert_codex_session_entry_on_conn(
                 provider_id,         // provider_id (extracted model_provider/prefix or _codex_session)
                 "codex",             // app_type
                 model,
-                model,               // request_model = model
+                model,               // request_model keeps normalized model for consistent rollup grouping
                 delta.input,
                 delta.output,
                 delta.cached_input,

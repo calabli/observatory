@@ -36,6 +36,7 @@ export interface SessionAuditRow {
   largeToolCalls: number;
   largeToolBytes: number;
   immortal: boolean;
+  canInspect?: boolean;
   models: ModelBurnRow[];
 }
 

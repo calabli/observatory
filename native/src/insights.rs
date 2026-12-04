@@ -17,7 +17,6 @@ use chrono::{Datelike, Local, TimeZone, Timelike};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
-use std::io::BufRead;
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize)]
@@ -241,7 +240,12 @@ pub fn query_insights_on_conn(
         "SELECT
             COALESCE(NULLIF(l.pricing_model, ''), l.model) AS pricing_key,
             l.provider_id AS provider_id,
-            COALESCE(SUM(CAST(l.cache_read_cost_usd AS REAL)), 0.0) AS cache_read_cost,
+            COALESCE(SUM(
+                CAST(l.cache_read_cost_usd AS REAL) * CASE
+                    WHEN CAST(l.cost_multiplier AS REAL) > 0 THEN CAST(l.cost_multiplier AS REAL)
+                    ELSE 1.0
+                END
+            ), 0.0) AS cache_read_cost,
             COALESCE(SUM(
                 l.cache_read_tokens * CASE
                     WHEN CAST(l.cost_multiplier AS REAL) > 0 THEN CAST(l.cost_multiplier AS REAL)
@@ -307,10 +311,20 @@ pub fn query_insights_on_conn(
         avg_context_tokens,
     };
 
+    // Anchor the daily average and unbounded trends to the later of `start_date` and the app's
+    // first usage date so unused days before the user started using a tool never dilute burn rate,
+    // and unbounded (`start_date == None`) queries never collapse to 24 hourly buckets.
+    let first_usage_ts = Database::first_usage_date_on_conn(conn, app_type, None, None)?
+        .as_deref()
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|dt| Local.from_local_datetime(&dt).earliest())
+        .map(|dt| dt.timestamp());
+
     // 2. Daily trends for token mix + forecast sparkline.
     let trends = Database::daily_trends_impl(
         conn,
-        start_date,
+        start_date.or(first_usage_ts),
         Some(effective_end),
         app_type,
         None,
@@ -336,14 +350,6 @@ pub fn query_insights_on_conn(
         .collect();
 
     // Forecast & period-over-period delta.
-    // Anchor the daily average to the later of `start_date` and the app's first usage date
-    // so unused days before the user started using a tool never dilute its burn rate.
-    let first_usage_ts = Database::first_usage_date_on_conn(conn, app_type, None, None)?
-        .as_deref()
-        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .and_then(|dt| Local.from_local_datetime(&dt).earliest())
-        .map(|dt| dt.timestamp());
     let (elapsed_days, previous_cost_usd) = if let Some(s) = start_date {
         let span = (effective_end - s).max(3600);
         let span_days = ((span + 86_399) / 86_400).max(1);
@@ -359,9 +365,11 @@ pub fn query_insights_on_conn(
             .map(|dt| dt.timestamp())
             .unwrap_or(s - span_days * 86_400);
         // Compare like with like: the current period runs from `s` to now, so only the same
-        // length of the previous period counts (a full previous window against a
-        // partly elapsed current one would always read as a drop early in the day).
-        let prev_end = prev_start.saturating_add(effective_end - s).min(s);
+        // length of the previous period counts (exclude `s` itself so boundary-second rows
+        // are not counted in both periods).
+        let prev_end = prev_start
+            .saturating_add(effective_end - s)
+            .min(s.saturating_sub(1));
         let prev = Database::usage_summary_impl(
             conn,
             Some(prev_start),
@@ -380,9 +388,11 @@ pub fn query_insights_on_conn(
             .min(effective_end);
         let active_span = (effective_end - effective_start).max(3600);
         ((active_span as f64 / 86_400.0).max(1.0), prev)
+    } else if let Some(first) = first_usage_ts {
+        let active_span = (effective_end - first.min(effective_end)).max(3600);
+        ((active_span as f64 / 86_400.0).max(1.0), 0.0)
     } else {
-        let days = (trends.len() as f64).max(1.0);
-        (days, 0.0)
+        (1.0, 0.0)
     };
     let daily_avg_usd = actual_cost_usd / elapsed_days;
     // Never project below actual spend when the selected calendar month has 31 days.
@@ -699,12 +709,9 @@ pub fn query_insights_on_conn(
         .into_iter()
         .map(
             |(project_dir, (cost_usd, requests, sess_count, total_tokens, apps))| {
-                let project_name = std::path::Path::new(&project_dir)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or(&project_dir)
-                    .to_string();
+                let project_name =
+                    crate::session_manager::providers::utils::path_basename(&project_dir)
+                        .unwrap_or_else(|| project_dir.clone());
                 ProjectCostRow {
                     project_dir,
                     project_name,
@@ -755,7 +762,7 @@ pub fn query_insights_on_conn(
                 Ok((cs, ce)) => Database::usage_summary_impl(
                     conn,
                     Some(cs.timestamp()),
-                    Some(ce.timestamp()),
+                    Some(ce.timestamp().saturating_sub(1)),
                     sub_app,
                     None,
                     None,
@@ -766,15 +773,35 @@ pub fn query_insights_on_conn(
                 .unwrap_or((0.0, 0)),
                 Err(_) => (0.0, 0),
             };
-        // Pro-rate subscription price to a 30-day window for USD ROI comparison when billing is monthly/yearly/custom.
+        // Anchor subscription ROI proration to this subscription's own app active span
+        // (not the outer query's `app_type` filter) so switching between "All Apps" and
+        // a single app reports consistent ROI for the same subscription.
+        let sub_first_ts = Database::first_usage_date_on_conn(conn, sub_app, None, None)
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .and_then(|dt| Local.from_local_datetime(&dt).earliest())
+            .map(|dt| dt.timestamp());
+        let sub_elapsed_days = match (start_date, sub_first_ts) {
+            (Some(s), Some(f)) => {
+                let eff = s.max(f).min(effective_end);
+                ((effective_end - eff).max(3600) as f64 / 86_400.0).max(1.0)
+            }
+            (Some(s), None) => ((effective_end - s).max(3600) as f64 / 86_400.0).max(1.0),
+            (None, Some(f)) => {
+                ((effective_end - f.min(effective_end)).max(3600) as f64 / 86_400.0).max(1.0)
+            }
+            (None, None) => elapsed_days.max(1.0),
+        };
         let period_days = match sub.billing.as_str() {
             "年" => 365.0,
             "期" => f64::from(sub.custom_interval_days.unwrap_or(30).max(1)),
             _ => 30.0,
         };
         let usd_roi_multiple = if sub.currency.eq_ignore_ascii_case("USD") && sub.price > 0.0 {
-            let range_days = elapsed_days.max(1.0);
-            let prorated_price = sub.price * (range_days / period_days);
+            let prorated_price = sub.price * (sub_elapsed_days / period_days);
             (prorated_price > 0.0001).then(|| range_api_cost_usd / prorated_price)
         } else {
             None
@@ -1038,9 +1065,9 @@ fn resolve_sessions_batch(
             cache.clear();
         }
         for (k, v) in &newly_resolved {
-            // Only cache resolved entries (or non-empty apps) so brand-new live sessions
-            // that haven't flushed a title yet can be picked up once available.
-            if v.title.is_some() || v.project_dir.is_some() {
+            // Only cache entries once a title is resolved so brand-new live sessions that
+            // flushed `cwd` before their first user prompt aren't permanently cached untitled.
+            if v.title.is_some() {
                 cache.insert(k.clone(), v.clone());
             }
         }
@@ -1069,6 +1096,9 @@ pub(crate) fn clean_title(raw: &str) -> Option<String> {
 
 pub(crate) fn safe_session_token(id: &str) -> bool {
     !id.is_empty()
+        && !id.contains("..")
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -1100,7 +1130,7 @@ fn lookup_claude_meta(session_id: &str) -> ResolvedSessionMeta {
     if !safe_session_token(session_id) {
         return meta;
     }
-    let projects_dir = crate::config::get_home_dir().join(".claude/projects");
+    let projects_dir = crate::config::get_claude_config_dir().join("projects");
     let Ok(entries) = std::fs::read_dir(projects_dir) else {
         return meta;
     };
@@ -1120,12 +1150,19 @@ fn lookup_claude_meta(session_id: &str) -> ResolvedSessionMeta {
         return meta;
     };
     let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
+    let mut raw_buf = Vec::with_capacity(4096);
     for _ in 0..80 {
-        line.clear();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        let Ok(Some(_)) = crate::codex_rollout_file::read_line_capped(
+            &mut reader,
+            &mut raw_buf,
+            crate::codex_rollout_file::MAX_LINE_BYTES,
+        ) else {
             break;
+        };
+        if raw_buf.is_empty() {
+            continue;
         }
+        let line = String::from_utf8_lossy(&raw_buf);
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -1155,31 +1192,71 @@ fn lookup_claude_meta(session_id: &str) -> ResolvedSessionMeta {
     meta
 }
 
+fn rollout_matches_session_id(path: &std::path::Path, session_id: &str) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = name
+        .strip_suffix(".zst")
+        .unwrap_or(name)
+        .strip_suffix(".jsonl")
+        .unwrap_or(name);
+    if stem == session_id {
+        return true;
+    }
+    // Codex rollout filenames end with `-<thread_id>` or `-<thread_id>_<rollout_id>`.
+    if stem
+        .strip_suffix(session_id)
+        .is_some_and(|prefix| prefix.ends_with('-') || prefix.ends_with('_'))
+    {
+        return true;
+    }
+    let needle = format!("-{session_id}_");
+    stem.contains(&needle)
+}
+
 pub(crate) fn find_codex_rollout(
     root: &std::path::Path,
     session_id: &str,
     depth: usize,
 ) -> Option<std::path::PathBuf> {
-    if depth > 5 {
+    if depth > 5 || !safe_session_token(session_id) {
         return None;
     }
     let entries = std::fs::read_dir(root).ok()?;
+    let mut compressed_fallback = None;
     for entry in entries.flatten() {
-        let path = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
         if ft.is_dir() {
             if let Some(found) = find_codex_rollout(&path, session_id, depth + 1) {
-                return Some(found);
+                if !crate::codex_rollout_file::is_compressed(&found) {
+                    return Some(found);
+                }
+                compressed_fallback.get_or_insert(found);
             }
         } else if ft.is_file()
             && crate::codex_rollout_file::is_rollout_file(&path)
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains(session_id))
+            && rollout_matches_session_id(&path, session_id)
         {
+            if !crate::codex_rollout_file::is_compressed(&path) {
+                return Some(path);
+            }
+            compressed_fallback.get_or_insert(path);
+        }
+    }
+    compressed_fallback
+}
+
+pub(crate) fn find_codex_rollout_any(session_id: &str) -> Option<std::path::PathBuf> {
+    let base = crate::codex_config::get_codex_config_dir();
+    for sub in ["sessions", "archived_sessions"] {
+        if let Some(path) = find_codex_rollout(&base.join(sub), session_id, 0) {
             return Some(path);
         }
     }
@@ -1195,19 +1272,25 @@ fn lookup_codex_meta(session_id: &str) -> ResolvedSessionMeta {
     if !safe_session_token(session_id) {
         return meta;
     }
-    let sessions_dir = crate::codex_config::get_codex_config_dir().join("sessions");
-    let Some(path) = find_codex_rollout(&sessions_dir, session_id, 0) else {
+    let Some(path) = find_codex_rollout_any(session_id) else {
         return meta;
     };
     let Ok(mut reader) = crate::codex_rollout_file::open_reader(&path) else {
         return meta;
     };
-    let mut line = String::new();
+    let mut raw_buf = Vec::with_capacity(4096);
     for _ in 0..60 {
-        line.clear();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        let Ok(Some(_)) = crate::codex_rollout_file::read_line_capped(
+            &mut reader,
+            &mut raw_buf,
+            crate::codex_rollout_file::MAX_LINE_BYTES,
+        ) else {
             break;
+        };
+        if raw_buf.is_empty() {
+            continue;
         }
+        let line = String::from_utf8_lossy(&raw_buf);
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -1371,7 +1454,7 @@ pub fn query_session_turns_on_conn(
         params.push(SqlValue::Integer(s));
     }
     if let Some(e) = end_date {
-        conds.push("l.created_at < ?".to_string());
+        conds.push("l.created_at <= ?".to_string());
         params.push(SqlValue::Integer(e));
     }
     if let Some(app) = app_type.filter(|a| !a.is_empty()) {
@@ -1389,6 +1472,28 @@ pub fn query_session_turns_on_conn(
         conds.push(dedup_sql);
     }
     let where_sql = format!("WHERE {}", conds.join(" AND "));
+    // Compute exact full-session totals without LIMIT so long (>500 turn) sessions
+    // match the Insights bubble chart and never under-report turns/tokens/cost.
+    let totals_sql = format!(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0.0),
+            COALESCE(SUM(({fresh_sql}) + l.output_tokens + l.cache_read_tokens + l.cache_creation_tokens), 0)
+         FROM proxy_request_logs l
+         {where_sql}"
+    );
+    let (total_turns, total_cost_usd, total_tokens): (u64, f64, u64) = {
+        let mut stmt = conn.prepare(&totals_sql)?;
+        stmt.query_row(params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?.max(0) as u64,
+                row.get::<_, f64>(1)?,
+                row.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })?
+    };
+    // Fetch the most recent 500 turns (then reverse to chronological order) so the
+    // waterfall's TurnMatcher matches the newest 80 tasks and recent context growth is visible.
     let sql = format!(
         "SELECT
             l.request_id,
@@ -1407,13 +1512,11 @@ pub fn query_session_turns_on_conn(
             CASE WHEN l.app_type = 'claude-desktop' THEN 'claude' ELSE l.app_type END AS app_norm
          FROM proxy_request_logs l
          {where_sql}
-         ORDER BY l.created_at ASC, l.rowid ASC
-         LIMIT 200"
+         ORDER BY l.created_at DESC, l.rowid DESC
+         LIMIT 500"
     );
     let mut turns = Vec::new();
     let mut detected_app = app_type.unwrap_or("").to_string();
-    let mut total_cost_usd = 0.0f64;
-    let mut total_tokens = 0u64;
     {
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(params.iter()))?;
@@ -1427,8 +1530,6 @@ pub fn query_session_turns_on_conn(
             if detected_app.is_empty() {
                 detected_app = app_norm;
             }
-            total_cost_usd += cost;
-            total_tokens += fresh_input + output_tokens + cache_read_tokens + cache_creation_tokens;
             turns.push(SessionTurnRow {
                 request_id: row.get(0)?,
                 created_at: row.get(1)?,
@@ -1449,6 +1550,7 @@ pub fn query_session_turns_on_conn(
             });
         }
     }
+    turns.reverse();
     let meta = lookup_session_meta(&detected_app, session_id);
     Ok(SessionTurnsDetail {
         session_id: session_id.to_string(),
@@ -1457,7 +1559,7 @@ pub fn query_session_turns_on_conn(
         project_dir: meta.project_dir,
         git_branch: meta.git_branch,
         resume_command: meta.resume_command,
-        total_turns: turns.len() as u64,
+        total_turns,
         total_cost_usd,
         total_tokens,
         turns,

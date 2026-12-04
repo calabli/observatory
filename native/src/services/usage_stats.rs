@@ -880,11 +880,41 @@ pub(crate) struct DedupKey<'a> {
     pub created_at: i64,
 }
 
+fn session_data_source_for_app(app_type: &str) -> Option<&'static str> {
+    match app_type {
+        "claude" | "claude-desktop" => Some("session_log"),
+        "codex" => Some("codex_session"),
+        "gemini" => Some("gemini_session"),
+        "opencode" => Some("opencode_session"),
+        "grokbuild" => Some("grok_session"),
+        "kimi" => Some("kimi_session"),
+        "agy" => Some("agy_session"),
+        "dsh" => Some("dsh_session"),
+        "zcode" => Some("zcode_session"),
+        "pi" => Some("pi_session"),
+        "mcode" => Some("mcode_session"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_pruned_session_request_id(
+    conn: &Connection,
+    data_source: &str,
+    request_id: &str,
+) -> Result<bool, AppError> {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM session_usage_dedup WHERE data_source = ?1 AND request_id = ?2)",
+    )
+    .and_then(|mut stmt| stmt.query_row(params![data_source, request_id], |row| row.get::<_, bool>(0)))
+    .map_err(|e| AppError::Database(format!("查询已剪枝去重表失败: {e}")))
+}
+
 /// The unified deduplication decision before a session log is written.
 ///
-/// The insert is skipped when one of these conditions hits: ① the `request_id` already exists;
-// ② there is a proxy log in the time window that matches the `key` (the fingerprint
-// deduplication).
+/// The insert is skipped when one of these conditions hits: ① the `request_id` already exists
+/// (either live in `proxy_request_logs` or archived as a tombstone in `session_usage_dedup` after
+/// rollup pruning); ② there is a proxy log in the time window that matches the `key` (the
+/// fingerprint deduplication).
 pub(crate) fn should_skip_session_insert(
     conn: &Connection,
     request_id: &str,
@@ -892,6 +922,11 @@ pub(crate) fn should_skip_session_insert(
 ) -> Result<bool, AppError> {
     if proxy_request_id_exists(conn, request_id)? {
         return Ok(true);
+    }
+    if let Some(ds) = session_data_source_for_app(key.app_type) {
+        if is_pruned_session_request_id(conn, ds, request_id)? {
+            return Ok(true);
+        }
     }
     has_matching_proxy_usage_log(conn, key)
 }
@@ -1719,7 +1754,26 @@ impl Database {
         }
 
         let duration = end_ts - start_ts;
-        if duration <= 24 * 60 * 60 {
+        let has_rollups_for_day = if duration <= 24 * 60 * 60 && reasoning_effort.is_none() {
+            match compute_rollup_date_bounds(Some(start_ts), Some(end_ts)) {
+                Ok(bounds) if !bounds.is_empty => {
+                    if let (Some(r_start), Some(r_end)) = (bounds.start, bounds.end) {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM usage_daily_rollups WHERE date >= ?1 AND date <= ?2)",
+                            params![r_start, r_end],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if duration <= 24 * 60 * 60 && !has_rollups_for_day {
             let bucket_seconds: i64 = 60 * 60;
             let mut bucket_count: i64 = if duration <= 0 {
                 1
@@ -3600,8 +3654,8 @@ impl Database {
             "INSERT INTO usage_daily_rollups (
                 date, app_type, provider_id, model, request_model, pricing_model,
                 request_count, success_count, input_tokens, output_tokens,
-                cache_read_tokens, cache_creation_tokens, input_token_semantics,
-                total_cost_usd, avg_latency_ms)
+                cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens,
+                input_token_semantics, total_cost_usd, avg_latency_ms)
             SELECT
                 date(l.created_at, 'unixepoch', 'localtime'),
                 l.app_type, l.provider_id, l.model,
@@ -3613,6 +3667,7 @@ impl Database {
                 COALESCE(SUM(l.output_tokens), 0),
                 COALESCE(SUM(l.cache_read_tokens), 0),
                 COALESCE(SUM(l.cache_creation_tokens), 0),
+                COALESCE(SUM(l.cache_creation_1h_tokens), 0),
                 {INPUT_TOKEN_SEMANTICS_FRESH},
                 CAST(COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) AS TEXT),
                 CAST(COALESCE(AVG(l.latency_ms), 0) AS INTEGER)
@@ -3628,6 +3683,7 @@ impl Database {
                 output_tokens = usage_daily_rollups.output_tokens + excluded.output_tokens,
                 cache_read_tokens = usage_daily_rollups.cache_read_tokens + excluded.cache_read_tokens,
                 cache_creation_tokens = usage_daily_rollups.cache_creation_tokens + excluded.cache_creation_tokens,
+                cache_creation_1h_tokens = usage_daily_rollups.cache_creation_1h_tokens + excluded.cache_creation_1h_tokens,
                 input_token_semantics = {INPUT_TOKEN_SEMANTICS_FRESH},
                 total_cost_usd = CAST(CAST(usage_daily_rollups.total_cost_usd AS REAL)
                     + CAST(excluded.total_cost_usd AS REAL) AS TEXT),
@@ -3641,6 +3697,20 @@ impl Database {
         );
         tx.execute(&rollup_sql, params![cutoff])
             .map_err(|e| AppError::Database(format!("剪枝汇总失败: {e}")))?;
+
+        // Record permanent tombstones in `session_usage_dedup` for every pruned session row so
+        // later rescans, archival moves, or resumed >30-day sessions never re-insert already
+        // rolled-up turns and double-count them in `usage_daily_rollups`.
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id)
+                 SELECT COALESCE(l.data_source, 'proxy'), l.request_id, l.request_id, 1
+                 FROM proxy_request_logs l
+                 WHERE {prune_set} AND COALESCE(l.data_source, 'proxy') <> 'proxy'"
+            ),
+            params![cutoff],
+        )
+        .map_err(|e| AppError::Database(format!("写入剪枝去重墓碑失败: {e}")))?;
 
         // Delete the whole pruning set: the visible rows were aggregated and the hidden rows (the
         // twins) are deleted but not aggregated -- their
@@ -8141,6 +8211,43 @@ mod tests {
             assert_eq!(speed.est_speed_output_tokens, 500);
             assert_eq!(speed.est_speed_duration_ms, 10000);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rollup_and_prune_tombstones_pruned_sessions_to_prevent_reimport() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let old_ts = local_ts(2026, 1, 10, 12, 0, 0);
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    cache_creation_1h_tokens, total_cost_usd, latency_ms, status_code, created_at, data_source
+                 ) VALUES (
+                    'session-old-1', 'anthropic', 'claude', 'claude-sonnet-4-6',
+                    1000, 200, 500, 300, 300, '0.025', 0, 200, ?1, 'session_log'
+                 )",
+                params![old_ts],
+            )?;
+        }
+
+        let pruned = db.rollup_and_prune(30)?;
+        assert_eq!(pruned, 1);
+
+        let conn = lock_conn!(db.conn);
+        assert!(is_pruned_session_request_id(
+            &conn,
+            "session_log",
+            "session-old-1"
+        )?);
+        let cache_1h: i64 = conn.query_row(
+            "SELECT cache_creation_1h_tokens FROM usage_daily_rollups WHERE app_type = 'claude'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(cache_1h, 300);
         Ok(())
     }
 }

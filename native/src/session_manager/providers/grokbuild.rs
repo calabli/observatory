@@ -124,30 +124,84 @@ pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
     Ok(messages)
 }
 
+const MAX_SUMMARY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_WALK_DEPTH: usize = 16;
+
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
-    if !path.starts_with(root) {
+    if !is_safe_session_id(session_id) {
+        return Err(format!("Invalid Grok Build session ID: {session_id}"));
+    }
+    let canonical_root = root.canonicalize().map_err(|e| {
+        format!(
+            "Failed to resolve Grok Build session root {}: {e}",
+            root.display()
+        )
+    })?;
+    let path_meta = std::fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "Failed to inspect Grok Build session source {}: {e}",
+            path.display()
+        )
+    })?;
+    if !path_meta.file_type().is_file() {
+        return Err(format!(
+            "Grok Build session source is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let canonical_path = path.canonicalize().map_err(|e| {
+        format!(
+            "Failed to resolve Grok Build session source {}: {e}",
+            path.display()
+        )
+    })?;
+    if !canonical_path.starts_with(&canonical_root) {
         return Err(format!(
             "Grok Build session source is outside the session root: {}",
             path.display()
         ));
     }
-    if path.file_name().and_then(|name| name.to_str()) != Some("summary.json") {
+    if canonical_path.file_name().and_then(|name| name.to_str()) != Some("summary.json") {
         return Err(format!(
             "Unexpected Grok Build session source: {}",
             path.display()
         ));
     }
-    let summary = read_summary(path)?;
+    let summary = read_summary(&canonical_path)?;
     if summary.info.id != session_id {
         return Err(format!(
             "Grok Build session ID mismatch: expected {session_id}, found {}",
             summary.info.id
         ));
     }
-    let session_dir = path
+    if let Some(raw_parent) = path.parent() {
+        let parent_meta = std::fs::symlink_metadata(raw_parent).map_err(|e| {
+            format!(
+                "Failed to inspect Grok Build session directory {}: {e}",
+                raw_parent.display()
+            )
+        })?;
+        if !parent_meta.file_type().is_dir() {
+            return Err(format!(
+                "Refusing to delete symlinked Grok Build session directory: {}",
+                raw_parent.display()
+            ));
+        }
+    }
+    let session_dir = canonical_path
         .parent()
         .ok_or_else(|| format!("Invalid Grok Build session path: {}", path.display()))?;
-    if session_dir == root || !session_dir.starts_with(root) {
+    if session_dir == canonical_root || !session_dir.starts_with(&canonical_root) {
         return Err(format!(
             "Refusing to delete Grok Build session directory outside its root: {}",
             session_dir.display()
@@ -156,6 +210,18 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
     if session_dir.file_name().and_then(|name| name.to_str()) != Some(session_id) {
         return Err(format!(
             "Grok Build session directory does not match session ID: {}",
+            session_dir.display()
+        ));
+    }
+    let dir_meta = std::fs::symlink_metadata(session_dir).map_err(|e| {
+        format!(
+            "Failed to inspect Grok Build session directory {}: {e}",
+            session_dir.display()
+        )
+    })?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "Refusing to delete non-directory Grok Build session path: {}",
             session_dir.display()
         ));
     }
@@ -169,20 +235,42 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
 }
 
 fn collect_summary_files(root: &Path, files: &mut Vec<PathBuf>) {
+    collect_summary_files_bounded(root, files, 0);
+}
+
+fn collect_summary_files_bounded(root: &Path, files: &mut Vec<PathBuf>, depth: usize) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            collect_summary_files(&path, files);
-        } else if path.file_name().and_then(|name| name.to_str()) == Some("summary.json") {
+        if file_type.is_dir() {
+            collect_summary_files_bounded(&path, files, depth + 1);
+        } else if file_type.is_file()
+            && path.file_name().and_then(|name| name.to_str()) == Some("summary.json")
+        {
             files.push(path);
         }
     }
 }
 
 fn read_summary(path: &Path) -> Result<GrokSessionSummary, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to inspect Grok Build session summary: {e}"))?;
+    if meta.len() > MAX_SUMMARY_BYTES {
+        return Err(format!(
+            "Grok Build session summary exceeds {MAX_SUMMARY_BYTES}-byte limit"
+        ));
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read Grok Build session summary: {e}"))?;
     serde_json::from_str(&text)
@@ -224,7 +312,8 @@ fn parse_summary(path: &Path) -> Option<SessionMeta> {
         created_at,
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
-        resume_command: Some(format!("grok --resume {session_id}")),
+        resume_command: is_safe_session_id(&session_id)
+            .then(|| format!("grok --resume {session_id}")),
     })
 }
 
@@ -365,5 +454,38 @@ mod tests {
         assert_eq!(result(4), (String::new(), ToolStatus::Unknown));
         assert_eq!(messages[4].role, "tool");
         assert_eq!(messages[5].turn_id.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn grokbuild_rejects_unsafe_session_ids_and_symlink_escapes() {
+        assert!(!is_safe_session_id(""));
+        assert!(!is_safe_session_id("-r"));
+        assert!(!is_safe_session_id("abc;rm -rf /"));
+        assert!(!is_safe_session_id("../escape"));
+        assert!(is_safe_session_id("sess_123-abc.1"));
+
+        #[cfg(unix)]
+        {
+            let temp = tempdir().expect("tempdir");
+            let root = temp.path().join("sessions");
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(&root).expect("create root");
+            std::fs::create_dir_all(&outside).expect("create outside");
+            std::fs::write(
+                outside.join("summary.json"),
+                r#"{"info":{"id":"sess_123"}}"#,
+            )
+            .expect("write outside summary");
+            let link_dir = root.join("linked_session");
+            std::os::unix::fs::symlink(&outside, &link_dir).expect("create symlink");
+
+            let err = delete_session(&root, &link_dir.join("summary.json"), "sess_123")
+                .expect_err("symlinked outside dir must be rejected");
+            assert!(
+                err.contains("outside the session root") || err.contains("symlink"),
+                "unexpected error: {err}"
+            );
+            assert!(outside.join("summary.json").exists());
+        }
     }
 }

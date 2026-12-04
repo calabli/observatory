@@ -278,11 +278,42 @@ export function PricingManager({
   });
 
   const remove = useMutation({
-    mutationFn: (target: { modelId: string; providerId?: string }) =>
-      usageCall("pricing_delete", {
+    mutationFn: async (target: { modelId: string; providerId?: string }) => {
+      await usageCall("pricing_delete", {
         modelId: target.modelId,
         providerId: target.providerId || undefined,
-      }),
+      });
+      if (!target.providerId && config.data) {
+        const deletedId = target.modelId.trim().toLowerCase();
+        const prev = config.data.config;
+        const catalogEntries = remote.data ? flattenModels(remote.data) : [];
+        const matchingKeys = new Set(
+          catalogEntries
+            .filter((e) => e.normalizedId.toLowerCase() === deletedId)
+            .map((e) => e.key),
+        );
+        const nextSelected = prev.selectedModelKeys.filter((key) => {
+          if (matchingKeys.has(key)) return false;
+          const suffix = key.includes("/")
+            ? key.slice(key.indexOf("/") + 1)
+            : key;
+          return suffix.toLowerCase() !== deletedId;
+        });
+        const nextExcluded = [
+          ...new Set([...prev.excludedCommonModelKeys, ...matchingKeys]),
+        ];
+        if (
+          nextSelected.length !== prev.selectedModelKeys.length ||
+          nextExcluded.length !== prev.excludedCommonModelKeys.length
+        ) {
+          await usageApi.saveModelsDevSyncConfig({
+            ...prev,
+            selectedModelKeys: nextSelected,
+            excludedCommonModelKeys: nextExcluded,
+          });
+        }
+      }
+    },
     onSuccess: changed,
   });
 

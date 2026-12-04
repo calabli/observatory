@@ -421,10 +421,7 @@ export function MarketsWorkspace() {
         skipSparkline: false,
       }),
     enabled: indexItems.length > 0,
-    refetchInterval: () =>
-      refreshSec > 0 && document.visibilityState === "visible"
-        ? refreshSec * 1000
-        : false,
+    refetchInterval: refreshSec > 0 ? refreshSec * 1000 : false,
     placeholderData: (prev) => prev,
     retry: false,
   });
@@ -441,14 +438,12 @@ export function MarketsWorkspace() {
         skipSparkline: viewMode === "heatmap",
       }),
     enabled: activePoolItems.length > 0,
-    refetchInterval: () => {
-      if (refreshSec <= 0 || document.visibilityState !== "visible") {
-        return false;
-      }
-      const effectiveSec =
-        activePoolItems.length > 100 ? Math.max(refreshSec, 15) : refreshSec;
-      return effectiveSec * 1000;
-    },
+    refetchInterval:
+      refreshSec > 0
+        ? (activePoolItems.length > 100
+            ? Math.max(refreshSec, 15)
+            : refreshSec) * 1000
+        : false,
     placeholderData: (prev) => prev,
     retry: false,
   });
@@ -501,6 +496,17 @@ export function MarketsWorkspace() {
         items: activePoolItems,
         quotes: quotesQuery.data,
       });
+    } else if (quotesQuery.isError) {
+      setShown((prev) =>
+        prev && prev.baseKey === poolBaseKey
+          ? prev
+          : {
+              key: viewKey,
+              baseKey: poolBaseKey,
+              items: activePoolItems,
+              quotes: [],
+            },
+      );
     } else if (viewMode === "heatmap") {
       // List quotes already contain everything the heatmap needs: reuse them immediately
       // without dimming or locking the heatmap while a background refresh runs.
@@ -513,6 +519,7 @@ export function MarketsWorkspace() {
   }, [
     config,
     quotesQuery.data,
+    quotesQuery.isError,
     quotesQuery.isPlaceholderData,
     poolBaseKey,
     viewKey,
@@ -554,10 +561,8 @@ export function MarketsWorkspace() {
         range: chartRange,
       }),
     enabled: !!activeSymbol,
-    refetchInterval: () =>
-      chartRange === "1d" &&
-      refreshSec > 0 &&
-      document.visibilityState === "visible"
+    refetchInterval:
+      chartRange === "1d" && refreshSec > 0
         ? Math.max(refreshSec, 15) * 1000
         : false,
     placeholderData: (prev) => prev,
@@ -638,15 +643,39 @@ export function MarketsWorkspace() {
     chartRange,
   ]);
 
-  // Progressive SQLite-cached ATH/ATL hydration for the visible pool + active symbol.
+  // Progressive SQLite-cached ATH/ATL hydration for the visible pool (decoupled
+  // from activeSymbol so clicking a stock never restarts a 500-symbol sweep).
   const extremesTargetKey = useMemo(() => {
     const syms: string[] = [];
-    if (activeSymbol) syms.push(activeSymbol.trim().toUpperCase());
     for (const w of activePoolItems) {
       syms.push(w.symbol.trim().toUpperCase());
     }
     return Array.from(new Set(syms.filter(Boolean))).join(",");
-  }, [activeSymbol, activePoolItems]);
+  }, [activePoolItems]);
+
+  // Eagerly hydrate the currently selected symbol alone if not cached yet.
+  const normalizedActiveSym = activeSymbol.trim().toUpperCase();
+  const activeExtremesLoaded = Boolean(
+    normalizedActiveSym && extremesMap[normalizedActiveSym],
+  );
+  useEffect(() => {
+    if (!normalizedActiveSym || activeExtremesLoaded) return;
+    let cancelled = false;
+    void usageCall<ExtremesBatchResponse>("markets_extremes", {
+      symbols: [normalizedActiveSym],
+      batchLimit: 1,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.items && Object.keys(res.items).length > 0) {
+          setExtremesMap((prev) => ({ ...prev, ...res.items }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [normalizedActiveSym, activeExtremesLoaded]);
 
   useEffect(() => {
     const symbols = extremesTargetKey

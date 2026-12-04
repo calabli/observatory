@@ -264,10 +264,12 @@ impl Database {
                                 .filter_map(|m| {
                                     m.get("modelId")
                                         .and_then(|v| v.as_str())
-                                        .map(str::to_string)
+                                        .map(|s| s.trim().to_ascii_lowercase())
                                 })
                                 .collect();
-                            models.retain(|model| !owned.contains(&model.model_id));
+                            models.retain(|model| {
+                                !owned.contains(&model.model_id.trim().to_ascii_lowercase())
+                            });
                         }
                     }
                     crate::services::model_pricing::update_model_pricing_batch(self, models)

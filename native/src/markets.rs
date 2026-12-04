@@ -649,13 +649,22 @@ fn to_tencent_code(symbol: &str) -> Option<String> {
         return Some("hkHSTECH".into());
     }
     if let Some(code) = upper.strip_suffix(".SS") {
-        return Some(format!("sh{code}"));
+        if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("sh{code}"));
+        }
+        return None;
     }
     if let Some(code) = upper.strip_suffix(".SZ") {
-        return Some(format!("sz{code}"));
+        if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("sz{code}"));
+        }
+        return None;
     }
     if let Some(code) = upper.strip_suffix(".BJ") {
-        return Some(format!("bj{code}"));
+        if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("bj{code}"));
+        }
+        return None;
     }
     if let Some(code) = upper.strip_suffix(".HK") {
         if code.chars().all(|c| c.is_ascii_digit()) && !code.is_empty() {
@@ -699,10 +708,16 @@ fn to_twse_channel(symbol: &str) -> Option<String> {
         return Some("tse_t00.tw".into());
     }
     if let Some(code) = upper.strip_suffix(".TW") {
-        return Some(format!("tse_{code}.tw"));
+        if !code.is_empty() && code.len() <= 16 && code.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Some(format!("tse_{code}.tw"));
+        }
+        return None;
     }
     if let Some(code) = upper.strip_suffix(".TWO") {
-        return Some(format!("otc_{code}.tw"));
+        if !code.is_empty() && code.len() <= 16 && code.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Some(format!("otc_{code}.tw"));
+        }
+        return None;
     }
     None
 }
@@ -711,11 +726,58 @@ fn downsample_points(points: Vec<ChartPoint>, max_len: usize) -> Vec<ChartPoint>
     if points.len() <= max_len || max_len < 2 {
         return points;
     }
-    let last = points.len() - 1;
+    // Preserve true OHLCV highs, lows, and summed volumes across each downsampled bucket
+    // instead of dropping intermediate candles by nearest-index sampling.
+    let n = points.len();
     let mut out = Vec::with_capacity(max_len);
     for i in 0..max_len {
-        let idx = (i * last) / (max_len - 1);
-        out.push(points[idx].clone());
+        let start = (i * n) / max_len;
+        let end = (((i + 1) * n) / max_len).max(start + 1).min(n);
+        let slice = &points[start..end];
+        let first = &slice[0];
+        let last = &slice[slice.len() - 1];
+        let has_ohlc = slice
+            .iter()
+            .any(|p| p.open.is_some() || p.high.is_some() || p.low.is_some());
+        let open = if has_ohlc {
+            Some(first.open.unwrap_or(first.price))
+        } else {
+            None
+        };
+        let mut high = f64::NEG_INFINITY;
+        let mut low = f64::INFINITY;
+        let mut vol_sum = 0u64;
+        let mut has_vol = false;
+        for p in slice {
+            let h = p.high.unwrap_or(p.price);
+            let l = p.low.unwrap_or(p.price);
+            if h > high {
+                high = h;
+            }
+            if l < low {
+                low = l;
+            }
+            if let Some(v) = p.volume {
+                has_vol = true;
+                vol_sum = vol_sum.saturating_add(v);
+            }
+        }
+        out.push(ChartPoint {
+            ts: last.ts,
+            price: last.price,
+            open,
+            high: if has_ohlc && high.is_finite() {
+                Some(high)
+            } else {
+                None
+            },
+            low: if has_ohlc && low.is_finite() {
+                Some(low)
+            } else {
+                None
+            },
+            volume: has_vol.then_some(vol_sum),
+        });
     }
     out
 }
@@ -731,6 +793,48 @@ fn parse_f64_opt(s: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 // 1. Tencent UTF-8 real-time + 1m intraday fetcher (A-shares & HK, ~1-3s lag)
 // ---------------------------------------------------------------------------
+
+/// US Eastern UTC offset in hours, respecting US DST (2nd Sunday of March -> 1st Sunday of November).
+fn us_eastern_offset_hours(date: NaiveDate) -> i32 {
+    use chrono::Datelike;
+    let year = date.year();
+    let nth_sunday = |month: u32, nth: u32| -> Option<NaiveDate> {
+        let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+        let days_to_sun = (7 - first.weekday().num_days_from_sunday()) % 7;
+        first.checked_add_days(chrono::Days::new(u64::from(days_to_sun + (nth - 1) * 7)))
+    };
+    if let (Some(dst_start), Some(dst_end)) = (nth_sunday(3, 2), nth_sunday(11, 1)) {
+        if date >= dst_start && date < dst_end {
+            return -4;
+        }
+    }
+    -5
+}
+
+fn parse_tencent_timestamp_for_market(raw: &str, market: &str) -> Option<i64> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 14 {
+        return None;
+    }
+    let y: i32 = digits[0..4].parse().ok()?;
+    let mo: u32 = digits[4..6].parse().ok()?;
+    let d: u32 = digits[6..8].parse().ok()?;
+    let h: u32 = digits[8..10].parse().ok()?;
+    let mi: u32 = digits[10..12].parse().ok()?;
+    let s: u32 = digits[12..14].parse().ok()?;
+    let date = NaiveDate::from_ymd_opt(y, mo, d)?;
+    let naive = date.and_hms_opt(h, mi, s)?;
+    let offset_hours = if market == "US" {
+        us_eastern_offset_hours(date)
+    } else {
+        8
+    };
+    let offset = chrono::FixedOffset::east_opt(offset_hours * 3600)?;
+    offset
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.timestamp())
+}
 
 fn parse_tencent_timestamp_with_offset(raw: &str, offset_hours: i32) -> Option<i64> {
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -751,6 +855,7 @@ fn parse_tencent_timestamp_with_offset(raw: &str, offset_hours: i32) -> Option<i
         .map(|dt| dt.timestamp())
 }
 
+#[allow(dead_code)]
 fn parse_tencent_timestamp(raw: &str) -> Option<i64> {
     parse_tencent_timestamp_with_offset(raw, 8)
 }
@@ -843,8 +948,7 @@ fn parse_tencent_batch_line(
             v.max(0.0) as u64
         }
     });
-    let tz_offset = if market == "US" { -5 } else { 8 };
-    let quote_time = parse_tencent_timestamp_with_offset(get_ascii(30), tz_offset);
+    let quote_time = parse_tencent_timestamp_for_market(get_ascii(30), &market);
     let change = parse_f64_opt(get_ascii(31)).or_else(|| prev_close.map(|pc| price - pc));
     let change_percent = parse_f64_opt(get_ascii(32)).or_else(|| match (change, prev_close) {
         (Some(c), Some(pc)) if pc > 0.0 => Some((c / pc) * 100.0),
@@ -1002,8 +1106,12 @@ async fn fetch_tencent_batch(items: &[WatchItem]) -> HashMap<String, StockQuote>
     out
 }
 
-fn parse_tencent_minute_points(date_str: &str, arr: &[Value]) -> Vec<ChartPoint> {
-    let base_date = if date_str.len() == 8 {
+fn parse_tencent_minute_points_for_market(
+    date_str: &str,
+    arr: &[Value],
+    market: &str,
+) -> Vec<ChartPoint> {
+    let base_date = if date_str.is_ascii() && date_str.len() == 8 {
         let y = date_str[0..4].parse::<i32>().ok();
         let m = date_str[4..6].parse::<u32>().ok();
         let d = date_str[6..8].parse::<u32>().ok();
@@ -1015,7 +1123,14 @@ fn parse_tencent_minute_points(date_str: &str, arr: &[Value]) -> Vec<ChartPoint>
         None
     }
     .unwrap_or_else(|| Local::now().date_naive());
-    let offset = chrono::FixedOffset::east_opt(8 * 3600);
+    let offset_hours = if market == "US" {
+        us_eastern_offset_hours(base_date)
+    } else {
+        8
+    };
+    let offset = chrono::FixedOffset::east_opt(offset_hours * 3600);
+    // Tencent reports A-share (CN) minute cumulative volumes in lots (1 lot = 100 shares).
+    let vol_multiplier: u64 = if market == "CN" { 100 } else { 1 };
 
     let mut pts = Vec::with_capacity(arr.len());
     let mut prev_cum_vol: Option<u64> = None;
@@ -1026,19 +1141,7 @@ fn parse_tencent_minute_points(date_str: &str, arr: &[Value]) -> Vec<ChartPoint>
         let Some(price) = parts.next().and_then(parse_f64_opt) else {
             continue;
         };
-        let cum_vol = parts
-            .next()
-            .and_then(parse_f64_opt)
-            .map(|v| v.max(0.0) as u64);
-        let delta_vol = match (cum_vol, prev_cum_vol) {
-            (Some(cur), Some(prev)) => Some(cur.saturating_sub(prev)),
-            (Some(cur), None) => Some(cur),
-            _ => None,
-        };
-        if cum_vol.is_some() {
-            prev_cum_vol = cum_vol;
-        }
-        if hhmm.len() != 4 || price <= 0.0 {
+        if !hhmm.is_ascii() || hhmm.len() != 4 || price <= 0.0 {
             continue;
         }
         let Ok(h) = hhmm[0..2].parse::<u32>() else {
@@ -1050,6 +1153,18 @@ fn parse_tencent_minute_points(date_str: &str, arr: &[Value]) -> Vec<ChartPoint>
         let Some(t) = NaiveTime::from_hms_opt(h, m, 0) else {
             continue;
         };
+        let cum_vol = parts
+            .next()
+            .and_then(parse_f64_opt)
+            .map(|v| (v.max(0.0) as u64).saturating_mul(vol_multiplier));
+        let delta_vol = match (cum_vol, prev_cum_vol) {
+            (Some(cur), Some(prev)) => Some(cur.saturating_sub(prev)),
+            (Some(cur), None) => Some(cur),
+            _ => None,
+        };
+        if cum_vol.is_some() {
+            prev_cum_vol = cum_vol;
+        }
         let dt = base_date.and_time(t);
         let ts = offset
             .and_then(|o| o.from_local_datetime(&dt).single())
@@ -1065,6 +1180,11 @@ fn parse_tencent_minute_points(date_str: &str, arr: &[Value]) -> Vec<ChartPoint>
         });
     }
     pts
+}
+
+#[cfg(test)]
+fn parse_tencent_minute_points(date_str: &str, arr: &[Value]) -> Vec<ChartPoint> {
+    parse_tencent_minute_points_for_market(date_str, arr, "CN")
 }
 
 fn parse_tencent_market_state(qt_obj: &Value, market: &str) -> String {
@@ -1128,7 +1248,7 @@ async fn fetch_tencent_quote(
             v.max(0.0) as u64
         }
     });
-    let quote_time = parse_tencent_timestamp(get_str(30));
+    let quote_time = parse_tencent_timestamp_for_market(get_str(30), &market);
     let change = parse_f64_opt(get_str(31)).or(match (price, prev_close) {
         (Some(p), Some(pc)) => Some(p - pc),
         _ => None,
@@ -1147,7 +1267,7 @@ async fn fetch_tencent_quote(
     let date_str = entry["data"]["date"].as_str().unwrap_or("");
     let raw_pts = entry["data"]["data"]
         .as_array()
-        .map(|a| parse_tencent_minute_points(date_str, a))
+        .map(|a| parse_tencent_minute_points_for_market(date_str, a, &market))
         .unwrap_or_default();
     let sparkline = downsample_points(raw_pts, max_points);
 
@@ -1471,10 +1591,9 @@ async fn fetch_twse_batch_chunk(channels: &[(String, String)]) -> HashMap<String
             .map(str::to_string);
         let exchange = if ex == "otc" { "TPEx" } else { "TWSE" }.to_string();
 
-        let turnover = match (price, volume) {
-            (Some(p), Some(v)) if p > 0.0 && v > 0 => Some(p * v as f64),
-            _ => None,
-        };
+        // TWSE MIS does not report exact cumulative turnover; leave `None` so the frontend
+        // clearly marks estimated turnover (`≈`) rather than treating `price * volume` as exact.
+        let turnover = None;
         out.insert(
             sym,
             TwseSnapshot {
@@ -1553,9 +1672,19 @@ async fn fetch_yahoo_chart_raw(
     range: &str,
     include_pre_post: bool,
 ) -> Result<(Value, Vec<ChartPoint>), String> {
+    let trimmed = symbol.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'^' | b'=' | b'_'))
+    {
+        return Err("无效的 Yahoo 标的代码".into());
+    }
     let (r, interval) = yahoo_interval_for_range(range);
     // Path segment, not a form value: a space must be %20, not `+`.
-    let encoded = url::form_urlencoded::byte_serialize(symbol.as_bytes())
+    let encoded = url::form_urlencoded::byte_serialize(trimmed.as_bytes())
         .collect::<String>()
         .replace('+', "%20");
     let url = format!(
@@ -1646,21 +1775,39 @@ async fn fetch_yahoo_quote(
         });
 
     let state = yahoo_market_state_label(&meta);
-    let (extended_price, extended_change_percent, extended_label) = if let Some(pre) = meta
-        ["preMarketPrice"]
+    let raw_state = meta["marketState"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let pre_price = meta["preMarketPrice"]
         .as_f64()
-        .filter(|v| v.is_finite() && *v > 0.0)
-    {
-        let pct = price.filter(|p| *p > 0.0).map(|p| ((pre - p) / p) * 100.0);
-        (Some(pre), pct, Some("盘前".to_string()))
-    } else if let Some(post) = meta["postMarketPrice"]
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let post_price = meta["postMarketPrice"]
         .as_f64()
-        .filter(|v| v.is_finite() && *v > 0.0)
-    {
-        let pct = price.filter(|p| *p > 0.0).map(|p| ((post - p) / p) * 100.0);
-        (Some(post), pct, Some("盘后".to_string()))
-    } else {
-        (None, None, None)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let pre_time = meta["preMarketTime"].as_i64().unwrap_or(0);
+    let post_time = meta["postMarketTime"].as_i64().unwrap_or(0);
+    let prefer_post = matches!(raw_state.as_str(), "POST" | "POSTPOST" | "CLOSED")
+        || (raw_state != "PRE" && raw_state != "PREPRE" && post_time >= pre_time);
+    let (extended_price, extended_change_percent, extended_label) = match (pre_price, post_price) {
+        (Some(pre), Some(post)) => {
+            if prefer_post {
+                let pct = price.filter(|p| *p > 0.0).map(|p| ((post - p) / p) * 100.0);
+                (Some(post), pct, Some("盘后".to_string()))
+            } else {
+                let pct = price.filter(|p| *p > 0.0).map(|p| ((pre - p) / p) * 100.0);
+                (Some(pre), pct, Some("盘前".to_string()))
+            }
+        }
+        (Some(pre), None) => {
+            let pct = price.filter(|p| *p > 0.0).map(|p| ((pre - p) / p) * 100.0);
+            (Some(pre), pct, Some("盘前".to_string()))
+        }
+        (None, Some(post)) => {
+            let pct = price.filter(|p| *p > 0.0).map(|p| ((post - p) / p) * 100.0);
+            (Some(post), pct, Some("盘后".to_string()))
+        }
+        (None, None) => (None, None, None),
     };
 
     let name = if !fallback_name.is_empty() {
@@ -2944,7 +3091,7 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
             };
             if range == "max" {
                 if let Some(ext) = compute_extremes_from_points(&points, wk52_hi, wk52_lo) {
-                    upsert_extremes_memory(sym, ext);
+                    upsert_extremes_memory(sym, merge_crypto_meta_extremes(sym, ext));
                 }
             }
             let prev_close = points.first().and_then(|p| p.open.or(Some(p.price)));
@@ -2960,55 +3107,57 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
                 fifty_two_week_low: wk52_lo,
             });
         }
-        if let Ok((meta, points)) = fetch_yahoo_chart_raw(sym, range, false).await {
-            let fifty_two_week_high = meta["fiftyTwoWeekHigh"]
-                .as_f64()
-                .filter(|v| v.is_finite() && *v > 0.0);
-            let fifty_two_week_low = meta["fiftyTwoWeekLow"]
-                .as_f64()
-                .filter(|v| v.is_finite() && *v > 0.0);
-            if range == "max" {
-                if let Some(ext) =
-                    compute_extremes_from_points(&points, fifty_two_week_high, fifty_two_week_low)
-                {
-                    upsert_extremes_memory(sym, ext);
-                }
-            }
+        // Try CoinGecko BEFORE Yahoo bare `{BASE}-USD` so tickers like HYPE-USD / MNT-USD /
+        // UNI-USD / TON-USD / ARB-USD never silently resolve to colliding unrelated coins on Yahoo.
+        if let Ok(cg_points) = fetch_coingecko_chart(sym, range).await {
+            let prev_close = cg_points.first().map(|p| p.price);
             return Ok(StockChartDetail {
                 symbol: sym.to_string(),
                 range: range.to_string(),
-                currency: meta["currency"].as_str().unwrap_or("USD").to_string(),
-                prev_close: meta["chartPreviousClose"]
-                    .as_f64()
-                    .or_else(|| meta["previousClose"].as_f64())
-                    .filter(|v| v.is_finite() && *v > 0.0),
-                source: "Yahoo Finance".into(),
-                points: downsample_points(points, 420),
-                coverage_limit_days: None,
-                fifty_two_week_high,
-                fifty_two_week_low,
+                currency: "USD".into(),
+                prev_close,
+                source: "CoinGecko".into(),
+                points: downsample_points(cg_points, 420),
+                coverage_limit_days: matches!(range, "2y" | "5y" | "max").then_some(365),
+                fifty_two_week_high: None,
+                fifty_two_week_low: None,
             });
         }
-        let cg_points = fetch_coingecko_chart(sym, range)
+        let (meta, points) = fetch_yahoo_chart_raw(sym, range, false)
             .await
             .map_err(AppError::Message)?;
-        let prev_close = cg_points.first().map(|p| p.price);
+        let fifty_two_week_high = meta["fiftyTwoWeekHigh"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let fifty_two_week_low = meta["fiftyTwoWeekLow"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if range == "max" {
+            if let Some(ext) =
+                compute_extremes_from_points(&points, fifty_two_week_high, fifty_two_week_low)
+            {
+                upsert_extremes_memory(sym, merge_crypto_meta_extremes(sym, ext));
+            }
+        }
         return Ok(StockChartDetail {
             symbol: sym.to_string(),
             range: range.to_string(),
-            currency: "USD".into(),
-            prev_close,
-            source: "CoinGecko".into(),
-            points: downsample_points(cg_points, 420),
-            coverage_limit_days: matches!(range, "2y" | "5y" | "max").then_some(365),
-            fifty_two_week_high: None,
-            fifty_two_week_low: None,
+            currency: meta["currency"].as_str().unwrap_or("USD").to_string(),
+            prev_close: meta["chartPreviousClose"]
+                .as_f64()
+                .or_else(|| meta["previousClose"].as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0),
+            source: "Yahoo Finance".into(),
+            points: downsample_points(points, 420),
+            coverage_limit_days: None,
+            fifty_two_week_high,
+            fifty_two_week_low,
         });
     }
 
     if range == "1d" && matches!(market, "CN" | "HK") && tencent_available(TencentService::Minute) {
         if let Some(code) = to_tencent_code(sym) {
-            let fetched = fetch_tencent_quote(sym, "", &code, 260).await;
+            let fetched = fetch_tencent_quote(sym, "", &code, 360).await;
             match &fetched {
                 Ok(_) => tencent_report(TencentService::Minute, true),
                 Err(e) if e.contains("无报价数据") => {}
@@ -3071,10 +3220,12 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
 // All-Time High / All-Time Low (ATH / ATL) persistent cache + paced hydration
 // ---------------------------------------------------------------------------
 
+const EXTREMES_MAX_CACHE_ENTRIES: usize = 2000;
 static EXTREMES_MEM_CACHE: OnceLock<std::sync::Mutex<Option<HashMap<String, PriceExtremes>>>> =
     OnceLock::new();
 static EXTREMES_FAIL_CACHE: OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
     OnceLock::new();
+static EXTREMES_SAVE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 
 fn extremes_mem() -> &'static std::sync::Mutex<Option<HashMap<String, PriceExtremes>>> {
     EXTREMES_MEM_CACHE.get_or_init(|| std::sync::Mutex::new(None))
@@ -3084,10 +3235,56 @@ fn extremes_fail() -> &'static std::sync::Mutex<HashMap<String, std::time::Insta
     EXTREMES_FAIL_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+fn extremes_save_lock() -> &'static std::sync::Mutex<()> {
+    EXTREMES_SAVE_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn merge_extremes_pair(
+    existing: Option<&PriceExtremes>,
+    mut incoming: PriceExtremes,
+) -> PriceExtremes {
+    if let Some(prev) = existing {
+        if prev.ath > incoming.ath {
+            incoming.ath = prev.ath;
+            incoming.ath_ts = prev.ath_ts;
+        }
+        if prev.atl > 0.0 && prev.atl < incoming.atl {
+            incoming.atl = prev.atl;
+            incoming.atl_ts = prev.atl_ts;
+        }
+    }
+    incoming
+}
+
+fn merge_crypto_meta_extremes(symbol: &str, mut ext: PriceExtremes) -> PriceExtremes {
+    if let Some(base) = crypto_base_asset(symbol) {
+        let meta_snap = crypto_meta_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|(_, map)| map.get(&base).cloned()));
+        if let Some(snap) = meta_snap {
+            if let Some(ath) = snap.ath.filter(|v| v.is_finite() && *v > ext.ath) {
+                ext.ath = ath;
+                ext.ath_ts = snap.ath_ts;
+            }
+            if let Some(atl) = snap
+                .atl
+                .filter(|v| v.is_finite() && *v > 0.0 && *v < ext.atl)
+            {
+                ext.atl = atl;
+                ext.atl_ts = snap.atl_ts;
+            }
+        }
+    }
+    ext
+}
+
 fn upsert_extremes_memory(symbol: &str, ext: PriceExtremes) {
+    let key = symbol.trim().to_ascii_uppercase();
     if let Ok(mut guard) = extremes_mem().lock() {
         if let Some(map) = guard.as_mut() {
-            map.insert(symbol.trim().to_ascii_uppercase(), ext);
+            let merged = merge_extremes_pair(map.get(&key), ext);
+            map.insert(key, merged);
         }
     }
 }
@@ -3112,9 +3309,22 @@ pub fn merge_and_save_extremes(
     db: &Database,
     updates: HashMap<String, PriceExtremes>,
 ) -> Result<HashMap<String, PriceExtremes>, AppError> {
+    let _save_guard = extremes_save_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut map = load_extremes_cache(db)?;
     for (k, v) in updates {
-        map.insert(k, v);
+        let merged = merge_extremes_pair(map.get(&k), v);
+        map.insert(k, merged);
+    }
+    if map.len() > EXTREMES_MAX_CACHE_ENTRIES {
+        let mut by_age: Vec<(String, i64)> =
+            map.iter().map(|(k, v)| (k.clone(), v.fetched_at)).collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let drop_count = map.len() - EXTREMES_MAX_CACHE_ENTRIES;
+        for (old_key, _) in by_age.into_iter().take(drop_count) {
+            map.remove(&old_key);
+        }
     }
     if let Ok(mut guard) = extremes_mem().lock() {
         *guard = Some(map.clone());
@@ -3216,30 +3426,42 @@ async fn fetch_single_extremes(symbol: &str) -> Option<PriceExtremes> {
             Err(_) => None,
         };
         if ext.is_none() {
+            // Check CoinGecko cached ATH/ATL metadata before bare Yahoo `{BASE}-USD` to avoid
+            // colliding Yahoo tickers (HYPE-USD, MNT-USD, UNI-USD, TON-USD, ARB-USD).
+            if let Some(base) = crypto_base_asset(symbol) {
+                let meta_snap = crypto_meta_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|(_, map)| map.get(&base).cloned()));
+                if let Some(snap) = meta_snap {
+                    if let (Some(ath), Some(atl)) = (
+                        snap.ath.filter(|v| v.is_finite() && *v > 0.0),
+                        snap.atl.filter(|v| v.is_finite() && *v > 0.0),
+                    ) {
+                        ext = Some(PriceExtremes {
+                            ath,
+                            ath_ts: snap.ath_ts,
+                            atl,
+                            atl_ts: snap.atl_ts,
+                            fetched_at: chrono::Utc::now().timestamp(),
+                        });
+                    }
+                }
+            }
+        }
+        if ext.is_none() {
+            if let Ok(points) = fetch_coingecko_chart(symbol, "max").await {
+                ext = compute_extremes_from_points(&points, None, None);
+            }
+        }
+        if ext.is_none() {
             if let Ok((meta, points)) = fetch_yahoo_chart_raw(symbol, "max", false).await {
                 let h52 = meta["fiftyTwoWeekHigh"].as_f64();
                 let l52 = meta["fiftyTwoWeekLow"].as_f64();
                 ext = compute_extremes_from_points(&points, h52, l52);
             }
         }
-        if let (Some(mut e), Some(base)) = (ext.clone(), crypto_base_asset(symbol)) {
-            let meta_snap = crypto_meta_cache()
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|(_, map)| map.get(&base).cloned()));
-            if let Some(snap) = meta_snap {
-                if let Some(ath) = snap.ath.filter(|v| *v > e.ath) {
-                    e.ath = ath;
-                    e.ath_ts = snap.ath_ts;
-                }
-                if let Some(atl) = snap.atl.filter(|v| *v > 0.0 && *v < e.atl) {
-                    e.atl = atl;
-                    e.atl_ts = snap.atl_ts;
-                }
-            }
-            return Some(e);
-        }
-        return ext;
+        return ext.map(|e| merge_crypto_meta_extremes(symbol, e));
     }
 
     if let Ok((meta, points)) = fetch_yahoo_chart_raw(symbol, "max", false).await {
@@ -3367,7 +3589,11 @@ pub async fn fetch_extremes_batch(
                 result_items.insert(sym.clone(), ext.clone());
                 updates.insert(sym, ext);
             } else if let Ok(mut fail_map) = extremes_fail().lock() {
-                fail_map.insert(sym, std::time::Instant::now());
+                let now = std::time::Instant::now();
+                fail_map.insert(sym, now);
+                if fail_map.len() > 512 {
+                    fail_map.retain(|_, ts| ts.elapsed() < fail_ttl);
+                }
             }
         }
     }
@@ -3400,6 +3626,7 @@ static FINANCIALS_MEM_CACHE: OnceLock<std::sync::Mutex<Option<HashMap<String, St
     OnceLock::new();
 static FINANCIALS_FAIL_CACHE: OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
     OnceLock::new();
+static FINANCIALS_SAVE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 
 fn financials_mem() -> &'static std::sync::Mutex<Option<HashMap<String, StockFinancials>>> {
     FINANCIALS_MEM_CACHE.get_or_init(|| std::sync::Mutex::new(None))
@@ -3407,6 +3634,10 @@ fn financials_mem() -> &'static std::sync::Mutex<Option<HashMap<String, StockFin
 
 fn financials_fail() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
     FINANCIALS_FAIL_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn financials_save_lock() -> &'static std::sync::Mutex<()> {
+    FINANCIALS_SAVE_LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 fn is_non_equity_symbol(symbol: &str) -> bool {
@@ -3448,6 +3679,9 @@ pub fn save_financials_entry(
     symbol: &str,
     entry: StockFinancials,
 ) -> Result<(), AppError> {
+    let _save_guard = financials_save_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut map = load_financials_cache(db)?;
     let key = symbol.trim().to_ascii_uppercase();
     map.insert(key, entry);
@@ -3799,8 +4033,8 @@ fn collect_sec_metric(
             let Some(val) = item["val"].as_f64().filter(|v| v.is_finite()) else {
                 continue;
             };
-            let start = start_raw[..10].to_string();
-            let end = end_raw[..10].to_string();
+            let start = sd.format("%Y-%m-%d").to_string();
+            let end = ed.format("%Y-%m-%d").to_string();
             let filed = item["filed"].as_str().unwrap_or("").to_string();
             let key = (start.clone(), end.clone());
             let replace = match best.get(&key) {
@@ -3825,31 +4059,47 @@ fn collect_sec_metric(
         }
     }
 
-    // Group by start date to classify annual (12M), standalone quarter (3M), and YTD (6M/9M) for Q2/Q3/Q4 derivation.
-    let mut annual_by_end: HashMap<String, (String, f64)> = HashMap::new();
-    let mut quarter_by_end: HashMap<String, (String, f64)> = HashMap::new();
+    // Group by start date deterministically to classify annual (12M), standalone quarter (3M),
+    // and YTD (6M/9M) for Q2/Q3/Q4 derivation while preserving XBRL tag priority.
+    let mut ordered_facts: Vec<SecFact> = best.into_values().collect();
+    ordered_facts.sort_by(|a, b| {
+        a.end
+            .cmp(&b.end)
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.filed.cmp(&b.filed))
+    });
+    let mut annual_by_end: HashMap<String, (usize, String, f64)> = HashMap::new();
+    let mut quarter_by_end: HashMap<String, (usize, String, f64)> = HashMap::new();
     let mut by_start: HashMap<String, Vec<SecFact>> = HashMap::new();
 
-    for fact in best.into_values() {
+    for fact in ordered_facts {
         if (330..=395).contains(&fact.days) {
-            let take = annual_by_end
-                .get(&fact.end)
-                .is_none_or(|(f, _)| fact.filed >= *f);
+            let take = annual_by_end.get(&fact.end).is_none_or(|(p, f, _)| {
+                fact.priority < *p || (fact.priority == *p && fact.filed >= *f)
+            });
             if take {
-                annual_by_end.insert(fact.end.clone(), (fact.filed.clone(), fact.val));
+                annual_by_end.insert(
+                    fact.end.clone(),
+                    (fact.priority, fact.filed.clone(), fact.val),
+                );
             }
         } else if (70..=115).contains(&fact.days) {
-            let take = quarter_by_end
-                .get(&fact.end)
-                .is_none_or(|(f, _)| fact.filed >= *f);
+            let take = quarter_by_end.get(&fact.end).is_none_or(|(p, f, _)| {
+                fact.priority < *p || (fact.priority == *p && fact.filed >= *f)
+            });
             if take {
-                quarter_by_end.insert(fact.end.clone(), (fact.filed.clone(), fact.val));
+                quarter_by_end.insert(
+                    fact.end.clone(),
+                    (fact.priority, fact.filed.clone(), fact.val),
+                );
             }
         }
         by_start.entry(fact.start.clone()).or_default().push(fact);
     }
 
-    // Derive missing standalone quarters (Q2 = 6M - 3M, Q3 = 9M - 6M, Q4 = 12M - 9M) sharing the same fiscal start date.
+    // Derive missing standalone quarters (Q2 = 6M - 3M, Q3 = 9M - 6M, Q4 = 12M - 9M) sharing the
+    // same fiscal start date AND the same XBRL concept priority (avoiding cross-tag subtraction).
     for facts in by_start.values() {
         let pick_bucket = |lo: i64, hi: i64| -> Option<&SecFact> {
             facts
@@ -3867,50 +4117,70 @@ fn collect_sec_metric(
         let fy = pick_bucket(330, 395);
 
         if let (Some(h1), Some(q1)) = (h1, q1) {
-            quarter_by_end
-                .entry(h1.end.clone())
-                .or_insert_with(|| (h1.filed.clone(), h1.val - q1.val));
+            if h1.priority == q1.priority {
+                quarter_by_end
+                    .entry(h1.end.clone())
+                    .or_insert_with(|| (h1.priority, h1.filed.clone(), h1.val - q1.val));
+            }
         }
         if let (Some(m9), Some(h1)) = (m9, h1) {
-            quarter_by_end
-                .entry(m9.end.clone())
-                .or_insert_with(|| (m9.filed.clone(), m9.val - h1.val));
+            if m9.priority == h1.priority {
+                quarter_by_end
+                    .entry(m9.end.clone())
+                    .or_insert_with(|| (m9.priority, m9.filed.clone(), m9.val - h1.val));
+            }
         }
         if let (Some(fy), Some(m9)) = (fy, m9) {
-            quarter_by_end
-                .entry(fy.end.clone())
-                .or_insert_with(|| (fy.filed.clone(), fy.val - m9.val));
+            if fy.priority == m9.priority {
+                quarter_by_end
+                    .entry(fy.end.clone())
+                    .or_insert_with(|| (fy.priority, fy.filed.clone(), fy.val - m9.val));
+            }
         }
     }
 
     (
         annual_by_end
             .into_iter()
-            .map(|(k, (_, v))| (k, v))
+            .map(|(k, (_, _, v))| (k, v))
             .collect(),
         quarter_by_end
             .into_iter()
-            .map(|(k, (_, v))| (k, v))
+            .map(|(k, (_, _, v))| (k, v))
             .collect(),
     )
 }
 
 fn parse_sec_companyfacts(symbol: &str, bytes: &[u8]) -> Result<StockFinancials, String> {
-    use std::collections::BTreeMap;
-
     let body: Value =
         serde_json::from_slice(bytes).map_err(|e| format!("SEC 财报 JSON 解析失败: {e}"))?;
     let facts = body["facts"]
         .as_object()
         .ok_or_else(|| "SEC 财报缺少 facts".to_string())?;
 
-    let (taxonomy, is_ifrs) = if let Some(us) = facts.get("us-gaap").and_then(Value::as_object) {
-        (us, false)
-    } else if let Some(ifrs) = facts.get("ifrs-full").and_then(Value::as_object) {
-        (ifrs, true)
-    } else {
+    let us = facts.get("us-gaap").and_then(Value::as_object);
+    let ifrs = facts.get("ifrs-full").and_then(Value::as_object);
+    if us.is_none() && ifrs.is_none() {
         return Err("SEC 财报不含 us-gaap 或 ifrs-full 数据".into());
-    };
+    }
+    if let Some(us_tax) = us {
+        let parsed = parse_sec_taxonomy(symbol, us_tax, false);
+        if !parsed.annual.is_empty() || !parsed.quarterly.is_empty() || ifrs.is_none() {
+            return Ok(parsed);
+        }
+    }
+    if let Some(ifrs_tax) = ifrs {
+        return Ok(parse_sec_taxonomy(symbol, ifrs_tax, true));
+    }
+    Err("SEC 财报不含 us-gaap 或 ifrs-full 数据".into())
+}
+
+fn parse_sec_taxonomy(
+    symbol: &str,
+    taxonomy: &serde_json::Map<String, Value>,
+    is_ifrs: bool,
+) -> StockFinancials {
+    use std::collections::BTreeMap;
 
     struct SecTagSet {
         rev: &'static [&'static str],
@@ -4056,7 +4326,7 @@ fn parse_sec_companyfacts(symbol: &str, bytes: &[u8]) -> Result<StockFinancials,
         trim_periods(map.into_values().collect(), limit)
     };
 
-    Ok(StockFinancials {
+    StockFinancials {
         symbol: symbol.trim().to_string(),
         currency,
         market_cap_currency: None,
@@ -4089,7 +4359,7 @@ fn parse_sec_companyfacts(symbol: &str, bytes: &[u8]) -> Result<StockFinancials,
         ),
         source: "SEC EDGAR".into(),
         fetched_at: chrono::Utc::now().timestamp(),
-    })
+    }
 }
 
 async fn fetch_sec_financials(symbol: &str) -> Option<StockFinancials> {
@@ -4116,13 +4386,26 @@ fn sub_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 fn to_eastmoney_cn_secucode(symbol: &str) -> Option<String> {
     let upper = symbol.trim().to_ascii_uppercase();
     if let Some(code) = upper.strip_suffix(".SS") {
-        Some(format!("{code}.SH"))
-    } else if upper.ends_with(".SZ") || upper.ends_with(".BJ") {
-        Some(upper)
-    } else if upper.starts_with("SH") && upper.len() == 8 {
+        (code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then(|| format!("{code}.SH"))
+    } else if let Some(code) = upper.strip_suffix(".SZ") {
+        (code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then(|| format!("{code}.SZ"))
+    } else if let Some(code) = upper.strip_suffix(".BJ") {
+        (code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then(|| format!("{code}.BJ"))
+    } else if upper.starts_with("SH")
+        && upper.len() == 8
+        && upper[2..].chars().all(|c| c.is_ascii_digit())
+    {
         Some(format!("{}.SH", &upper[2..]))
-    } else if upper.starts_with("SZ") && upper.len() == 8 {
+    } else if upper.starts_with("SZ")
+        && upper.len() == 8
+        && upper[2..].chars().all(|c| c.is_ascii_digit())
+    {
         Some(format!("{}.SZ", &upper[2..]))
+    } else if upper.starts_with("BJ")
+        && upper.len() == 8
+        && upper[2..].chars().all(|c| c.is_ascii_digit())
+    {
+        Some(format!("{}.BJ", &upper[2..]))
     } else {
         None
     }
@@ -4155,7 +4438,7 @@ fn parse_eastmoney_cn_financials(symbol: &str, bytes: &[u8]) -> Result<StockFina
         let Some(date_raw) = item["REPORT_DATE"].as_str() else {
             continue;
         };
-        let Some(date) = date_raw.trim().get(..10) else {
+        let Some(date) = date_raw.trim().get(..10).filter(|d| d.is_ascii()) else {
             continue;
         };
         let rtype = item["REPORT_TYPE"].as_str().unwrap_or("");
@@ -4372,7 +4655,7 @@ fn parse_eastmoney_hk_financials(symbol: &str, bytes: &[u8]) -> Result<StockFina
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 })
-                .unwrap_or_else(|| date[..4].to_string());
+                .unwrap_or_else(|| date.get(..4).unwrap_or("").to_string());
             let slots = ytd_by_fy.entry(fy_key).or_default();
             if slots[idx].is_none() {
                 slots[idx] = Some(period);
@@ -4658,7 +4941,13 @@ fn merge_financials(
 }
 
 async fn fetch_yahoo_financials(sym: &str, now: i64) -> Result<StockFinancials, String> {
-    let encoded_sym: String = url::form_urlencoded::byte_serialize(sym.as_bytes()).collect();
+    let clean = sym.trim();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return Err("无效标的符号".into());
+    }
+    let encoded_sym: String = url::form_urlencoded::byte_serialize(clean.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
     let period2 = now + 86_400;
     let url = format!(
         "https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{encoded_sym}?type={YAHOO_FINANCIAL_TYPES}&period1=1262304000&period2={period2}"
@@ -4740,6 +5029,9 @@ pub async fn fetch_financials(
         }
         Err(err) => {
             if let Ok(mut fail_map) = financials_fail().lock() {
+                if fail_map.len() > 512 {
+                    fail_map.retain(|_, at| at.elapsed() < fail_ttl);
+                }
                 fail_map.insert(key, std::time::Instant::now());
             }
             if let Some(hit) = stale {
@@ -4787,12 +5079,13 @@ async fn fetch_one_sparkline(symbol: &str) -> Option<Vec<ChartPoint>> {
                 return Some(downsample_points(points, SPARKLINE_POINTS));
             }
         }
-        if let Ok((_, points)) = fetch_yahoo_chart_raw(symbol, "1d", false).await {
+        // Prefer CoinGecko over bare Yahoo `{BASE}-USD` to avoid colliding coins.
+        if let Ok(points) = fetch_coingecko_chart(symbol, "1d").await {
             if points.len() >= 2 {
                 return Some(downsample_points(points, SPARKLINE_POINTS));
             }
         }
-        if let Ok(points) = fetch_coingecko_chart(symbol, "1d").await {
+        if let Ok((_, points)) = fetch_yahoo_chart_raw(symbol, "1d", false).await {
             if points.len() >= 2 {
                 return Some(downsample_points(points, SPARKLINE_POINTS));
             }
@@ -6085,5 +6378,25 @@ mod tests {
         };
         upgrade_legacy_default_indices(&mut custom);
         assert!(custom.indices.is_empty());
+    }
+
+    #[test]
+    fn market_symbol_encoders_reject_injection_and_cn_minute_volume_scales_lots_to_shares() {
+        assert_eq!(to_tencent_code("AAPL&x=1"), None);
+        assert_eq!(to_tencent_code("00700.HK/../../bad"), None);
+        assert_eq!(to_twse_channel("2330.TW|tse_0050.tw"), None);
+        assert_eq!(to_eastmoney_cn_secucode("600519.SS)(OR 1=1"), None);
+
+        // Non-ASCII strings never panic UTF-8 slicing in minute parser
+        let rows = vec![
+            Value::String("中文时间 1500.0 12".into()),
+            Value::String("0930 1500.0 12".into()),
+            Value::String("0931 1502.5 20".into()),
+        ];
+        let pts = parse_tencent_minute_points_for_market("20261203", &rows, "CN");
+        assert_eq!(pts.len(), 2);
+        // CN Tencent minute volumes are in 100-share lots -> scaled to shares
+        assert_eq!(pts[0].volume, Some(1200));
+        assert_eq!(pts[1].volume, Some(800));
     }
 }

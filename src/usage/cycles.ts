@@ -278,43 +278,25 @@ export function computeCycleWindow(
     start = makeMonthAnchor(y, targetMo, day, h, m);
     end = makeMonthAnchor(y, targetMo + 1, day, h, m);
   } else {
-    // custom_days
+    // custom_days: compute calendar-day difference in UTC midnight space and adjust
+    // against resolved local instants so DST 23h/25h days never cause off-by-one cycles.
     const [h, m] = parseHM(plan.time);
     const days = clampInt(plan.customDays, 1, 365, 14);
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(plan.anchorDate || "");
-    const anchor = match
-      ? resolveLocalDateTime(
-          Number(match[1]),
-          Number(match[2]) - 1,
-          Number(match[3]),
-          h,
-          m,
-        )
-      : resolveLocalDateTime(now.getFullYear(), now.getMonth(), 1, h, m);
-    const spanMs = days * 86400 * 1000;
-    const cycleIndex =
-      Math.floor((now.getTime() - anchor.getTime()) / spanMs) + safeOffset;
-    const startDayOffset = cycleIndex * days;
-    start = new Date(
-      anchor.getFullYear(),
-      anchor.getMonth(),
-      anchor.getDate() + startDayOffset,
-      12,
-      0,
-      0,
-      0,
-    );
-    start.setHours(h, m, 0, 0);
-    end = new Date(
-      start.getFullYear(),
-      start.getMonth(),
-      start.getDate() + days,
-      12,
-      0,
-      0,
-      0,
-    );
-    end.setHours(h, m, 0, 0);
+    const anchorY = match ? Number(match[1]) : now.getFullYear();
+    const anchorM = match ? Number(match[2]) - 1 : now.getMonth();
+    const anchorD = match ? Number(match[3]) : 1;
+    const anchorUtc = Date.UTC(anchorY, anchorM, anchorD);
+    const nowUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    const diffDays = Math.floor((nowUtc - anchorUtc) / 86_400_000);
+    let baseIndex = Math.floor(diffDays / days);
+    const buildStart = (idx: number) =>
+      resolveLocalDateTime(anchorY, anchorM, anchorD + idx * days, h, m);
+    while (buildStart(baseIndex).getTime() > now.getTime()) baseIndex -= 1;
+    while (buildStart(baseIndex + 1).getTime() <= now.getTime()) baseIndex += 1;
+    const cycleIndex = baseIndex + safeOffset;
+    start = buildStart(cycleIndex);
+    end = buildStart(cycleIndex + 1);
   }
 
   const startSec = Math.floor(start.getTime() / 1000);

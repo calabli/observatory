@@ -537,6 +537,31 @@ export function mapLocalEffortToTier(
   }
 }
 
+const SAFE_PREFIX_SUFFIXES = new Set([
+  "thinking",
+  "preview",
+  "exp",
+  "experimental",
+  "latest",
+  "beta",
+  "alpha",
+  "reasoning",
+  "nonreasoning",
+  "adaptive",
+]);
+
+function hasOnlySafeSuffix(longer: string, shorter: string): boolean {
+  if (!longer.startsWith(shorter + "-")) return false;
+  const extra = longer
+    .slice(shorter.length + 1)
+    .split("-")
+    .filter(Boolean);
+  return (
+    extra.length > 0 &&
+    extra.every((tok) => SAFE_PREFIX_SUFFIXES.has(tok) || EFFORT_WORDS.has(tok))
+  );
+}
+
 /**
  * Match local usage `ModelStats` or `ModelEffortStats` rows to the best corresponding
  * `BenchmarkModel` so users can compare benchmark scores/speeds against their real local measurements.
@@ -546,6 +571,7 @@ export function matchLocalUsage(
   localModels: LocalUsageSource[],
 ): Map<string, LocalModelMatch> {
   const result = new Map<string, LocalModelMatch>();
+  const speedMeasuredRequests = new Map<string, number>();
   if (benchmarks.length === 0 || localModels.length === 0) return result;
 
   // Build candidate index for benchmarks
@@ -620,13 +646,14 @@ export function matchLocalUsage(
     } else if (exactHit && exactHit.length > 0) {
       matched = pickForEffort(exactHit, local.reasoningEffort);
     } else if (base && base.length >= 6) {
-      // Prefix fallback for minor variant suffixes (e.g. "claude-sonnet-4-5" vs "claude-sonnet-4-5-thinking")
+      // Prefix fallback restricted to non-model-variant suffixes (e.g. "-thinking", "-preview")
+      // so distinct tiers like "o3-mini" vs "o3" or "gpt-5-mini" vs "gpt-5" never collide.
       const prefixHits = benchmarks.filter((bm) => {
         const bmBase = baseModelSlug(normalizeModelSlug(bm.slug));
         return (
           bmBase === base ||
-          bmBase.startsWith(base + "-") ||
-          base.startsWith(bmBase + "-")
+          hasOnlySafeSuffix(bmBase, base) ||
+          hasOnlySafeSuffix(base, bmBase)
         );
       });
       if (prefixHits.length > 0) {
@@ -643,6 +670,9 @@ export function matchLocalUsage(
     const speedInfo = localModelSpeed(local);
     const prev = result.get(matched.id);
     if (!prev) {
+      if (speedInfo.speed != null) {
+        speedMeasuredRequests.set(matched.id, local.requestCount);
+      }
       result.set(matched.id, {
         requests: local.requestCount,
         totalTokens: local.totalTokens,
@@ -655,18 +685,23 @@ export function matchLocalUsage(
       });
     } else {
       const totalReq = prev.requests + local.requestCount;
-      // Weighted average speed if both present
+      // Weight speed strictly by requests that actually had speed measurements,
+      // and preserve the estimated flag if any contributing bucket was estimated.
       let nextSpeed = prev.localSpeedTps;
       let nextEst = prev.localSpeedEstimated;
       if (speedInfo.speed != null) {
-        if (nextSpeed == null) {
+        const prevSpeedReqs = speedMeasuredRequests.get(matched.id) ?? 0;
+        if (nextSpeed == null || prevSpeedReqs <= 0) {
           nextSpeed = speedInfo.speed;
           nextEst = speedInfo.estimated;
+          speedMeasuredRequests.set(matched.id, local.requestCount);
         } else {
+          const nextSpeedReqs = prevSpeedReqs + local.requestCount;
           nextSpeed =
-            (nextSpeed * prev.requests + speedInfo.speed * local.requestCount) /
-            totalReq;
-          nextEst = nextEst && speedInfo.estimated;
+            (nextSpeed * prevSpeedReqs + speedInfo.speed * local.requestCount) /
+            nextSpeedReqs;
+          nextEst = nextEst || speedInfo.estimated;
+          speedMeasuredRequests.set(matched.id, nextSpeedReqs);
         }
       }
       const nextTtft =

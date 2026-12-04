@@ -800,6 +800,10 @@ impl UsageBackend {
                     .get("hidePolling")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let hide_routine = args
+                    .get("hideRoutine")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.call_blocking(move |db| {
                     to_json(crate::activity::list(
                         db,
@@ -807,6 +811,7 @@ impl UsageBackend {
                         before,
                         limit,
                         hide_polling,
+                        hide_routine,
                     )?)
                 })
                 .await
@@ -1463,8 +1468,20 @@ impl UsageBackend {
                 let entries =
                     serde_json::from_value(args.get("entries").cloned().unwrap_or(json!([])))
                         .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                let options = model_pricing::BatchUpdateOptions {
+                    skip_deleted: args
+                        .get("skipDeleted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    skip_existing: args
+                        .get("skipExisting")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
                 self.call_blocking(move |db| {
-                    to_json(model_pricing::update_model_pricing_batch(db, entries)?)
+                    to_json(model_pricing::update_model_pricing_batch_with_options(
+                        db, entries, options,
+                    )?)
                 })
                 .await
             }
@@ -1796,16 +1813,26 @@ impl UsageBackend {
                 .await
             }
             "lan_pair_code" => {
-                let mut settings = self
+                let previous = self
                     .call_blocking(|db| Ok(identity::share_settings(db)))
                     .await?;
+                let mut settings = previous.clone();
                 if !settings.enabled {
                     settings.enabled = true;
                     let saved = settings.clone();
                     self.call_blocking(move |db| identity::save_share_settings(db, &saved))
                         .await?;
                 }
-                lan_usage::ensure_server(self.db.clone(), self.scan_lock.clone()).await?;
+                if let Err(err) =
+                    lan_usage::ensure_server(self.db.clone(), self.scan_lock.clone()).await
+                {
+                    if !previous.enabled {
+                        let _ = self
+                            .call_blocking(move |db| identity::save_share_settings(db, &previous))
+                            .await;
+                    }
+                    return Err(err);
+                }
                 self.call_blocking(|db| {
                     let (code, expires_at, id) = lan_usage::pairing::generate_tracked(db)?;
                     Ok(json!({"code":code,"expiresAt":expires_at,"id":id}))
@@ -1836,11 +1863,21 @@ impl UsageBackend {
                 Ok(json!({"imported":count}))
             }
             "lan_settings_save" => {
-                let settings = serde_json::from_value(args)
+                let previous = self
+                    .call_blocking(|db| Ok(identity::share_settings(db)))
+                    .await?;
+                let settings: lan_usage::LanShareSettings = serde_json::from_value(args)
                     .map_err(|e| AppError::InvalidInput(e.to_string()))?;
                 self.call_blocking(move |db| identity::save_share_settings(db, &settings))
                     .await?;
-                lan_usage::ensure_server(self.db.clone(), self.scan_lock.clone()).await?;
+                if let Err(err) =
+                    lan_usage::ensure_server(self.db.clone(), self.scan_lock.clone()).await
+                {
+                    let _ = self
+                        .call_blocking(move |db| identity::save_share_settings(db, &previous))
+                        .await;
+                    return Err(err);
+                }
                 self.call_blocking(|db| to_json(identity::share_settings(db)))
                     .await
             }
@@ -1894,22 +1931,35 @@ impl UsageBackend {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let info = lan_usage::client::fetch_info(&host, port).await?;
-                let mut settings = self
+                let previous_settings = self
                     .call_blocking(|db| Ok(identity::share_settings(db)))
                     .await?;
+                let mut settings = previous_settings.clone();
                 if !settings.enabled {
                     settings.enabled = true;
                     let saved = settings.clone();
                     self.call_blocking(move |db| identity::save_share_settings(db, &saved))
                         .await?;
                 }
-                lan_usage::ensure_server(self.db.clone(), self.scan_lock.clone()).await?;
+                if let Err(err) =
+                    lan_usage::ensure_server(self.db.clone(), self.scan_lock.clone()).await
+                {
+                    if !previous_settings.enabled {
+                        let _ = self
+                            .call_blocking(move |db| {
+                                identity::save_share_settings(db, &previous_settings)
+                            })
+                            .await;
+                    }
+                    return Err(err);
+                }
                 let code = string_arg(&args, "code")?;
                 let reverse_token = lan_usage::pairing::new_token();
-                // Self-connection check plus writing the reverse authorization up front, done in a single blocking call.
-                let (previous_grant, local_info) = {
+                // Self-connection check + local identity lookup without pre-authorizing `reverse_token`
+                // before the remote pairing handshake succeeds (prevents unauthenticated exfiltration
+                // during the request timeout and preserves any existing grant on failed re-pair).
+                let local_info = {
                     let peer_id = info.device_id.clone();
-                    let reverse_token = reverse_token.clone();
                     self.call_blocking(move |db| {
                         if peer_id == identity::device_id(db)?
                             || Some(peer_id.as_str())
@@ -1919,13 +1969,11 @@ impl UsageBackend {
                                 "This device is already included as local usage".into(),
                             ));
                         }
-                        let previous = db.get_setting(&format!("lan_grant_v1:{peer_id}"))?;
-                        lan_usage::pairing::store_grant(db, &peer_id, &reverse_token)?;
-                        Ok((previous, identity::device_info(db)?))
+                        identity::device_info(db)
                     })
                     .await?
                 };
-                let token = match lan_usage::client::pair(
+                let token = lan_usage::client::pair(
                     &host,
                     port,
                     &local_info,
@@ -1933,26 +1981,11 @@ impl UsageBackend {
                     code,
                     &reverse_token,
                 )
-                .await
-                {
-                    Ok(token) => token,
-                    Err(error) => {
-                        let peer_id = info.device_id.clone();
-                        self.call_blocking(move |db| {
-                            lan_usage::pairing::restore_grant(
-                                db,
-                                &peer_id,
-                                &reverse_token,
-                                previous_grant.as_deref(),
-                            )
-                        })
-                        .await?;
-                        return Err(error);
-                    }
-                };
+                .await?;
                 {
                     let peer = info.clone();
                     self.call_blocking(move |db| {
+                        lan_usage::pairing::store_grant(db, &peer.device_id, &reverse_token)?;
                         storage::register_paired_device(
                             db,
                             &peer,

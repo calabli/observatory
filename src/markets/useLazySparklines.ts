@@ -42,35 +42,51 @@ export function useLazySparklines(
   const nextAt = useRef(new Map<string, number>());
 
   // Track which opted-in rows are on screen (with a margin, so scrolling is ahead).
+  // Track intersecting DOM elements instead of bare symbol strings so responsive
+  // dual-DOM rows (desktop + mobile) never evict a symbol while its other element is visible.
   useEffect(() => {
     const root = container.current;
     if (!enabled || !root) return;
     visible.current.clear();
+    const visibleEls = new Set<Element>();
+    const syncVisible = () => {
+      const next = new Set<string>();
+      for (const el of visibleEls) {
+        const symbol = (el as HTMLElement).dataset.sparkSymbol;
+        if (symbol) next.add(symbol);
+      }
+      visible.current = next;
+    };
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          const symbol = (entry.target as HTMLElement).dataset.sparkSymbol;
-          if (!symbol) continue;
-          if (entry.isIntersecting) visible.current.add(symbol);
-          else visible.current.delete(symbol);
+          if (entry.isIntersecting) visibleEls.add(entry.target);
+          else visibleEls.delete(entry.target);
         }
+        syncVisible();
       },
       { rootMargin: "240px 0px" },
     );
     root
       .querySelectorAll<HTMLElement>("[data-spark-symbol]")
       .forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      visibleEls.clear();
+      visible.current.clear();
+    };
   }, [container, enabled, rowsKey]);
 
   // Load the visible ones a few at a time.
   useEffect(() => {
     if (!enabled) return;
+    let cancelled = false;
     let inFlight = false;
     let pausedUntil = 0;
     const timer = window.setInterval(async () => {
       const now = Date.now();
       if (
+        cancelled ||
         inFlight ||
         now < pausedUntil ||
         document.visibilityState !== "visible"
@@ -88,6 +104,7 @@ export function useLazySparklines(
         const res = await usageCall<SparklinesResponse>("markets_sparklines", {
           symbols: due,
         });
+        if (cancelled) return;
         const doneAt = Date.now();
         const items = res.items ?? {};
         const nextPause = scheduleSparklineRetries(
@@ -115,6 +132,7 @@ export function useLazySparklines(
           setPoints(next);
         }
       } catch {
+        if (cancelled) return;
         const failAt = Date.now();
         for (const s of due) nextAt.current.delete(s);
         pausedUntil = failAt + BACKOFF_MS;
@@ -122,7 +140,10 @@ export function useLazySparklines(
         inFlight = false;
       }
     }, INTERVAL_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [enabled]);
 
   return points;

@@ -25,6 +25,14 @@ use std::sync::{Arc, Mutex};
 pub const RETENTION_DAYS: i64 = 7;
 /// Maximum number of `api_out` records kept in the local database to bound disk usage during polling.
 pub const API_OUT_MAX_ROWS: i64 = 500;
+/// Maximum number of `api_in` records kept in the local database to bound disk usage against LAN floods.
+pub const API_IN_MAX_ROWS: i64 = 2000;
+
+fn is_sensitive_field(name: &str) -> bool {
+    const SENSITIVE: [&str; 6] = ["code", "key", "token", "reversetoken", "apikey", "password"];
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE.contains(&lower.as_str())
+}
 const MAX_REQUEST_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_PREVIEW_BYTES: usize = 128 * 1024;
 /// Market polls repeat every few seconds; keeping full previews for each would churn
@@ -163,6 +171,7 @@ pub fn record(db: &Database, event: Event) {
 fn try_record(db: &Database, event: &Event) -> Result<(), AppError> {
     static LAST_PRUNE: AtomicI64 = AtomicI64::new(0);
     static API_OUT_WRITES: AtomicU64 = AtomicU64::new(0);
+    static API_IN_WRITES: AtomicU64 = AtomicU64::new(0);
     let now = chrono::Utc::now().timestamp_millis();
     db.write_quietly(|conn| {
         conn.execute(
@@ -201,6 +210,22 @@ fn try_record(db: &Database, event: &Event) -> Result<(), AppError> {
                 [API_OUT_MAX_ROWS],
             )?;
         }
+        if event.kind == "api_in"
+            && API_IN_WRITES
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(50)
+        {
+            conn.execute(
+                "DELETE FROM activity_log
+                 WHERE kind = 'api_in'
+                   AND id NOT IN (
+                       SELECT id FROM activity_log
+                       WHERE kind = 'api_in'
+                       ORDER BY id DESC LIMIT ?1
+                   )",
+                [API_IN_MAX_ROWS],
+            )?;
+        }
         Ok(())
     })
 }
@@ -226,11 +251,13 @@ pub fn list(
     before_id: Option<i64>,
     limit: u32,
     hide_polling: bool,
+    hide_routine: bool,
 ) -> Result<Vec<Entry>, AppError> {
     let limit = limit.clamp(1, 500);
     db.with_read_connection(|conn| {
-        // Successful market polls arrive every few seconds; when asked, they are
-        // dropped in SQL so a page of them cannot crowd out scans and syncs.
+        // Successful market polls and routine LAN fingerprint/skip ticks arrive
+        // frequently; when asked, they are dropped in SQL so they cannot crowd
+        // out scans, real syncs, and user actions on page 1.
         // Keep the op list in step with `is_polling_op`.
         let mut stmt = conn.prepare(
             "SELECT id, ts, kind, title, status, duration_ms, summary, detail IS NOT NULL
@@ -238,21 +265,29 @@ pub fn list(
              WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR id < ?2)
                AND NOT (?4 AND kind = 'api_out' AND status = 'ok'
                         AND json_extract(summary, '$.op') IN ('markets_quotes', 'markets_chart', 'markets_extremes', 'markets_sparklines'))
+               AND NOT (?5 AND (
+                        (kind = 'sync' AND status = 'skipped')
+                     OR (kind = 'api_in' AND status = 'ok'
+                         AND json_extract(summary, '$.path') = '/api/lan/usage/fingerprint')
+               ))
              ORDER BY id DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![kind, before_id, limit, hide_polling], |row| {
-            let summary: String = row.get(6)?;
-            Ok(Entry {
-                id: row.get(0)?,
-                ts: row.get(1)?,
-                kind: row.get(2)?,
-                title: row.get(3)?,
-                status: row.get(4)?,
-                duration_ms: row.get(5)?,
-                summary: serde_json::from_str(&summary).unwrap_or(Value::Null),
-                has_detail: row.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![kind, before_id, limit, hide_polling, hide_routine],
+            |row| {
+                let summary: String = row.get(6)?;
+                Ok(Entry {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    kind: row.get(2)?,
+                    title: row.get(3)?,
+                    status: row.get(4)?,
+                    duration_ms: row.get(5)?,
+                    summary: serde_json::from_str(&summary).unwrap_or(Value::Null),
+                    has_detail: row.get(7)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })
 }
@@ -594,13 +629,11 @@ pub fn api_out_label(op: &str) -> Option<&'static str> {
 
 /// Strip sensitive fields without collapsing arrays so outbound API request parameters stay inspectable.
 pub fn sanitize_request_payload(args: &Value) -> Value {
-    const SENSITIVE: [&str; 6] = ["code", "key", "token", "reversetoken", "apikey", "password"];
     match args {
         Value::Object(map) => {
             let mut out = Map::new();
             for (name, value) in map {
-                let lower = name.to_ascii_lowercase();
-                if SENSITIVE.contains(&lower.as_str()) {
+                if is_sensitive_field(name) {
                     out.insert(name.clone(), json!("（已隐藏）"));
                 } else {
                     out.insert(name.clone(), sanitize_request_payload(value));
@@ -753,13 +786,11 @@ pub fn action_label(op: &str, args: &Value) -> Option<&'static str> {
 
 /// The arguments with sensitive fields removed and large arrays collapsed, for display in the log.
 pub fn sanitize_args(args: &Value) -> Value {
-    const SENSITIVE: [&str; 6] = ["code", "key", "token", "reversetoken", "apikey", "password"];
     match args {
         Value::Object(map) => {
             let mut out = Map::new();
             for (name, value) in map {
-                let lower = name.to_ascii_lowercase();
-                if SENSITIVE.contains(&lower.as_str()) {
+                if is_sensitive_field(name) {
                     out.insert(name.clone(), json!("（已隐藏）"));
                 } else {
                     out.insert(name.clone(), sanitize_args(value));
@@ -786,13 +817,14 @@ pub fn result_brief(value: &Value) -> Value {
         if out.len() >= 8 {
             break;
         }
+        if is_sensitive_field(name) {
+            continue;
+        }
         match field {
             Value::Number(_) | Value::Bool(_) => {
                 out.insert(name.clone(), field.clone());
             }
-            Value::String(text)
-                if text.chars().count() <= 80 && !name.eq_ignore_ascii_case("key") =>
-            {
+            Value::String(text) if text.chars().count() <= 80 => {
                 out.insert(name.clone(), field.clone());
             }
             Value::Object(inner) if name == "device" || name == "scan" => {
@@ -827,9 +859,16 @@ mod tests {
     }
 
     #[test]
-    fn result_brief_never_includes_key() {
-        let brief = result_brief(&json!({"key": "secret-api-key", "configured": true}));
+    fn result_brief_never_includes_sensitive_fields() {
+        let brief = result_brief(&json!({
+            "key": "secret-api-key",
+            "code": "123456",
+            "token": "secret-token",
+            "configured": true
+        }));
         assert!(brief.get("key").is_none());
+        assert!(brief.get("code").is_none());
+        assert!(brief.get("token").is_none());
         assert_eq!(brief["configured"], true);
     }
 
@@ -877,7 +916,7 @@ mod tests {
         record(&db, api_out("markets_quotes", "error"));
         record(&db, api_out("modelsdev_fetch", "ok"));
         let titles = |hide: bool| -> Vec<String> {
-            list(&db, None, None, 50, hide)
+            list(&db, None, None, 50, hide, false)
                 .unwrap()
                 .into_iter()
                 .map(|e| format!("{}:{}", e.title, e.status))
@@ -892,7 +931,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            list(&db, Some("api_out"), None, 50, false).unwrap().len(),
+            list(&db, Some("api_out"), None, 50, false, false)
+                .unwrap()
+                .len(),
             4
         );
     }

@@ -69,24 +69,10 @@ fn resolve_local(date: NaiveDate, time: NaiveTime) -> Result<DateTime<Local>, St
         .ok_or_else(|| "该周期时间在本机时区不存在".to_string())
 }
 
-/// The most recent occurrence of "weekday + time" relative to `now`.
-fn local_occurrence(
-    now: DateTime<Local>,
-    day: u8,
-    time: NaiveTime,
-) -> Result<DateTime<Local>, String> {
-    let today = now.date_naive();
-    let back = (today.weekday().num_days_from_sunday() as i64 - day as i64).rem_euclid(7);
-    resolve_local(today - Duration::days(back), time)
-}
-
-/// Add or subtract days from a wall-clock time: convert it to a local date first, add the days, then resolve it at the local time.
-fn shift_days(
-    value: DateTime<Local>,
-    days: i64,
-    time: NaiveTime,
-) -> Result<DateTime<Local>, String> {
-    resolve_local(value.date_naive() + Duration::days(days), time)
+/// Add or subtract days from a calendar date safely without panicking on overflow.
+fn add_days_checked(date: NaiveDate, days: i64) -> Result<NaiveDate, String> {
+    date.checked_add_signed(Duration::days(days))
+        .ok_or_else(|| "周期偏移超出有效日期范围".to_string())
 }
 
 /// Compute the quota cycle interval.
@@ -103,19 +89,36 @@ pub fn weekly_cycle(
     }
     let start_time = parse_time(&rule.start_time)?;
     let end_time = parse_time(&rule.end_time)?;
-    let mut start = local_occurrence(now, rule.start_day, start_time)?;
-    // The time of this occurrence has not been reached yet, so push it back by a week.
-    if start > now {
-        start = shift_days(start, -7, start_time)?;
+    let today = now.date_naive();
+    let back =
+        (today.weekday().num_days_from_sunday() as i64 - rule.start_day as i64).rem_euclid(7);
+    let mut base_date = add_days_checked(today, -back)?;
+    // Determine whether the current-week occurrence has not started yet without failing
+    // on a DST spring-forward gap in the current week when computing another offset.
+    if base_date == today {
+        let not_started_yet = match resolve_local(base_date, start_time) {
+            Ok(dt) => dt > now,
+            Err(_) => start_time > now.time(),
+        };
+        if not_started_yet {
+            base_date = add_days_checked(base_date, -7)?;
+        }
     }
-    if offset != 0 {
-        start = shift_days(start, offset as i64 * 7, start_time)?;
-    }
+    let start_date = if offset != 0 {
+        add_days_checked(base_date, i64::from(offset) * 7)?
+    } else {
+        base_date
+    };
+    let start = resolve_local(start_date, start_time)?;
     let span = (rule.end_day as i64 + 7 - rule.start_day as i64) % 7;
-    let mut end = resolve_local(start.date_naive() + Duration::days(span), end_time)?;
-    // The end is not later than the start, so this round spans a whole week.
+    let mut end_date = add_days_checked(start_date, span)?;
+    if span == 0 && end_time <= start_time {
+        end_date = add_days_checked(end_date, 7)?;
+    }
+    let mut end = resolve_local(end_date, end_time)?;
+    // Safety net for DST fall-back ambiguity where the resolved end is still not after start.
     if end <= start {
-        end = shift_days(end, 7, end_time)?;
+        end = resolve_local(add_days_checked(end_date, 7)?, end_time)?;
     }
     Ok((start, end))
 }

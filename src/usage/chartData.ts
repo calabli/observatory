@@ -31,7 +31,9 @@ export function isHourlyTrend(data: readonly { date: string }[]): boolean {
   if (/^\d{2}:\d{2}$/.test(data[0].date)) return true;
   if (data.length < 2) return false;
   const step = Date.parse(data[1].date) - Date.parse(data[0].date);
-  return Number.isFinite(step) && step > 0 && step < 24 * 60 * 60 * 1000;
+  // Use a 20h threshold instead of 24h so a 23-hour DST spring-forward day
+  // is not misclassified as an hourly bucket series.
+  return Number.isFinite(step) && step > 0 && step < 20 * 60 * 60 * 1000;
 }
 
 export function trendLabel(value: string, hourly: boolean): string {

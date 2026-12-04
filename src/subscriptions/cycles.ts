@@ -4,13 +4,10 @@ export type WeeklyRule = {
   endDay: number;
   endTime: string;
 };
-function localOccurrence(base: Date, day: number, time: string): Date {
+function parseWallTime(time: string): [number, number, number] {
   if (!/^\d{2}:\d{2}(:\d{2})?$/.test(time)) throw new Error("周期时间无效");
   const [hour, minute, second = 0] = time.split(":").map(Number);
   if (
-    !Number.isInteger(day) ||
-    day < 0 ||
-    day > 6 ||
     !Number.isInteger(hour) ||
     hour < 0 ||
     hour > 23 ||
@@ -22,25 +19,24 @@ function localOccurrence(base: Date, day: number, time: string): Date {
     second > 59
   )
     throw new Error("周期时间无效");
-  const date = new Date(base);
-  date.setHours(12, 0, 0, 0);
-  date.setDate(date.getDate() - ((date.getDay() - day + 7) % 7));
-  const expectedDate = date.getDate();
-  date.setHours(hour, minute, second, 0);
-  if (
-    date.getDate() !== expectedDate ||
-    date.getHours() !== hour ||
-    date.getMinutes() !== minute ||
-    date.getSeconds() !== second
-  )
-    throw new Error("该周期时间在本机时区不存在，请调整设置");
-  return date;
+  return [hour, minute, second];
 }
-function shiftWallTime(date: Date, days: number, time: string): Date {
-  const [hour, minute, second = 0] = time.split(":").map(Number);
-  const result = new Date(date);
-  result.setHours(12, 0, 0, 0);
-  result.setDate(result.getDate() + days);
+
+function resolveWallDateTime(
+  noonDate: Date,
+  hour: number,
+  minute: number,
+  second: number,
+): Date | null {
+  const result = new Date(
+    noonDate.getFullYear(),
+    noonDate.getMonth(),
+    noonDate.getDate(),
+    12,
+    0,
+    0,
+    0,
+  );
   const expected = result.getDate();
   result.setHours(hour, minute, second, 0);
   if (
@@ -49,36 +45,80 @@ function shiftWallTime(date: Date, days: number, time: string): Date {
     result.getMinutes() !== minute ||
     result.getSeconds() !== second
   )
-    throw new Error("该周期时间在本机时区不存在，请调整设置");
+    return null;
   return result;
 }
+
+function shiftCalendarDate(noonDate: Date, days: number): Date {
+  return new Date(
+    noonDate.getFullYear(),
+    noonDate.getMonth(),
+    noonDate.getDate() + days,
+    12,
+    0,
+    0,
+    0,
+  );
+}
+
 export function weeklyCycle(rule: WeeklyRule, now = new Date(), offset = 0) {
   if (
+    !Number.isInteger(rule.startDay) ||
+    rule.startDay < 0 ||
+    rule.startDay > 6 ||
     !Number.isInteger(rule.endDay) ||
     rule.endDay < 0 ||
     rule.endDay > 6 ||
-    !/^\d{2}:\d{2}(:\d{2})?$/.test(rule.endTime) ||
     !Number.isInteger(offset)
   )
     throw new Error("周期时间无效");
-  let start = localOccurrence(now, rule.startDay, rule.startTime);
-  if (start > now) start = shiftWallTime(start, -7, rule.startTime);
-  if (offset) start = shiftWallTime(start, offset * 7, rule.startTime);
-  const [hour, minute, second = 0] = rule.endTime.split(":").map(Number);
-  const endBase = new Date(start);
-  endBase.setHours(12, 0, 0, 0);
-  endBase.setDate(endBase.getDate() + ((rule.endDay - rule.startDay + 7) % 7));
-  const day = endBase.getDate();
-  endBase.setHours(hour, minute, second, 0);
-  if (
-    endBase.getDate() !== day ||
-    endBase.getHours() !== hour ||
-    endBase.getMinutes() !== minute ||
-    endBase.getSeconds() !== second
-  )
-    throw new Error("该周期时间在本机时区不存在，请调整设置");
-  const end =
-    endBase <= start ? shiftWallTime(endBase, 7, rule.endTime) : endBase;
+  const [sh, sm, ss] = parseWallTime(rule.startTime);
+  const [eh, em, es] = parseWallTime(rule.endTime);
+
+  // Shift calendar dates before resolving local wall-clock time so a DST gap
+  // in the current week does not break historical or future cycle offsets.
+  const back = (now.getDay() - rule.startDay + 7) % 7;
+  let baseDay = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() - back,
+    12,
+    0,
+    0,
+    0,
+  );
+  if (back === 0) {
+    const resolvedToday = resolveWallDateTime(baseDay, sh, sm, ss);
+    const startSec = sh * 3600 + sm * 60 + ss;
+    const nowSec =
+      now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+    const notStartedYet = resolvedToday
+      ? resolvedToday.getTime() > now.getTime()
+      : startSec > nowSec;
+    if (notStartedYet) {
+      baseDay = shiftCalendarDate(baseDay, -7);
+    }
+  }
+  const startDayDate = offset
+    ? shiftCalendarDate(baseDay, offset * 7)
+    : baseDay;
+  const start = resolveWallDateTime(startDayDate, sh, sm, ss);
+  if (!start) throw new Error("该周期时间在本机时区不存在，请调整设置");
+
+  const span = (rule.endDay - rule.startDay + 7) % 7;
+  let endDayDate = shiftCalendarDate(startDayDate, span);
+  const startSec = sh * 3600 + sm * 60 + ss;
+  const endSec = eh * 3600 + em * 60 + es;
+  if (span === 0 && endSec <= startSec) {
+    endDayDate = shiftCalendarDate(endDayDate, 7);
+  }
+  let end = resolveWallDateTime(endDayDate, eh, em, es);
+  if (!end) throw new Error("该周期时间在本机时区不存在，请调整设置");
+  if (end <= start) {
+    endDayDate = shiftCalendarDate(endDayDate, 7);
+    end = resolveWallDateTime(endDayDate, eh, em, es);
+    if (!end) throw new Error("该周期时间在本机时区不存在，请调整设置");
+  }
   return { start, end };
 }
 export function localDate(value = new Date()) {
@@ -194,25 +234,30 @@ export function cycleOffsetRange(
     }
   };
 
-  // Walk backwards: a cycle entirely before the start date has no
-  // intersection, and earlier ones are even further away.
-  let min = 0;
-  for (let offset = 0; offset > -400; offset--) {
+  const startMs = start.getTime();
+  const endMs = end.getTime();
+  const weekMs = 7 * 86_400_000;
+  // Bracket the window directly so expired subscriptions allow negative `max`
+  // and future subscriptions allow positive `min` instead of pinning to 0.
+  const lowBound = Math.max(
+    -400,
+    Math.floor((startMs - now.getTime()) / weekMs) - 3,
+  );
+  const highBound = Math.min(
+    400,
+    Math.ceil((endMs - now.getTime()) / weekMs) + 3,
+  );
+  let min: number | null = null;
+  let max: number | null = null;
+  for (let offset = lowBound; offset <= highBound; offset++) {
     const cycle = cycleAt(offset);
-    if (!cycle) break;
-    if (cycle.end.getTime() <= start.getTime()) break;
-    min = offset;
+    if (!cycle) continue;
+    if (cycle.end.getTime() > startMs && cycle.start.getTime() < endMs) {
+      if (min === null) min = offset;
+      max = offset;
+    }
   }
-
-  // Walk forwards: a cycle entirely after the expiry has no intersection.
-  let max = 0;
-  for (let offset = 0; offset < 400; offset++) {
-    const cycle = cycleAt(offset);
-    if (!cycle) break;
-    if (cycle.start.getTime() >= end.getTime()) break;
-    max = offset;
-  }
-
+  if (min === null || max === null) return { min: 0, max: 0 };
   return { min, max };
 }
 

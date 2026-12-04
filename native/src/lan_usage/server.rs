@@ -16,19 +16,97 @@ use axum::{
     Json, Router,
 };
 use serde::Deserialize;
-use std::sync::Arc;
-use tokio::sync::watch;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{watch, Semaphore};
+
+/// Maximum concurrent activity-log blocking tasks spawned by incoming HTTP requests.
+const MAX_INFLIGHT_ACTIVITY_LOGS: usize = 64;
+static INFLIGHT_ACTIVITY_LOGS: AtomicUsize = AtomicUsize::new(0);
+
+/// Maximum concurrent outbound pairing handshakes (`POST /api/lan/pair`).
+const MAX_CONCURRENT_PAIR_REQUESTS: usize = 4;
+static PAIR_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+
+fn pair_semaphore() -> &'static Semaphore {
+    PAIR_SEMAPHORE.get_or_init(|| Semaphore::new(MAX_CONCURRENT_PAIR_REQUESTS))
+}
+
+/// Per-process boot identifier paired with `export_epoch` in `/api/lan/usage/fingerprint`
+/// so peers detect server restarts even when `export_epoch` resets to 0.
+fn process_boot_id() -> &'static str {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
+/// Simple per-IP burst limiter for authentication failures and pairing attempts.
+static AUTH_FAIL_TRACKER: OnceLock<Mutex<HashMap<String, (std::time::Instant, u32)>>> =
+    OnceLock::new();
+
+fn auth_fail_tracker() -> &'static Mutex<HashMap<String, (std::time::Instant, u32)>> {
+    AUTH_FAIL_TRACKER.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const AUTH_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_AUTH_FAILS_PER_WINDOW: u32 = 30;
+
+fn is_ip_rate_limited(ip: &str) -> bool {
+    let Ok(mut map) = auth_fail_tracker().lock() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    if map.len() > 256 {
+        map.retain(|_, (at, _)| now.duration_since(*at) < AUTH_FAIL_WINDOW);
+    }
+    map.get(ip).is_some_and(|(at, count)| {
+        now.duration_since(*at) < AUTH_FAIL_WINDOW && *count >= MAX_AUTH_FAILS_PER_WINDOW
+    })
+}
+
+fn record_auth_failure(ip: &str) {
+    let Ok(mut map) = auth_fail_tracker().lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let entry = map.entry(ip.to_string()).or_insert((now, 0));
+    if now.duration_since(entry.0) >= AUTH_FAIL_WINDOW {
+        *entry = (now, 1);
+    } else {
+        entry.1 = entry.1.saturating_add(1);
+    }
+}
+
+fn truncate_str(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_string()
+    } else {
+        let head: String = value.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
 
 /// The handle of the running LAN service.
 pub struct LanServerHandle {
     pub port: u16,
     stop_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
 }
 
 impl LanServerHandle {
-    /// Stop the HTTP service and the UDP replies.
+    /// Signal the HTTP service and the UDP replies to stop without awaiting completion.
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
+    }
+
+    /// Stop the HTTP service and UDP responder and wait briefly until both release their sockets.
+    pub async fn stop_and_wait(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wait_for_stop(self.done_rx),
+        )
+        .await;
     }
 }
 
@@ -82,6 +160,15 @@ pub async fn start_with_lock(
     let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
 
     let (stop_tx, _initial_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
+
+    let udp_socket = match tokio::net::UdpSocket::bind(("0.0.0.0", bound_port)).await {
+        Ok(socket) => Some(socket),
+        Err(e) => {
+            log::warn!("局域网发现端口 {bound_port} 绑定失败: {e}");
+            None
+        }
+    };
 
     let http_stop = stop_tx.subscribe();
     let http_task = tokio::spawn(async move {
@@ -100,19 +187,21 @@ pub async fn start_with_lock(
     let udp_stop = stop_tx.subscribe();
     let udp_db = db;
     let udp_task = tokio::spawn(async move {
-        if let Err(e) = run_discovery_responder(udp_db, bound_port, udp_stop).await {
-            log::warn!("局域网发现应答服务退出: {e}");
+        if let Some(socket) = udp_socket {
+            run_discovery_responder(udp_db, socket, udp_stop).await;
         }
     });
 
     tokio::spawn(async move {
         let _ = http_task.await;
         let _ = udp_task.await;
+        let _ = done_tx.send(true);
     });
 
     Ok(LanServerHandle {
         port: bound_port,
         stop_tx,
+        done_rx,
     })
 }
 
@@ -147,21 +236,39 @@ async fn log_request(
 ) -> axum::response::Response {
     use axum::body::HttpBody;
     let started = std::time::Instant::now();
-    let method = request.method().to_string();
-    let path = request.uri().path().to_string();
-    let query = request.uri().query().map(str::to_string);
+    let method = truncate_str(request.method().as_str(), 16);
+    let path = truncate_str(request.uri().path(), 160);
+    let query = request.uri().query().map(|q| truncate_str(q, 256));
     let remote = request
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip().to_string());
-    let device = header(request.headers(), "x-observatory-device");
-    let with_api_key = !header(request.headers(), "x-api-key").is_empty();
+    let device = truncate_str(&header(request.headers(), "x-observatory-device"), 128);
+    let with_api_key = !extract_api_key(request.headers()).is_empty();
     let response = next.run(request).await;
     let status = response.status().as_u16();
+    if matches!(status, 401 | 403) {
+        if let Some(ip) = remote.as_deref() {
+            record_auth_failure(ip);
+        }
+    }
     let bytes = response.body().size_hint().exact();
     let duration_ms = started.elapsed().as_millis() as i64;
+    // Drop excess logs under flood instead of saturating Tokio's blocking pool or db.conn.
+    let inflight = INFLIGHT_ACTIVITY_LOGS.fetch_add(1, Ordering::Relaxed);
+    if inflight >= MAX_INFLIGHT_ACTIVITY_LOGS {
+        INFLIGHT_ACTIVITY_LOGS.fetch_sub(1, Ordering::Relaxed);
+        return response;
+    }
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                INFLIGHT_ACTIVITY_LOGS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _guard = Guard;
         // Only states which credential the request carried; whether the credential is valid shows in the status code (401/403 means invalid).
         let caller = if with_api_key {
             "携带 API 密钥".to_string()
@@ -233,12 +340,28 @@ fn header(headers: &HeaderMap, name: &str) -> String {
         .to_owned()
 }
 
+fn extract_api_key(headers: &HeaderMap) -> String {
+    let direct = header(headers, "x-api-key");
+    if !direct.is_empty() {
+        return direct;
+    }
+    let auth = header(headers, "authorization");
+    let trimmed = auth.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+    {
+        return rest.trim().to_owned();
+    }
+    String::new()
+}
+
 /// Validate an API key or a pairing token. Reading the settings needs the connection lock,
 /// so it goes to the blocking thread pool instead of stalling a tokio worker while a scan
 /// holds the lock.
 async fn api_caller(state: &ServerState, headers: &HeaderMap) -> Result<Caller, ApiHandlerError> {
     let (key, peer, token) = (
-        header(headers, "x-api-key"),
+        extract_api_key(headers),
         header(headers, "x-observatory-device"),
         header(headers, "x-observatory-token"),
     );
@@ -523,7 +646,10 @@ async fn info_handler(
     let info = tokio::task::spawn_blocking(move || identity::device_info(&db))
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "任务失败".into()))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| {
+            log::warn!("读取本机身份失败: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "读取本机身份失败".into())
+        })?;
     Ok(Json(info))
 }
 
@@ -540,26 +666,27 @@ async fn usage_handler(
     let export = tokio::task::spawn_blocking(move || storage::export_local_usage(&db))
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "任务失败".into()))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| {
+            log::warn!("导出本机用量失败: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "导出本机用量失败".into())
+        })?;
     Ok(Json(export))
 }
 
 /// `GET /api/lan/usage/fingerprint`: the write epoch fingerprint of the local usage content.
 ///
 /// It lets the client compare before it pulls in every round: it uses the export epoch
-/// (`Database::export_epoch`), which only changes when data that ends up in the export is
-/// written (the local detail records, the daily rollups, the providers, the sharing
-/// settings). The copies synced in from other devices do not count -- otherwise two mutually
-/// paired devices would change their own fingerprint because they stored each other's data
-/// and would download everything from each other forever. It is a pure atomic read and does
-/// not touch the database; older clients do not request it, so there is no compatibility
-/// impact.
+/// (`Database::export_epoch`), paired with a per-process `boot` identifier so restarts
+/// (which reset the in-memory atomic counter to 0) are always detected by peers.
 async fn usage_fingerprint_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
     authorized(&state, &headers).await?;
-    Ok(Json(serde_json::json!({"epoch": state.db.export_epoch()})))
+    Ok(Json(serde_json::json!({
+        "epoch": state.db.export_epoch(),
+        "boot": process_boot_id(),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -576,6 +703,55 @@ async fn pair_handler(
     Json(req): Json<PairRequest>,
 ) -> Result<Json<serde_json::Value>, HandlerError> {
     let host = address.ip().to_string();
+    if is_ip_rate_limited(&host) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "配对尝试过于频繁，请稍后再试".into(),
+        ));
+    }
+    if req.port == 0
+        || req.device_id.is_empty()
+        || req.device_id.len() > 128
+        || req.code.len() != 6
+        || !req.code.bytes().all(|b| b.is_ascii_digit())
+        || req.reverse_token.len() != 64
+        || !req.reverse_token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err((StatusCode::BAD_REQUEST, "配对请求参数无效".into()));
+    }
+    let _permit = pair_semaphore().try_acquire().map_err(|_| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "当前配对请求过多，请稍后再试".into(),
+        )
+    })?;
+    // Verify a pairing code is active and reject self-pairing BEFORE making any outbound
+    // HTTP callback to the connecting IP.
+    {
+        let db = state.db.clone();
+        let peer_id = req.device_id.clone();
+        let precheck = tokio::task::spawn_blocking(move || -> Result<(bool, bool), AppError> {
+            let own = identity::device_id(&db)?;
+            let is_self = own == peer_id;
+            let active = pairing::has_active_code(&db);
+            Ok((is_self, active))
+        })
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "任务失败".to_string()))?
+        .map_err(|e| {
+            log::warn!("配对预检失败: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "配对预检失败".to_string(),
+            )
+        })?;
+        if precheck.0 {
+            return Err((StatusCode::BAD_REQUEST, "不能与本机配对".into()));
+        }
+        if !precheck.1 {
+            return Err((StatusCode::FORBIDDEN, "配对码无效或已过期".into()));
+        }
+    }
     let info = tokio::time::timeout(
         std::time::Duration::from_secs(4),
         super::client::fetch_info(&host, req.port),
@@ -620,6 +796,9 @@ async fn pair_handler(
     let db = state.db.clone();
     let peer = req.device_id.clone();
     tokio::spawn(async move {
+        // Give the initiator a moment to persist our reverse grant after receiving HTTP 200
+        // so our first reverse pull does not race ahead and trip 403.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         let _ = super::client::sync_device(&db, &peer).await;
     });
     Ok(Json(serde_json::json!({"token": token})))
@@ -646,13 +825,27 @@ async fn revoke_handler(
     let peer = authorized(&state, &headers).await?;
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-        pairing::revoke(&db, &peer)?;
-        db.delete_setting(&format!("lan_outgoing_token_v1:{peer}"))?;
-        storage::remove_device(&db, &peer)
+        pairing::revoke_both_atomic(&db, &peer)?;
+        // Preserve locally archived read-only snapshots (enabled && !sync_enabled),
+        // while cleaning up active sync or disabled peer registrations.
+        let keep_readonly_archive = super::storage::list_devices(&db)?
+            .into_iter()
+            .find(|d| d.device_id == peer)
+            .is_some_and(|d| d.enabled && !d.sync_enabled && d.has_snapshot);
+        if !keep_readonly_archive {
+            super::storage::remove_device(&db, &peer)?;
+        }
+        Ok(())
     })
     .await
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "任务失败".to_string()))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| {
+        log::warn!("撤销对端配对凭证失败: {e}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "撤销授权失败".to_string(),
+        )
+    })?;
     Ok(Json(true))
 }
 #[derive(Deserialize)]
@@ -672,15 +865,39 @@ async fn scan_handler(
         .jobs
         .start(&peer, &req.key, move || async move {
             let _guard = lock.lock().await;
-            let enabled = crate::api::read_enabled_sources(&db).map_err(|e| e.to_string())?;
-            let result = tokio::task::spawn_blocking(move || {
-                let trigger =
-                    crate::activity::ScanTrigger::Remote(storage::device_label(&db, &requester));
-                crate::api::scan_database(&db, &enabled, trigger)
-            })
+            let result = tokio::task::spawn_blocking(
+                move || -> Result<crate::services::session_usage::SessionSyncResult, String> {
+                    let enabled = crate::api::read_enabled_sources(&db).map_err(|e| {
+                        log::warn!("读取本地数据源失败: {e}");
+                        "读取本地数据源失败".to_string()
+                    })?;
+                    let shared = identity::share_settings(&db).shared_app_types;
+                    let scoped: Vec<String> = enabled
+                        .into_iter()
+                        .filter(|app| shared.contains(app))
+                        .collect();
+                    let trigger = crate::activity::ScanTrigger::Remote(storage::device_label(
+                        &db, &requester,
+                    ));
+                    Ok(crate::api::scan_database(&db, &scoped, trigger))
+                },
+            )
             .await
-            .map_err(|e| e.to_string())?;
-            Ok((result.imported, result.errors))
+            .map_err(|_| "远端扫描任务执行失败".to_string())??;
+            let sanitized_errors = if result.errors.is_empty() {
+                Vec::new()
+            } else {
+                log::warn!(
+                    "远端触发的本地扫描出现 {} 条错误: {:?}",
+                    result.errors.len(),
+                    result.errors
+                );
+                vec![format!(
+                    "对端部分共享数据源扫描失败（{} 项）",
+                    result.errors.len()
+                )]
+            };
+            Ok((result.imported, sanitized_errors))
         })
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(job))
@@ -701,37 +918,36 @@ async fn scan_status_handler(
 /// UDP discovery reply: when a probe packet arrives, send the local identity back to the sender.
 async fn run_discovery_responder(
     db: Arc<Database>,
-    port: u16,
-    stop_rx: watch::Receiver<bool>,
-) -> Result<(), AppError> {
-    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", port))
-        .await
-        .map_err(|e| AppError::Message(format!("局域网发现端口 {port} 绑定失败: {e}")))?;
+    socket: tokio::net::UdpSocket,
+    mut stop_rx: watch::Receiver<bool>,
+) {
     let mut buf = vec![0u8; 512];
+    if *stop_rx.borrow() {
+        return;
+    }
     loop {
-        // Check the flag before receiving: stop() may already have been called before the loop was entered.
-        if *stop_rx.borrow() {
-            return Ok(());
-        }
-        // Wrap it in a timeout instead of using select!: borrowing stop_rx again inside a select!
-        // branch hits the borrow checker, and the changed() branch and the borrow() here cannot
-        // hold this receiver at the same time.
-        let received = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            socket.recv_from(&mut buf),
-        )
-        .await;
-        let Ok(Ok((len, peer))) = received else {
+        let received = tokio::select! {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = socket.recv_from(&mut buf) => res,
+        };
+        let Ok((len, peer)) = received else {
             continue;
         };
         let probe = String::from_utf8_lossy(&buf[..len]);
         if !probe.trim().starts_with(super::DISCOVERY_MAGIC) {
             continue;
         }
-        // Do not answer when the identity cannot be read: the other side will broadcast again.
-        // Go through the short TTL cache so that the broadcast packets do not grab the connection
-        // lock one by one.
-        if let Ok(info) = identity::device_info_cached(&db) {
+        // Read identity through the short TTL cache on the blocking pool so a cache miss
+        // never stalls a Tokio worker when a scan holds the SQLite connection lock.
+        let db_for_info = db.clone();
+        if let Ok(Ok(info)) =
+            tokio::task::spawn_blocking(move || identity::device_info_cached(&db_for_info)).await
+        {
             if let Ok(payload) = serde_json::to_vec(&info) {
                 let _ = socket.send_to(&payload, peer).await;
             }

@@ -17,15 +17,35 @@ const SETTING_AUTO_SYNC_INTERVAL: &str = "lan_auto_sync_interval_secs";
 /// The device_id has to stay stable across restarts, otherwise the peer treats the machine
 /// as a new device every time and the historical usage is split in two.
 pub fn device_id(db: &Database) -> Result<String, AppError> {
-    if let Some(existing) = db.get_setting(SETTING_DEVICE_ID)? {
-        let trimmed = existing.trim().to_string();
-        if !trimmed.is_empty() {
+    use rusqlite::{params, OptionalExtension};
+    db.with_connection(|conn| {
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [SETTING_DEVICE_ID],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(trimmed) = existing
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
             return Ok(trimmed);
         }
-    }
-    let generated = uuid::Uuid::new_v4().to_string();
-    db.set_setting(SETTING_DEVICE_ID, &generated)?;
-    Ok(generated)
+        let generated = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE TRIM(settings.value) = ''",
+            params![SETTING_DEVICE_ID, generated],
+        )?;
+        let stored: String = conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [SETTING_DEVICE_ID],
+            |r| r.get(0),
+        )?;
+        Ok(stored.trim().to_string())
+    })
 }
 
 /// The host name, falling back to "cc-switch" when it cannot be determined.
@@ -144,29 +164,38 @@ pub fn share_settings(db: &Database) -> LanShareSettings {
 
 /// Save the LAN sharing settings.
 pub fn save_share_settings(db: &Database, settings: &LanShareSettings) -> Result<(), AppError> {
+    use crate::database::lock_conn;
+    use rusqlite::params;
     let selected = super::normalize_shared_app_types(&settings.shared_app_types);
     let json = serde_json::to_string(&selected)
         .map_err(|e| AppError::Message(format!("保存共享来源失败: {e}")))?;
-    db.set_setting(SETTING_SHARED_APP_TYPES, &json)?;
-    db.set_setting(
-        SETTING_SHARE_ENABLED,
-        if settings.enabled { "true" } else { "false" },
-    )?;
     let port = if settings.port == 0 {
         DEFAULT_PORT
     } else {
         settings.port
     };
-    db.set_setting(SETTING_SHARE_PORT, &port.to_string())?;
-    db.set_setting(SETTING_DEVICE_NAME, settings.device_name.trim())?;
-    db.set_setting(
-        SETTING_AUTO_SYNC,
-        if settings.auto_sync { "true" } else { "false" },
-    )?;
-    db.set_setting(
-        SETTING_AUTO_SYNC_INTERVAL,
-        &settings.auto_sync_interval_secs.to_string(),
-    )?;
+    let enabled = if settings.enabled { "true" } else { "false" };
+    let auto_sync = if settings.auto_sync { "true" } else { "false" };
+    let port_str = port.to_string();
+    let name = settings.device_name.trim().to_string();
+    let interval = settings.auto_sync_interval_secs.to_string();
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    for (key, value) in [
+        (SETTING_SHARED_APP_TYPES, json.as_str()),
+        (SETTING_SHARE_ENABLED, enabled),
+        (SETTING_SHARE_PORT, port_str.as_str()),
+        (SETTING_DEVICE_NAME, name.as_str()),
+        (SETTING_AUTO_SYNC, auto_sync),
+        (SETTING_AUTO_SYNC_INTERVAL, interval.as_str()),
+    ] {
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

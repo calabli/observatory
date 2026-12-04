@@ -611,21 +611,51 @@ fn resolve_monitors(app: &tauri::AppHandle) -> Vec<ResolvedMonitor> {
 
             #[cfg(target_os = "macos")]
             let (name, has_notch, notch_width, menu_bar_height, cocoa_frame, cocoa_visible) = {
+                // Convert AppKit bottom-left screen origins into top-left logical coordinates
+                // so identical dual monitors are matched by position instead of swapping.
+                let primary_cocoa_h = mac_screens
+                    .iter()
+                    .find(|s| s.cocoa_frame.0.abs() < 1.0 && s.cocoa_frame.1.abs() < 1.0)
+                    .or_else(|| mac_screens.first())
+                    .map(|s| s.cocoa_frame.3)
+                    .unwrap_or(0.0);
+                let mon_logical_x = pos.x as f64 / safe_scale;
+                let mon_logical_y = pos.y as f64 / safe_scale;
+                let pos_matches = |s: &MacScreenMetrics| {
+                    let s_top_left_x = s.cocoa_frame.0;
+                    let s_top_left_y = primary_cocoa_h - (s.cocoa_frame.1 + s.cocoa_frame.3);
+                    (s_top_left_x - mon_logical_x).abs() <= 2.5
+                        && (s_top_left_y - mon_logical_y).abs() <= 2.5
+                };
+                let size_matches = |s: &MacScreenMetrics| {
+                    s.logical_w.abs_diff(logical_w) <= 2 && s.logical_h.abs_diff(logical_h) <= 2
+                };
+
                 let matched_idx = mac_screens
                     .iter()
                     .enumerate()
                     .find(|(mi, s)| {
                         !used_mac[*mi]
                             && s.name == fallback_name
-                            && s.logical_w.abs_diff(logical_w) <= 2
-                            && s.logical_h.abs_diff(logical_h) <= 2
+                            && size_matches(s)
+                            && pos_matches(s)
+                    })
+                    .or_else(|| {
+                        mac_screens
+                            .iter()
+                            .enumerate()
+                            .find(|(mi, s)| !used_mac[*mi] && size_matches(s) && pos_matches(s))
                     })
                     .or_else(|| {
                         mac_screens.iter().enumerate().find(|(mi, s)| {
-                            !used_mac[*mi]
-                                && s.logical_w.abs_diff(logical_w) <= 2
-                                && s.logical_h.abs_diff(logical_h) <= 2
+                            !used_mac[*mi] && s.name == fallback_name && size_matches(s)
                         })
+                    })
+                    .or_else(|| {
+                        mac_screens
+                            .iter()
+                            .enumerate()
+                            .find(|(mi, s)| !used_mac[*mi] && size_matches(s))
                     })
                     .or_else(|| {
                         (idx < mac_screens.len() && !used_mac[idx])
@@ -1040,8 +1070,46 @@ fn position_window_on_monitor(
 /// settings or the tray menu would hang instead of showing it.
 #[cfg(desktop)]
 pub fn schedule_window_layout(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LAYOUT_PENDING: AtomicBool = AtomicBool::new(false);
+    static LAYOUT_RUNNING: AtomicBool = AtomicBool::new(false);
+
+    struct ResetRunningOnPanic(&'static AtomicBool);
+    impl Drop for ResetRunningOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    LAYOUT_PENDING.store(true, Ordering::SeqCst);
+    if LAYOUT_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
     let app = app.clone();
-    std::thread::spawn(move || apply_window_layout(&app));
+    std::thread::spawn(move || {
+        let _panic_guard = ResetRunningOnPanic(&LAYOUT_RUNNING);
+        loop {
+            LAYOUT_PENDING.store(false, Ordering::SeqCst);
+            apply_window_layout(&app);
+            if !LAYOUT_PENDING.load(Ordering::SeqCst) {
+                LAYOUT_RUNNING.store(false, Ordering::SeqCst);
+                if LAYOUT_PENDING.load(Ordering::SeqCst)
+                    && LAYOUT_RUNNING
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+    });
 }
 
 /// Places (creating when needed) one bar window per selected monitor. Never call it on the

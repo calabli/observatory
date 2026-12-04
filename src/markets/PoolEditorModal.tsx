@@ -101,6 +101,7 @@ export function PoolEditorModal({
   const [showAllRows, setShowAllRows] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const searchWrapRef = useRef<HTMLDivElement>(null);
+  const prevPoolIdRef = useRef(pool?.id);
   const titleId = useId();
 
   useEffect(() => {
@@ -110,7 +111,14 @@ export function PoolEditorModal({
     setFilterText("");
     setFilterSector("ALL");
     setShowAllRows(false);
-  }, [pool?.id, pool?.name, pool?.description]);
+    if (prevPoolIdRef.current !== pool?.id) {
+      prevPoolIdRef.current = pool?.id;
+      const firstSector = pool?.items
+        .map((it) => it.sector?.trim())
+        .find((s): s is string => Boolean(s));
+      setTargetSector(firstSector || "自定义");
+    }
+  }, [pool?.id, pool?.name, pool?.description, pool?.items]);
 
   useEffect(() => {
     if (!isWatchlist && sectors.length > 0 && !targetSector.trim()) {

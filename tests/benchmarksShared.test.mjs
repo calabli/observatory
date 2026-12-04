@@ -348,3 +348,83 @@ test("matchLocalUsage matches local reasoningEffort to exact benchmark tier vari
   ]);
   assert.equal(matched.get("opus-max")?.requests, 5);
 });
+
+test("matchLocalUsage does not conflate distinct model tiers and weights measured speed accurately", () => {
+  const benchmarks = [
+    {
+      id: "o3-base",
+      name: "o3",
+      slug: "o3",
+      creatorName: "OpenAI",
+      intelligenceIndex: 70,
+    },
+    {
+      id: "gpt-5-base",
+      name: "GPT-5",
+      slug: "gpt-5",
+      creatorName: "OpenAI",
+      intelligenceIndex: 75,
+    },
+  ];
+  const matched = matchLocalUsage(benchmarks, [
+    {
+      model: "o3-mini",
+      requestCount: 10,
+      totalTokens: 10000,
+      totalCost: "0.50",
+      avgCostPerRequest: "0.05",
+      successRate: 100,
+    },
+    {
+      model: "gpt-5-mini",
+      requestCount: 10,
+      totalTokens: 10000,
+      totalCost: "0.50",
+      avgCostPerRequest: "0.05",
+      successRate: 100,
+    },
+    // First bucket has 100 requests without speed measurements
+    {
+      model: "gpt-5",
+      reasoningEffort: "high",
+      requestCount: 100,
+      totalTokens: 100000,
+      totalCost: "5.00",
+      avgCostPerRequest: "0.05",
+      successRate: 100,
+    },
+    // Second bucket has 10 measured requests at 100 tok/s (exact)
+    {
+      model: "gpt-5",
+      reasoningEffort: "medium",
+      requestCount: 10,
+      totalTokens: 10000,
+      totalCost: "1.00",
+      avgCostPerRequest: "0.10",
+      successRate: 100,
+      speedOutputTokens: 10000,
+      speedGenerationMs: 100000,
+    },
+    // Third bucket has 10 estimated requests at 60 tok/s (estimated)
+    {
+      model: "gpt-5",
+      reasoningEffort: "low",
+      requestCount: 10,
+      totalTokens: 10000,
+      totalCost: "1.00",
+      avgCostPerRequest: "0.10",
+      successRate: 100,
+      estSpeedOutputTokens: 6000,
+      estSpeedDurationMs: 100000,
+    },
+  ]);
+
+  assert.equal(matched.has("o3-base"), false);
+  const g5 = matched.get("gpt-5-base");
+  assert.ok(g5);
+  assert.equal(g5.requests, 120);
+  // Weighted over the 10 + 10 = 20 measured requests -> 80 tok/s (not diluted by 100 unmeasured)
+  assert.ok(Math.abs(g5.localSpeedTps - 80) < 0.01);
+  // Estimated flag stays true because one contributing bucket was estimated
+  assert.equal(g5.localSpeedEstimated, true);
+});

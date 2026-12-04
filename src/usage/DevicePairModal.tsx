@@ -201,9 +201,13 @@ export function DevicePairModal({
 
   const submitManual = () => {
     if (!normalizedManual || code.length !== 6 || connecting) return;
+    // Let any user-edited `:port` in the input win; only fall back to the saved repair port
+    // when the user entered a bare host without a port suffix.
+    const withoutScheme = normalizedManual.replace(/^https?:\/\//i, "");
+    const hasPortInInput = /:\d+\/?$/.test(withoutScheme);
     onConnect({
       host: normalizedManual,
-      port: isRepair ? repairTarget?.port : undefined,
+      port: isRepair && !hasPortInInput ? repairTarget?.port : undefined,
       code,
       readOnlyAfterSync,
     });
