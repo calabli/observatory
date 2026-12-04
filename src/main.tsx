@@ -77,6 +77,7 @@ import "./activity/activity.css";
 import { waveColor } from "./theme/wave";
 import { formatTokens } from "./usage/ui";
 import { trendTokens } from "./usage/chartData";
+import { ModelUsagePanel } from "./overview/ModelUsagePanel";
 import {
   countSyncFailures,
   usagePeers,
@@ -729,6 +730,7 @@ function App() {
           icon={Radio}
         />
       </div>
+      <ModelUsagePanel dayKey={dayKey} refreshInterval={refreshInterval} />
       <div className="overview-grid">
         <Panel title="近 7 天用量" sub="每日总 Token · 本机">
           {weekTrends.length ? (

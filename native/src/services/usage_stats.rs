@@ -43,6 +43,25 @@ pub struct UsageSummaryByApp {
     pub summary: UsageSummary,
 }
 
+/// Overview row keyed by the model ID recorded in usage, independent of pricing aliases.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelUsageRow {
+    model_id: String,
+    request_count: u64,
+    total_tokens: u64,
+    total_cost: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelUsageOverview {
+    models: Vec<ModelUsageRow>,
+    total_requests: u64,
+    total_tokens: u64,
+    total_cost: String,
+}
+
 /// Helper: compute (real_total, hit_rate) from the four token counters.
 /// All inputs must already be cache-normalized (i.e. input excludes cache).
 pub(crate) fn derive_real_total_and_hit_rate(
@@ -1520,6 +1539,69 @@ impl Database {
             model,
             None,
         )
+    }
+
+    pub(crate) fn overview_model_usage_on_conn(
+        conn: &Connection,
+        start: i64,
+        end: i64,
+    ) -> Result<ModelUsageOverview, AppError> {
+        let mut report = ModelUsageOverview {
+            models: Vec::new(),
+            total_requests: 0,
+            total_tokens: 0,
+            total_cost: "0.000000".to_string(),
+        };
+        if start > end {
+            return Ok(report);
+        }
+        let detail_filter =
+            effective_usage_log_filter_for_range(conn, "l", Some(start), Some(end))?;
+        let bounds = compute_rollup_date_bounds(Some(start), Some(end))?;
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(start), Box::new(end)];
+        let mut rollup_conditions = Vec::new();
+        push_rollup_date_filters(&mut rollup_conditions, &mut params, "r.date", &bounds);
+        let rollup_where = rollup_conditions.join(" AND ");
+        let detail_tokens = real_total_tokens_sql("l");
+        let rollup_tokens = real_total_tokens_sql("r");
+        let sql = format!(
+            "SELECT model_id, SUM(requests), SUM(tokens), SUM(cost) AS total_cost
+             FROM (
+                 SELECT l.model AS model_id, COUNT(*) AS requests,
+                        SUM({detail_tokens}) AS tokens,
+                        SUM(CAST(l.total_cost_usd AS REAL)) AS cost
+                 FROM proxy_request_logs l
+                 WHERE l.created_at BETWEEN ? AND ? AND {detail_filter}
+                 GROUP BY l.model
+                 UNION ALL
+                 SELECT r.model, SUM(r.request_count), SUM({rollup_tokens}),
+                        SUM(CAST(r.total_cost_usd AS REAL))
+                 FROM usage_daily_rollups r
+                 WHERE {rollup_where}
+                 GROUP BY r.model
+             )
+             GROUP BY model_id
+             ORDER BY total_cost DESC, model_id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+        let mut total_cost = 0.0;
+        while let Some(row) = rows.next()? {
+            let request_count = row.get(1)?;
+            let total_tokens = row.get(2)?;
+            let cost: f64 = row.get(3)?;
+            report.models.push(ModelUsageRow {
+                model_id: row.get(0)?,
+                request_count,
+                total_tokens,
+                total_cost: format!("{cost:.6}"),
+            });
+            report.total_requests += request_count;
+            report.total_tokens += total_tokens;
+            total_cost += cost;
+        }
+        report.total_cost = format!("{total_cost:.6}");
+        Ok(report)
     }
 
     pub(crate) fn usage_summary_by_app_with_effort_on_conn(

@@ -524,6 +524,105 @@ test("Usage quota distinguishes a failed read from a zero balance", async ({
   await expect(quota).toContainText("$0.00 / $100.00 (0.0%)");
 });
 
+test("Overview ranks exact model IDs for the chosen time and device scope", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date("2026-12-04T12:00:00+08:00"));
+  const bounds = await page.evaluate(() => {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const week = new Date(today);
+    week.setDate(week.getDate() - 6);
+    return { today: today.getTime() / 1000, week: week.getTime() / 1000 };
+  });
+  const scopes: Array<{ startDate: number; multiDevice: boolean }> = [];
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op !== "overview_model_usage") return route.fallback();
+    scopes.push(args);
+    const models =
+      args.startDate === bounds.week && args.multiDevice
+        ? [
+            {
+              modelId: "fixture/remote-model-v1",
+              requestCount: 10,
+              totalTokens: 200,
+              totalCost: "42.00",
+            },
+          ]
+        : [
+            {
+              modelId: "fixture/model-v1",
+              requestCount: 20,
+              totalTokens: 4000,
+              totalCost: "9.00",
+            },
+            {
+              modelId: "fixture/model-v2",
+              requestCount: 1,
+              totalTokens: 120,
+              totalCost: "1.00",
+            },
+            ...Array.from({ length: 5 }, (_, index) => ({
+              modelId: `fixture/alternate-${index + 1}`,
+              requestCount: index + 2,
+              totalTokens: 100,
+              totalCost: "0",
+            })),
+          ];
+    await route.fulfill({
+      json: {
+        result: {
+          models,
+          totalRequests: models.reduce(
+            (sum, model) => sum + model.requestCount,
+            0,
+          ),
+          totalTokens: models.reduce(
+            (sum, model) => sum + model.totalTokens,
+            0,
+          ),
+          totalCost: models
+            .reduce((sum, model) => sum + Number(model.totalCost), 0)
+            .toFixed(2),
+        },
+      },
+    });
+  });
+  await page.reload();
+  const panel = page.getByRole("region", { name: "模型用量" });
+  const firstModel = panel.locator("tbody tr").first().getByRole("rowheader");
+  await expect(firstModel).toHaveText("fixture/model-v1");
+  await expect(panel.locator("tfoot")).toContainText("$10.00");
+  await expect(panel.locator("tbody tr")).toHaveCount(6);
+  await panel.getByRole("button", { name: "显示全部 7 个模型" }).click();
+  await expect(panel.locator("tbody tr")).toHaveCount(7);
+  await panel.getByRole("button", { name: "收起", exact: true }).click();
+  expect(scopes[0]).toEqual({ startDate: bounds.today, multiDevice: false });
+
+  const requests = panel.getByRole("button", { name: "请求数" });
+  await requests.press("Space");
+  await expect(firstModel).toHaveText("fixture/model-v2");
+  await expect(requests).toBeFocused();
+  await expect(
+    panel.getByRole("columnheader", { name: "请求数" }),
+  ).toHaveAttribute("aria-sort", "ascending");
+
+  await panel.getByRole("button", { name: "近 7 天" }).click();
+  await panel.getByLabel("模型统计设备").selectOption("all");
+  await expect(firstModel).toHaveText("fixture/remote-model-v1");
+  await expect(panel.locator("tfoot")).toContainText("$42.00");
+  expect(scopes).toContainEqual({ startDate: bounds.week, multiDevice: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() =>
+      panel
+        .locator("table")
+        .evaluate((table) => table.scrollWidth <= table.clientWidth + 1),
+    )
+    .toBe(true);
+});
+
 test("Overview includes cached tokens and the tray offers only paired devices", async ({
   page,
 }) => {

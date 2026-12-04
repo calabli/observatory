@@ -120,6 +120,21 @@ fn store_result(key: ResultKey, value: &Value) {
     }
 }
 
+fn include_latest_request_in_key(
+    conn: &rusqlite::Connection,
+    key: &mut ResultKey,
+    end: i64,
+) -> Result<(), AppError> {
+    // A future-dated record may cross the cutoff without a data write.
+    let latest: Option<i64> = conn.query_row(
+        "SELECT MAX(created_at) FROM proxy_request_logs WHERE created_at <= ?1",
+        [end],
+        |row| row.get(0),
+    )?;
+    key.2.push_str(&format!("|{latest:?}"));
+    Ok(())
+}
+
 /// The data directory holds usage history and the optional Artificial Analysis API
 /// key, so only the owning account may open it (0700 on Unix). Best effort: a
 /// failure is logged and does not stop the app.
@@ -201,15 +216,7 @@ impl UsageBackend {
         let mut key = result_key_at(db, epoch, "tray_dashboard", args, now);
         let mut value = db.with_read_connection(|conn| {
             if requested_end.is_none() {
-                // Keep the calendar bucket cached until a future-dated record crosses the
-                // cutoff, even when there have been no writes. The created_at index serves
-                // this lookup. Read it in the same snapshot as the aggregates.
-                let latest: Option<i64> = conn.query_row(
-                    "SELECT MAX(created_at) FROM proxy_request_logs WHERE created_at <= ?1",
-                    [end],
-                    |row| row.get(0),
-                )?;
-                key.2.push_str(&format!("|{latest:?}"));
+                include_latest_request_in_key(conn, &mut key, end)?;
             }
             if let Some(hit) = cached_result(&key) {
                 return Ok(hit);
@@ -249,6 +256,30 @@ impl UsageBackend {
             value["live"] = Self::live_usage(db, app)?;
         }
         Ok(value)
+    }
+
+    fn overview_model_usage_at(
+        db: &Database,
+        start: i64,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Result<Value, AppError> {
+        let end = now.timestamp();
+        let mut key = result_key_at(
+            db,
+            db.data_epoch(),
+            "overview_model_usage",
+            &json!({ "startDate": start }),
+            now,
+        );
+        db.with_read_connection(|conn| {
+            include_latest_request_in_key(conn, &mut key, end)?;
+            if let Some(hit) = cached_result(&key) {
+                return Ok(hit);
+            }
+            let result = to_json(Database::overview_model_usage_on_conn(conn, start, end)?)?;
+            store_result(key, &result);
+            Ok(result)
+        })
     }
 
     /// Spend over the last hour and the newest record (which app and model ran, and when).
@@ -1025,6 +1056,23 @@ impl UsageBackend {
                         Self::query_database(db, multi)?
                     };
                     Self::tray_dashboard_at(&db, &q, &args, chrono::Local::now())
+                })
+                .await
+            }
+            "overview_model_usage" => {
+                let start = args
+                    .get("startDate")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| AppError::InvalidInput("Missing startDate".into()))?;
+                let multi_device = args
+                    .get("multiDevice")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.call_blocking(move |db| {
+                    let multi = multi_device
+                        && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
+                    let db = Self::query_database(db, multi)?;
+                    Self::overview_model_usage_at(&db, start, chrono::Local::now())
                 })
                 .await
             }
@@ -2300,6 +2348,7 @@ mod tests {
         let args = json!({ "startDate": ts - 3600, "includeSpeed": true });
         let query: Query = serde_json::from_value(args.clone()).unwrap();
         let before = UsageBackend::tray_dashboard_at(&db, &query, &args, now).unwrap();
+        let models_before = UsageBackend::overview_model_usage_at(&db, ts - 3600, now).unwrap();
         let after = UsageBackend::tray_dashboard_at(
             &db,
             &query,
@@ -2307,6 +2356,14 @@ mod tests {
             now + chrono::Duration::seconds(10),
         )
         .unwrap();
+        let models_after = UsageBackend::overview_model_usage_at(
+            &db,
+            ts - 3600,
+            now + chrono::Duration::seconds(10),
+        )
+        .unwrap();
+        assert_eq!(models_before["totalRequests"], 2);
+        assert_eq!(models_after["totalRequests"], 3);
         for (result, requests, cost, speed_tokens) in [
             (before, 2, "10.000000", 3600),
             (after, 3, "12.000000", 4200),
@@ -2322,6 +2379,86 @@ mod tests {
                 .map(|row| row["requestCount"].as_u64().unwrap())
                 .sum();
             assert_eq!(trend_requests, requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn overview_uses_exact_model_ids_and_matches_dashboard_in_both_device_scopes() {
+        let local = Arc::new(Database::memory().unwrap());
+        let peer = Database::memory().unwrap();
+        let now = chrono::Local::now();
+        let start = chrono::Local
+            .from_local_datetime(
+                &(now.date_naive() - chrono::Days::new(6))
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            )
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let yesterday = (now.date_naive() - chrono::Days::new(1)).to_string();
+        local.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, request_model, pricing_model,
+                  input_tokens, output_tokens, cache_read_tokens, input_token_semantics,
+                  status_code, latency_ms, created_at, total_cost_usd)
+                 VALUES ('first', 'p', 'codex', 'model-a', 'alias', 'shared-price',
+                         100, 25, 70, 1, 200, 1, ?1, '2'),
+                        ('second', 'p', 'codex', 'model-b', 'alias', 'shared-price',
+                         10, 40, 0, 2, 200, 1, ?1, '1')",
+                [now.timestamp() - 60],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_daily_rollups
+                 (date, app_type, provider_id, model, pricing_model, request_count, success_count,
+                  input_tokens, output_tokens, cache_creation_tokens, input_token_semantics, total_cost_usd)
+                 VALUES (?1, 'codex', 'p', 'model-a', 'shared-price', 2, 2, 20, 6, 4, 2, '3')",
+                [yesterday],
+            )?;
+            Ok::<_, AppError>(())
+        }).unwrap();
+        peer.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, input_tokens, output_tokens, status_code,
+                  latency_ms, created_at, total_cost_usd)
+                 VALUES ('peer', 'p', 'codex', 'model-a', 25, 10, 200, 1, ?1, '5')",
+                [now.timestamp() - 60],
+            )?;
+            Ok::<_, AppError>(())
+        }).unwrap();
+        let export = storage::export_local_usage(&peer).unwrap();
+        let id = &export.device.device_id;
+        storage::register_device(&local, id, "Fixture", "127.0.0.1", 1).unwrap();
+        local
+            .set_setting(&format!("lan_outgoing_token_v1:{id}"), "fixture")
+            .unwrap();
+        storage::store_authorized_export(&local, &export, "fixture").unwrap();
+        let backend = UsageBackend::with_database(local);
+
+        for (multi, requests, tokens, cost, model_a_cost) in [
+            (false, 4, 205, "6.000000", "5.000000"),
+            (true, 5, 240, "11.000000", "10.000000"),
+        ] {
+            let args = json!({"startDate": start, "multiDevice": multi});
+            let report = backend
+                .call("overview_model_usage", args.clone())
+                .await
+                .unwrap();
+            let dashboard = backend.call("tray_dashboard", args).await.unwrap();
+            let summary = &dashboard["summary"];
+            assert_eq!(report["totalRequests"], summary["totalRequests"]);
+            assert_eq!(report["totalTokens"], summary["realTotalTokens"]);
+            assert_eq!(report["totalCost"], summary["totalCost"]);
+            assert_eq!(report["totalRequests"], requests);
+            assert_eq!(report["totalTokens"], tokens);
+            assert_eq!(report["totalCost"], cost);
+            let models = report["models"].as_array().unwrap();
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[0]["modelId"], "model-a");
+            assert_eq!(models[0]["totalCost"], model_a_cost);
+            assert_eq!(models[1]["modelId"], "model-b");
         }
     }
 

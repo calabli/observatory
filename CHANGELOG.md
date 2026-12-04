@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.43] - 2026-12-04
+
+- Overview: added per-model usage with the original model IDs, request counts, total tokens, estimated cost, and cost share. Switch between today and the last seven days, or between this device and all devices, and sort by requests, tokens, or estimated cost.
+
 ## [0.1.42] - 2026-12-04
 
 - Security & crash hardening: enforced canonical root-containment and symlink checks before deleting Grok Build and Gemini session files, validated session IDs against shell/flag injection in resume commands, bounded zstd rollout decompression (512 MiB) and JSONL line reads (32 MiB), redacted sensitive pairing codes from activity log summaries, capped instant-range HTTP API queries to 366 days, and allowlisted external market quote/financial symbol encoders against URL/query injection.

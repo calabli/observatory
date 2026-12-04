@@ -23,6 +23,7 @@ const REFRESHED_ON_CHANGE: readonly QueryKey[] = [
   ["usage", "overview"],
   ["usage", "overview-week"],
   ["usage", "overview-all"],
+  ["usage", "overview-models"],
   ["tray", "dashboard"],
 ];
 

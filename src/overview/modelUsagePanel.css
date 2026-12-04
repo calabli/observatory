@@ -1,0 +1,190 @@
+#observatory-root .overview-model-usage {
+  min-width: 0;
+  margin-bottom: 18px;
+  container-type: inline-size;
+}
+
+#observatory-root .overview-model-usage .panel-head {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+#observatory-root .overview-model-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+#observatory-root .overview-model-title svg {
+  color: var(--accent-violet);
+}
+
+#observatory-root .overview-model-usage .panel-actions {
+  flex-wrap: wrap;
+}
+
+#observatory-root .overview-model-table {
+  table-layout: fixed;
+  font-size: 12px;
+}
+
+#observatory-root .overview-model-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.overview-model-id-column {
+  width: 35%;
+}
+.overview-model-requests-column {
+  width: 14%;
+}
+.overview-model-tokens-column,
+.overview-model-cost-column {
+  width: 16%;
+}
+#observatory-root .overview-model-table col.overview-model-share {
+  width: 19%;
+}
+
+#observatory-root .overview-model-table :is(th, td) {
+  padding: 8px 10px;
+  font-size: inherit;
+}
+
+#observatory-root .overview-model-table thead th {
+  font-size: 11px;
+}
+
+#observatory-root .overview-model-table thead th:first-child {
+  border-radius: 8px 0 0 8px;
+}
+#observatory-root .overview-model-table thead th:last-child {
+  border-radius: 0 8px 8px 0;
+}
+
+#observatory-root .overview-model-table th.overview-model-sort {
+  padding: 0;
+}
+
+#observatory-root .overview-model-sort button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+#observatory-root .overview-model-sort[aria-sort] button {
+  color: var(--text);
+  font-weight: 600;
+}
+
+#observatory-root .overview-model-short-label {
+  display: none;
+}
+
+#observatory-root .overview-model-table :is(tbody, tfoot) th {
+  background: transparent;
+}
+
+#observatory-root .overview-model-table tbody th {
+  border-bottom: 1px solid var(--line);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#observatory-root .overview-model-table tbody th code {
+  padding: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: inherit;
+}
+
+#observatory-root .overview-model-table tbody tr:last-child td {
+  border-bottom: 1px solid var(--line);
+}
+
+#observatory-root .overview-model-table .overview-model-number {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+#observatory-root .overview-model-cost,
+#observatory-root .overview-model-table tfoot :is(th, td) {
+  font-weight: 600;
+}
+
+#observatory-root .overview-model-table tfoot td {
+  border-bottom: 0;
+}
+
+#observatory-root .overview-model-share-row {
+  display: grid;
+  grid-template-columns: 3.7em minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+#observatory-root .overview-model-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--soft);
+}
+
+#observatory-root .overview-model-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent-violet);
+}
+
+#observatory-root .overview-model-toggle {
+  margin-top: 6px;
+}
+
+@container (max-width: 530px) {
+  #observatory-root .overview-model-table .overview-model-share,
+  #observatory-root .overview-model-column-label {
+    display: none;
+  }
+  #observatory-root .overview-model-short-label {
+    display: inline;
+  }
+  .overview-model-id-column {
+    width: 35%;
+  }
+  .overview-model-requests-column,
+  .overview-model-tokens-column {
+    width: 20%;
+  }
+  .overview-model-cost-column {
+    width: 25%;
+  }
+  #observatory-root .overview-model-table :is(th, td),
+  #observatory-root .overview-model-sort button {
+    padding-inline: 4px;
+  }
+  #observatory-root .overview-model-table th.overview-model-sort {
+    padding: 0;
+  }
+  #observatory-root .overview-model-table :is(thead, tfoot) th {
+    white-space: normal;
+  }
+}
