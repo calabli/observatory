@@ -337,23 +337,23 @@ export function BenchmarksWorkspace() {
     setCompareExpanded(false);
   };
 
-  // Top creators by model count under current onlyScored setting (always keeping selected creators visible)
+  // Keep the entire snapshot's creator list, including creators without scores in this dimension.
   const creatorOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const m of allModels) {
-      if (onlyScored && getDimensionScore(m, activeDimKey) == null) continue;
-      counts.set(m.creatorName, (counts.get(m.creatorName) ?? 0) + 1);
+      const included =
+        !onlyScored || getDimensionScore(m, activeDimKey) != null;
+      counts.set(
+        m.creatorName,
+        (counts.get(m.creatorName) ?? 0) + Number(included),
+      );
     }
-    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-    const top = sorted.slice(0, 12);
-    const seen = new Set(top.map(([name]) => name));
     for (const name of selectedCreators) {
-      if (!seen.has(name)) {
-        top.push([name, counts.get(name) ?? 0]);
-        seen.add(name);
-      }
+      if (!counts.has(name)) counts.set(name, 0);
     }
-    return top.map(([name, count]) => ({ name, count }));
+    return [...counts]
+      .sort(([a, countA], [b, countB]) => countB - countA || a.localeCompare(b))
+      .map(([name, count]) => ({ name, count }));
   }, [allModels, onlyScored, activeDimKey, selectedCreators]);
 
   // Available effort tiers with counts
@@ -990,7 +990,7 @@ export function BenchmarksWorkspace() {
 
             {/* Creator Filter Row (Multi-Select) */}
             <div
-              className={`bm-creator-row${onlyComparedActive ? " is-bypassed" : ""}`}
+              className={`bm-creator-row bm-vendor-row${onlyComparedActive ? " is-bypassed" : ""}`}
               role="group"
               aria-label="厂商多选筛选"
             >

@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.44] - 2026-12-05
+
+- Model leaderboard shows every vendor in the loaded benchmark data, including vendors without a score in the selected category. Vendor filters wrap on narrow screens so every option is visible.
+
 ## [0.1.43] - 2026-12-04
 
 - Overview: added per-model usage with the original model IDs, request counts, total tokens, estimated cost, and cost share. Switch between today and the last seven days, or between this device and all devices, and sort by requests, tokens, or estimated cost.

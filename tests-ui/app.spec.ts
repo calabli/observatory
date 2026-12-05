@@ -135,6 +135,70 @@ test("Benchmarks without a key offers setup and does not fetch", async ({
   expect(fetches).toEqual([]);
 });
 
+test("Benchmarks shows every loaded vendor, including vendors without the selected score", async ({
+  page,
+}) => {
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op !== "benchmarks_get") return route.fallback();
+    const models = Array.from({ length: 14 }, (_, index) => {
+      const suffix = String(index + 1).padStart(2, "0");
+      return {
+        id: `fixture-${suffix}`,
+        name: `Fixture Model ${suffix}`,
+        slug: `fixture-${suffix}`,
+        creatorName: `Fixture Vendor ${suffix}`,
+        intelligenceIndex: index === 13 ? null : 60 - index,
+      };
+    });
+    await route.fulfill({
+      json: {
+        result: {
+          keyConfigured: true,
+          tier: "free",
+          snapshot: {
+            provider: "Artificial Analysis",
+            tier: "free",
+            fetchedAt: Date.now(),
+            totalPages: 1,
+            models,
+          },
+        },
+      },
+    });
+  });
+
+  await openPage(page, "模型榜单");
+  const vendors = page.getByRole("group", { name: "厂商多选筛选" });
+  await expect(vendors.getByRole("button")).toHaveCount(15);
+  await vendors.getByRole("button", { name: /Fixture Vendor 13/ }).click();
+  await expect(page.locator(".bm-table-panel")).toContainText(
+    "Fixture Model 13",
+  );
+  await expect(
+    vendors.getByRole("button", { name: /Fixture Vendor 14/ }),
+  ).toBeVisible();
+  await vendors.getByRole("button", { name: "全部厂商" }).click();
+
+  const unscored = vendors.getByRole("button", { name: /Fixture Vendor 14/ });
+  await expect(unscored).toContainText("0");
+  await unscored.click();
+  await page.getByLabel("仅看有评分").uncheck();
+  await expect(page.locator(".bm-table-panel")).toContainText(
+    "Fixture Model 14",
+  );
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(vendors).toHaveCSS("flex-wrap", "wrap");
+  await expect
+    .poll(() => vendors.evaluate((row) => row.scrollWidth - row.clientWidth))
+    .toBe(0);
+  await vendors.getByRole("button", { name: /Fixture Vendor 13/ }).click();
+  await expect(
+    vendors.getByRole("button", { name: /Fixture Vendor 13/ }),
+  ).toHaveAttribute("aria-pressed", "true");
+});
+
 test("The pool editor removes a company and restores the default", async ({
   page,
 }) => {

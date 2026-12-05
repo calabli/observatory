@@ -896,7 +896,7 @@
   gap: 8px;
 }
 
-#observatory-root .obs-shell.mobile-shell .bm-creator-row {
+#observatory-root .obs-shell.mobile-shell .bm-creator-row:not(.bm-vendor-row) {
   flex-wrap: nowrap;
   overflow-x: auto;
   scrollbar-width: none;
