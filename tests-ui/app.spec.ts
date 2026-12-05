@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { BenchmarkModel } from "../src/benchmarks/benchmarksShared";
 
 // Fail a test on any uncaught error in the page.
 test.beforeEach(async ({ page }) => {
@@ -22,6 +23,27 @@ const openPage = async (page: Page, label: string) => {
     .getByRole("button", { name: label, exact: true })
     .click();
 };
+
+const mockBenchmarkModels = (page: Page, models: BenchmarkModel[]) =>
+  page.route("**/__observatory/usage", async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op !== "benchmarks_get") return route.fallback();
+    await route.fulfill({
+      json: {
+        result: {
+          keyConfigured: true,
+          tier: "free",
+          snapshot: {
+            provider: "Artificial Analysis",
+            tier: "free",
+            fetchedAt: Date.now(),
+            totalPages: 1,
+            models,
+          },
+        },
+      },
+    });
+  });
 
 test("every page in the sidebar opens with its title", async ({ page }) => {
   const pages: [string, string][] = [
@@ -138,35 +160,17 @@ test("Benchmarks without a key offers setup and does not fetch", async ({
 test("Benchmarks shows every loaded vendor, including vendors without the selected score", async ({
   page,
 }) => {
-  await page.route("**/__observatory/usage", async (route) => {
-    const { op } = route.request().postDataJSON();
-    if (op !== "benchmarks_get") return route.fallback();
-    const models = Array.from({ length: 14 }, (_, index) => {
-      const suffix = String(index + 1).padStart(2, "0");
-      return {
-        id: `fixture-${suffix}`,
-        name: `Fixture Model ${suffix}`,
-        slug: `fixture-${suffix}`,
-        creatorName: `Fixture Vendor ${suffix}`,
-        intelligenceIndex: index === 13 ? null : 60 - index,
-      };
-    });
-    await route.fulfill({
-      json: {
-        result: {
-          keyConfigured: true,
-          tier: "free",
-          snapshot: {
-            provider: "Artificial Analysis",
-            tier: "free",
-            fetchedAt: Date.now(),
-            totalPages: 1,
-            models,
-          },
-        },
-      },
-    });
+  const models = Array.from({ length: 14 }, (_, index) => {
+    const suffix = String(index + 1).padStart(2, "0");
+    return {
+      id: `fixture-${suffix}`,
+      name: `Fixture Model ${suffix}`,
+      slug: `fixture-${suffix}`,
+      creatorName: `Fixture Vendor ${suffix}`,
+      intelligenceIndex: index === 13 ? null : 60 - index,
+    };
   });
+  await mockBenchmarkModels(page, models);
 
   await openPage(page, "模型榜单");
   const vendors = page.getByRole("group", { name: "厂商多选筛选" });
@@ -197,6 +201,92 @@ test("Benchmarks shows every loaded vendor, including vendors without the select
   await expect(
     vendors.getByRole("button", { name: /Fixture Vendor 13/ }),
   ).toHaveAttribute("aria-pressed", "true");
+});
+
+test("Benchmarks combines multiple countries with vendor selection in both table modes", async ({
+  page,
+}) => {
+  await mockBenchmarkModels(page, [
+    {
+      id: "gpt",
+      slug: "gpt-fixture",
+      name: "GPT Fixture",
+      creatorName: "OpenAI",
+      intelligenceIndex: 63,
+    },
+    {
+      id: "glm",
+      slug: "glm-fixture",
+      name: "GLM Fixture",
+      creatorName: "Z.ai",
+      intelligenceIndex: 56,
+    },
+    {
+      id: "cohere",
+      slug: "command-fixture",
+      name: "Command Fixture",
+      creatorName: "Cohere",
+      intelligenceIndex: 46,
+    },
+    {
+      id: "unknown",
+      slug: "unknown-fixture",
+      name: "Unknown Fixture",
+      creatorName: "OpenAI Example Lab",
+      intelligenceIndex: 40,
+    },
+    {
+      id: "mistral",
+      slug: "mistral-fixture",
+      name: "Mistral Fixture",
+      creatorName: "Mistral",
+      intelligenceIndex: null,
+    },
+  ]);
+
+  await openPage(page, "模型榜单");
+  const countries = page.getByRole("group", { name: "国家 / 地区多选筛选" });
+  const vendors = page.getByRole("group", { name: "厂商多选筛选" });
+  const table = page.locator(".bm-table-panel").getByRole("table");
+  const all = countries.getByRole("button", { name: "全部国家 / 地区" });
+  const us = countries.getByRole("button", { name: /^美国/ });
+  const china = countries.getByRole("button", { name: /^中国/ });
+  const canada = countries.getByRole("button", { name: /^加拿大/ });
+  await expect(all).toHaveAttribute("aria-pressed", "true");
+  await expect(table).toContainText("OpenAI · 美国");
+  await expect(table).toContainText("Z.ai · 中国");
+  await expect(countries.getByRole("button", { name: "法国 0" })).toBeVisible();
+
+  await us.click();
+  await china.press("Space");
+  await expect(us).toHaveAttribute("aria-pressed", "true");
+  await expect(china).toHaveAttribute("aria-pressed", "true");
+  await expect(canada).toBeVisible();
+  const names = table.locator("tbody .bm-model-name");
+  await expect(names).toHaveText(["GPT Fixture", "GLM Fixture"]);
+  await expect(page.locator(".bm-chart-panel")).not.toContainText(
+    "Command Fixture",
+  );
+
+  await page.getByRole("button", { name: "逐条平铺" }).click();
+  await expect(names).toHaveText(["GPT Fixture", "GLM Fixture"]);
+  await vendors.getByRole("button", { name: /^Z\.ai/ }).click();
+  await expect(names).toHaveText(["GLM Fixture"]);
+  await china.click();
+  await expect(table).toContainText("没有符合当前筛选条件的模型");
+  await all.click();
+  await expect(names).toHaveText(["GLM Fixture"]);
+
+  await vendors.getByRole("button", { name: "全部厂商" }).click();
+  await countries.getByRole("button", { name: /^未识别/ }).click();
+  await expect(names).toHaveText(["Unknown Fixture"]);
+  await expect(table).toContainText("OpenAI Example Lab · 未识别");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(countries).toHaveCSS("flex-wrap", "wrap");
+  await expect
+    .poll(() => countries.evaluate((row) => row.scrollWidth - row.clientWidth))
+    .toBe(0);
 });
 
 test("The pool editor removes a company and restores the default", async ({

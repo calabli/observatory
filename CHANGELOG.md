@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.45] - 2026-12-05
+
+- Model leaderboard: select multiple vendor countries or regions in one click per option and combine them with vendor filters. Model rows show the developer's country or region, with an Unknown option for unverified origins.
+
 ## [0.1.44] - 2026-12-05
 
 - Model leaderboard shows every vendor in the loaded benchmark data, including vendors without a score in the selected category. Vendor filters wrap on narrow screens so every option is visible.

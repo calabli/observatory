@@ -1,4 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
@@ -19,6 +25,12 @@ import {
 import { usageCall } from "../native/usageClient";
 import type { Dashboard } from "../usage/types";
 import { formatTokens } from "../usage/ui";
+import {
+  benchmarkCountryLabel,
+  benchmarkCreatorCountry,
+  benchmarkCreatorLabel,
+  type BenchmarkCountryCode,
+} from "./benchmarkCreatorCountries";
 import {
   BENCHMARK_DIMENSIONS,
   MODEL_TIER_DEFS,
@@ -71,6 +83,9 @@ export function BenchmarksWorkspace() {
 
   const [dimension, setDimension] =
     useState<BenchmarkDimensionKey>("intelligenceIndex");
+  const [selectedCountries, setSelectedCountries] = useState<
+    BenchmarkCountryCode[]
+  >([]);
   const [selectedCreators, setSelectedCreators] = useState<string[]>([]);
   const [selectedTiers, setSelectedTiers] = useState<ModelTierKey[]>([]);
   const [viewMode, setViewMode] = useState<TableViewMode>("grouped");
@@ -183,6 +198,7 @@ export function BenchmarksWorkspace() {
     onlyScored,
     onlyLocal,
     onlyCompared,
+    selectedCountries,
     selectedCreators,
     selectedTiers,
   ]);
@@ -337,31 +353,68 @@ export function BenchmarksWorkspace() {
     setCompareExpanded(false);
   };
 
-  // Keep the entire snapshot's creator list, including creators without scores in this dimension.
-  const creatorOptions = useMemo(() => {
-    const counts = new Map<string, number>();
+  // Keep the full snapshot's country and creator lists, including entries without scores.
+  const { countryOptions, creatorOptions } = useMemo(() => {
+    const creatorCounts = new Map<string, number>();
+    const countryCounts = new Map<BenchmarkCountryCode, number>();
     for (const m of allModels) {
-      const included =
-        !onlyScored || getDimensionScore(m, activeDimKey) != null;
-      counts.set(
-        m.creatorName,
-        (counts.get(m.creatorName) ?? 0) + Number(included),
+      const country = benchmarkCreatorCountry(m.creatorName);
+      const count = Number(
+        !onlyScored || getDimensionScore(m, activeDimKey) != null,
       );
+      creatorCounts.set(
+        m.creatorName,
+        (creatorCounts.get(m.creatorName) ?? 0) + count,
+      );
+      countryCounts.set(country, (countryCounts.get(country) ?? 0) + count);
     }
     for (const name of selectedCreators) {
-      if (!counts.has(name)) counts.set(name, 0);
+      if (!creatorCounts.has(name)) creatorCounts.set(name, 0);
     }
-    return [...counts]
-      .sort(([a, countA], [b, countB]) => countB - countA || a.localeCompare(b))
-      .map(([name, count]) => ({ name, count }));
-  }, [allModels, onlyScored, activeDimKey, selectedCreators]);
+    for (const code of selectedCountries) {
+      if (!countryCounts.has(code)) countryCounts.set(code, 0);
+    }
+    return {
+      countryOptions: [...countryCounts]
+        .map(([code, count]) => ({
+          code,
+          count,
+          label: benchmarkCountryLabel(code),
+        }))
+        .sort(
+          (a, b) =>
+            Number(a.code === "ZZ") - Number(b.code === "ZZ") ||
+            b.count - a.count ||
+            a.label.localeCompare(b.label, "zh-CN"),
+        ),
+      creatorOptions: [...creatorCounts]
+        .sort(
+          ([a, countA], [b, countB]) => countB - countA || a.localeCompare(b),
+        )
+        .map(([name, count]) => ({ name, count })),
+    };
+  }, [
+    allModels,
+    onlyScored,
+    activeDimKey,
+    selectedCountries,
+    selectedCreators,
+  ]);
+
+  const matchesVendorFilters = useCallback(
+    (name: string) =>
+      matchesMultiCreators(name, selectedCreators) &&
+      (selectedCountries.length === 0 ||
+        selectedCountries.includes(benchmarkCreatorCountry(name))),
+    [selectedCountries, selectedCreators],
+  );
 
   // Available effort tiers with counts
   const tierOptions = useMemo(() => {
     const counts = new Map<ModelTierKey, number>();
     for (const m of allModels) {
       if (onlyScored && getDimensionScore(m, activeDimKey) == null) continue;
-      if (!matchesMultiCreators(m.creatorName, selectedCreators)) continue;
+      if (!matchesVendorFilters(m.creatorName)) continue;
       const tier = parseModelVariant(m).tierKey;
       counts.set(tier, (counts.get(tier) ?? 0) + 1);
     }
@@ -371,7 +424,13 @@ export function BenchmarksWorkspace() {
       ...d,
       count: counts.get(d.key) ?? 0,
     }));
-  }, [allModels, onlyScored, activeDimKey, selectedCreators, selectedTiers]);
+  }, [
+    allModels,
+    onlyScored,
+    activeDimKey,
+    matchesVendorFilters,
+    selectedTiers,
+  ]);
 
   // Global rank map for individual variants on active dimension
   const globalRankMap = useMemo(() => {
@@ -456,8 +515,7 @@ export function BenchmarksWorkspace() {
       : allModels.filter((m) => {
           if (onlyScored && getDimensionScore(m, activeDimKey) == null)
             return false;
-          if (!matchesMultiCreators(m.creatorName, selectedCreators))
-            return false;
+          if (!matchesVendorFilters(m.creatorName)) return false;
           if (!matchesMultiTiers(parseModelVariant(m).tierKey, selectedTiers))
             return false;
           if (onlyLocal && !localMatches.has(m.id)) return false;
@@ -505,7 +563,7 @@ export function BenchmarksWorkspace() {
     allModels,
     onlyScored,
     activeDimKey,
-    selectedCreators,
+    matchesVendorFilters,
     selectedTiers,
     onlyLocal,
     localMatches,
@@ -522,8 +580,7 @@ export function BenchmarksWorkspace() {
           f.variants.some((v) => comparedIdSet.has(v.model.id)),
         )
       : allFamilies.filter((f) => {
-          if (!matchesMultiCreators(f.creatorName, selectedCreators))
-            return false;
+          if (!matchesVendorFilters(f.creatorName)) return false;
           if (onlyLocal && !familyLocalMatch.has(f.familyKey)) return false;
           if (selectedTiers.length > 0) {
             const matchingTier = f.variants.some(
@@ -593,7 +650,7 @@ export function BenchmarksWorkspace() {
     onlyComparedActive,
     comparedIdSet,
     allFamilies,
-    selectedCreators,
+    matchesVendorFilters,
     onlyLocal,
     familyLocalMatch,
     selectedTiers,
@@ -975,9 +1032,7 @@ export function BenchmarksWorkspace() {
 
             {onlyComparedActive && (
               <div className="bm-filter-bypass-note" role="status">
-                <span>
-                  当前处于「仅看已选」聚焦模式，厂商、等级与搜索筛选已暂停生效。
-                </span>
+                <span>「仅看已选」已暂停国家 / 地区、厂商、等级等筛选。</span>
                 <button
                   type="button"
                   className="bm-chip-toggle"
@@ -988,9 +1043,51 @@ export function BenchmarksWorkspace() {
               </div>
             )}
 
+            <div
+              className={`bm-creator-row${onlyComparedActive ? " is-bypassed" : ""}`}
+              role="group"
+              aria-label="国家 / 地区多选筛选"
+            >
+              <span className="bm-row-label">国家 / 地区</span>
+              <button
+                type="button"
+                aria-pressed={selectedCountries.length === 0}
+                className="bm-creator-pill"
+                onClick={() => setSelectedCountries([])}
+              >
+                全部国家 / 地区
+              </button>
+              {countryOptions.map(({ code, label, count }) => {
+                const isSelected = selectedCountries.includes(code);
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    aria-pressed={isSelected}
+                    className="bm-creator-pill"
+                    onClick={() =>
+                      setSelectedCountries((cur) =>
+                        toggleMultiSelection(cur, code),
+                      )
+                    }
+                  >
+                    {isSelected && (
+                      <Check
+                        size={11}
+                        className="bm-pill-check"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {label}
+                    <span>{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+
             {/* Creator Filter Row (Multi-Select) */}
             <div
-              className={`bm-creator-row bm-vendor-row${onlyComparedActive ? " is-bypassed" : ""}`}
+              className={`bm-creator-row${onlyComparedActive ? " is-bypassed" : ""}`}
               role="group"
               aria-label="厂商多选筛选"
             >
@@ -998,7 +1095,7 @@ export function BenchmarksWorkspace() {
               <button
                 type="button"
                 aria-pressed={selectedCreators.length === 0}
-                className={`bm-creator-pill ${selectedCreators.length === 0 ? "active" : ""}`}
+                className="bm-creator-pill"
                 onClick={() => setSelectedCreators([])}
               >
                 全部厂商
@@ -1010,7 +1107,8 @@ export function BenchmarksWorkspace() {
                     key={c.name}
                     type="button"
                     aria-pressed={isSelected}
-                    className={`bm-creator-pill ${isSelected ? "active" : ""}`}
+                    className="bm-creator-pill"
+                    title={benchmarkCreatorLabel(c.name)}
                     onClick={() =>
                       setSelectedCreators((cur) =>
                         toggleMultiSelection(cur, c.name),
@@ -1041,7 +1139,7 @@ export function BenchmarksWorkspace() {
 
             {/* Effort / Reasoning Tier Filter Row (Multi-Select) */}
             <div
-              className={`bm-creator-row${onlyComparedActive ? " is-bypassed" : ""}`}
+              className={`bm-creator-row bm-tier-row${onlyComparedActive ? " is-bypassed" : ""}`}
               role="group"
               aria-label="等级多选筛选"
             >
@@ -1049,7 +1147,7 @@ export function BenchmarksWorkspace() {
               <button
                 type="button"
                 aria-pressed={selectedTiers.length === 0}
-                className={`bm-creator-pill ${selectedTiers.length === 0 ? "active" : ""}`}
+                className="bm-creator-pill"
                 onClick={() => setSelectedTiers([])}
               >
                 全部等级
@@ -1061,7 +1159,7 @@ export function BenchmarksWorkspace() {
                     key={t.key}
                     type="button"
                     aria-pressed={isSelected}
-                    className={`bm-creator-pill bm-tier-filter-pill tier-${t.key} ${isSelected ? "active" : ""}`}
+                    className={`bm-creator-pill bm-tier-filter-pill tier-${t.key}`}
                     onClick={() =>
                       setSelectedTiers((cur) =>
                         toggleMultiSelection(cur, t.key),
@@ -1312,7 +1410,7 @@ export function BenchmarksWorkspace() {
                                         background: creatorColor(f.creatorName),
                                       }}
                                     />
-                                    {f.creatorName}
+                                    {benchmarkCreatorLabel(f.creatorName)}
                                     {f.variants.length > 1
                                       ? ` · ${f.variants.length} 档`
                                       : ""}
@@ -1422,7 +1520,7 @@ export function BenchmarksWorkspace() {
                                       background: creatorColor(m.creatorName),
                                     }}
                                   />
-                                  {m.creatorName}
+                                  {benchmarkCreatorLabel(m.creatorName)}
                                   {parsed.tierLabel
                                     ? ` · ${parsed.tierLabel}`
                                     : ""}
@@ -1611,7 +1709,7 @@ export function BenchmarksWorkspace() {
                                 )}
                               </div>
                               <div className="bm-model-sub">
-                                {f.creatorName}
+                                {benchmarkCreatorLabel(f.creatorName)}
                                 <span>·</span>
                                 <span>{f.variants.length} 个等级</span>
                               </div>
@@ -1874,7 +1972,7 @@ export function BenchmarksWorkspace() {
                                 )}
                               </div>
                               <div className="bm-model-sub">
-                                {m.creatorName}
+                                {benchmarkCreatorLabel(m.creatorName)}
                                 <span>·</span>
                                 <code>{m.slug}</code>
                                 {parsed.extraNote && (
@@ -2020,7 +2118,8 @@ function ModelDetailPanel({
             {localMatch && <span className="bm-local-badge">本机已用</span>}
           </div>
           <p className="bm-detail-sub">
-            {model.creatorName} · <code>{model.slug}</code>
+            {benchmarkCreatorLabel(model.creatorName)} ·{" "}
+            <code>{model.slug}</code>
             {parsed.extraNote ? ` · ${parsed.extraNote}` : ""}
             {model.releaseDate ? ` · 发布于 ${model.releaseDate}` : ""}
           </p>

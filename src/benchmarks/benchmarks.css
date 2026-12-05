@@ -386,14 +386,14 @@
   font-variant-numeric: tabular-nums;
 }
 
-#observatory-root .bm-creator-pill.active {
+#observatory-root .bm-creator-pill[aria-pressed="true"] {
   background: var(--text);
   color: var(--surface);
   border-color: var(--text);
   font-weight: 600;
 }
 
-#observatory-root .bm-creator-pill.active span {
+#observatory-root .bm-creator-pill[aria-pressed="true"] span {
   color: var(--surface);
   opacity: 0.78;
 }
