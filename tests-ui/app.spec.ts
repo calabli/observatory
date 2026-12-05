@@ -336,17 +336,15 @@ test("Benchmarks marks model countries consistently across chart modes", async (
   ]);
   await expect(columns.locator(".bm-bar-flag")).toHaveCount(4);
   await expect(columns.nth(3).locator(".bm-bar-flag")).toHaveCount(0);
-  await expect(columns.nth(0).locator(".bm-bar-flag")).toHaveAttribute(
-    "y",
-    (await columns.first().locator("rect").nth(1).getAttribute("y"))!,
-  );
-  const shortBar = columns.last();
-  const top = Number(await shortBar.locator("rect").nth(1).getAttribute("y"));
-  const shortFlag = shortBar.locator(".bm-bar-flag");
-  const flagBottom =
-    Number(await shortFlag.getAttribute("y")) +
-    Number(await shortFlag.getAttribute("height"));
-  expect(flagBottom).toBeLessThan(top);
+  // Every flag sits above its bar, tall or short, so bar height is only the score.
+  for (const column of [columns.first(), columns.last()]) {
+    const top = Number(await column.locator("rect").nth(1).getAttribute("y"));
+    const flag = column.locator(".bm-bar-flag");
+    const flagBottom =
+      Number(await flag.getAttribute("y")) +
+      Number(await flag.getAttribute("height"));
+    expect(flagBottom).toBeLessThan(top);
+  }
   // Colour still tells vendors apart; the flag and code tell the country.
   const usBar = columns.first().locator("rect").nth(1);
   const openAiColor = await usBar.getAttribute("fill");

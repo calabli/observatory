@@ -376,21 +376,25 @@ function OfficialBarChart({
 
   const padL = 104;
   const padR = 24;
-  const padT = 28;
   const padB = 162;
   const chartH = 215;
-  const baseline = padT + chartH;
-  const totalH = padT + chartH + padB;
   // Keep every bar comfortably wide; scroll horizontally when showing >22 bars
   const slotW = bars.length <= 20 ? 40 : 34;
   const svgW = Math.max(820, padL + padR + bars.length * slotW);
   const actualSlot = (svgW - padL - padR) / bars.length;
   const barW = Math.min(50, actualSlot - 8);
-  const flagH = barW * 0.75;
-  const flagClipId = `${legendId}-flag-cap`;
-  // Match the 4 px top corners of the bar in the flag's normalized bounds.
-  const cornerX = 4 / barW;
-  const cornerY = 4 / flagH;
+  // The flag sits on top of its bar (never inside it), so bar height stays the score.
+  const flagW = Math.min(barW, 24);
+  const flagH = flagW * 0.75;
+  const flagGap = 3;
+  const flagClipId = `${legendId}-flag`;
+  // 2 px rounded corners in the flag's normalized bounds.
+  const cornerX = 2 / flagW;
+  const cornerY = 2 / flagH;
+  // Room above the tallest bar for its flag, score and markers.
+  const padT = 28 + flagH + flagGap;
+  const baseline = padT + chartH;
+  const totalH = padT + chartH + padB;
 
   const yPos = (val: number) => padT + (1 - val / maxY) * chartH;
 
@@ -410,7 +414,7 @@ function OfficialBarChart({
           <defs>
             <clipPath id={flagClipId} clipPathUnits="objectBoundingBox">
               <path
-                d={`M0,1 V${cornerY} A${cornerX},${cornerY} 0 0 1 ${cornerX},0 H${1 - cornerX} A${cornerX},${cornerY} 0 0 1 1,${cornerY} V1 Z`}
+                d={`M${cornerX},0 H${1 - cornerX} A${cornerX},${cornerY} 0 0 1 1,${cornerY} V${1 - cornerY} A${cornerX},${cornerY} 0 0 1 ${1 - cornerX},1 H${cornerX} A${cornerX},${cornerY} 0 0 1 0,${1 - cornerY} V${cornerY} A${cornerX},${cornerY} 0 0 1 ${cornerX},0 Z`}
               />
             </clipPath>
           </defs>
@@ -446,8 +450,8 @@ function OfficialBarChart({
             const top = baseline - h;
             const color = b.color;
             const flag = BENCHMARK_FLAGS[b.country];
-            // Keep the score scale intact when the bar is shorter than its flag.
-            const markTop = flag && h < flagH + 2 ? top - flagH - 3 : top;
+            // The flag, then the score and markers, stack above the bar.
+            const markTop = flag ? top - flagH - flagGap : top;
             const isSelected = b.model.id === selectedId;
             const isCompared = comparedIds?.has(b.model.id) ?? false;
             const isHovered = b.model.id === hoveredId;
@@ -510,9 +514,9 @@ function OfficialBarChart({
                   <image
                     className="bm-bar-flag"
                     href={flag}
-                    x={x}
+                    x={cx - flagW / 2}
                     y={markTop}
-                    width={barW}
+                    width={flagW}
                     height={flagH}
                     clipPath={`url(#${flagClipId})`}
                     pointerEvents="none"
