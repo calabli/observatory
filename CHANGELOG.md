@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.47] - 2026-12-05
+
+- Model leaderboard: bars and scatter points are colored by vendor again, with the vendor legend back under each chart (0.1.46 had colored them by country, so most bars looked the same). Country flags, codes and the country legend stay.
+
 ## [0.1.46] - 2026-12-05
 
 - Model leaderboard: ranking bars and their legend now show the developer's country flag using bundled artwork. Bar height still represents the score, and flags sit above bars that are too short to hold them. Both scatter plots use the same country colors and show country codes on labeled points.

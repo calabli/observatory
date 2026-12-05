@@ -347,12 +347,27 @@ test("Benchmarks marks model countries consistently across chart modes", async (
     Number(await shortFlag.getAttribute("y")) +
     Number(await shortFlag.getAttribute("height"));
   expect(flagBottom).toBeLessThan(top);
+  // Colour still tells vendors apart; the flag and code tell the country.
   const usBar = columns.first().locator("rect").nth(1);
-  const usColor = await usBar.getAttribute("fill");
-  await expect(columns.nth(1).locator(`rect[fill='${usColor}']`)).toBeVisible();
-  await expect(columns.nth(2).locator("rect").nth(1)).not.toHaveAttribute(
+  const openAiColor = await usBar.getAttribute("fill");
+  await expect(columns.nth(1).locator("rect").nth(1)).not.toHaveAttribute(
     "fill",
-    usColor!,
+    openAiColor!,
+  );
+  const vendorSwatch = chart
+    .locator(".bm-chart-status .bm-legend-item")
+    .filter({ hasText: /^OpenAI$/ })
+    .locator("i");
+  await expect(vendorSwatch).toHaveCSS(
+    "background-color",
+    await usBar.evaluate((el) => {
+      const probe = document.createElement("i");
+      probe.style.background = el.getAttribute("fill")!;
+      document.body.append(probe);
+      const color = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return color;
+    }),
   );
   await usBar.hover();
   await expect(chart.locator(".bm-hover-readout")).toContainText(
@@ -362,8 +377,8 @@ test("Benchmarks marks model countries consistently across chart modes", async (
   for (const mode of ["性价比散点", "速度散点"]) {
     await chart.getByRole("button", { name: mode }).click();
     await expect(legend.getByRole("listitem")).toHaveText([
-      /US\s*美国/,
-      /CN\s*中国/,
+      "美国",
+      "中国",
       /\?\s*未识别/,
     ]);
     await expect(
@@ -372,8 +387,8 @@ test("Benchmarks marks model countries consistently across chart modes", async (
         .filter({ hasText: /CN · DeepSeek Fixture/ }),
     ).toBeVisible();
     await expect(
-      chart.locator(`.bm-dot-group circle[fill='${usColor}']`),
-    ).toHaveCount(2);
+      chart.locator(`.bm-dot-group circle[fill='${openAiColor}']`),
+    ).toHaveCount(1);
   }
 
   await page.setViewportSize({ width: 390, height: 844 });

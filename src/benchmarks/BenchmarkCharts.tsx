@@ -9,6 +9,7 @@ import { BENCHMARK_FLAGS } from "./benchmarkFlags";
 import {
   blendedPrice1m,
   computeParetoFrontier,
+  creatorColor,
   effectiveTps,
   effectiveTtftS,
   formatPrice1m,
@@ -48,27 +49,41 @@ interface PlotItem {
   cx: number;
   cy: number;
   country: BenchmarkCountryCode;
+  /** Vendor colour: colour shows the vendor, the flag or code shows the country. */
+  color: string;
   isLocal: boolean;
   isPareto: boolean;
 }
 
-const COUNTRY_COLORS: Record<BenchmarkCountryCode, string> = {
-  AE: "#3f8354",
-  CA: "#a8712f",
-  CH: "#a9547e",
-  CN: "#cc534b",
-  ES: "#b85e32",
-  FR: "#885bc0",
-  IL: "#327a9e",
-  IN: "#6766a8",
-  KR: "#27877d",
-  SG: "#a04663",
-  US: "#397ed0",
-  ZZ: "#738092",
-};
-
 function countryMark(code: BenchmarkCountryCode): string {
   return code === "ZZ" ? "?" : code;
+}
+
+/** Vendors in the chart, most models first, with the colour of their bars or points. */
+function vendorLegend(names: readonly string[], max = 8) {
+  const counts = new Map<string, number>();
+  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, max)
+    .map(([name]) => ({ name, color: creatorColor(name) }));
+}
+
+function VendorLegendItems({
+  vendors,
+}: {
+  vendors: ReturnType<typeof vendorLegend>;
+}) {
+  return (
+    <>
+      {vendors.map((v) => (
+        <span key={v.name} className="bm-legend-item">
+          <i style={{ background: v.color }} />
+          {v.name}
+        </span>
+      ))}
+    </>
+  );
 }
 
 function ChartCountryLegend({
@@ -100,12 +115,7 @@ function ChartCountryLegend({
                 height={15}
               />
             ) : (
-              <span
-                className="bm-country-code"
-                style={{ borderColor: COUNTRY_COLORS[code] }}
-              >
-                {countryMark(code)}
-              </span>
+              <span className="bm-country-code">{countryMark(code)}</span>
             )}
             {benchmarkCountryLabel(code)}
           </li>
@@ -310,6 +320,7 @@ function OfficialBarChart({
           familyKey: string;
           label: string;
           country: BenchmarkCountryCode;
+          color: string;
           isLocal: boolean;
         }>,
         maxY: 100,
@@ -331,6 +342,7 @@ function OfficialBarChart({
       familyKey: parsed.familyKey,
       label: shortModelLabel(model),
       country: benchmarkCreatorCountry(model.creatorName),
+      color: creatorColor(model.creatorName),
       isLocal: localMatches.has(model.id),
     }));
 
@@ -432,7 +444,7 @@ function OfficialBarChart({
             const x = cx - barW / 2;
             const h = Math.max(2, baseline - yPos(b.score));
             const top = baseline - h;
-            const color = COUNTRY_COLORS[b.country];
+            const color = b.color;
             const flag = BENCHMARK_FLAGS[b.country];
             // Keep the score scale intact when the bar is shorter than its flag.
             const markTop = flag && h < flagH + 2 ? top - flagH - 3 : top;
@@ -595,6 +607,9 @@ function OfficialBarChart({
       {/* Bottom Legend + Active Bar Readout */}
       <div className="bm-chart-foot">
         <div className="bm-chart-status">
+          <VendorLegendItems
+            vendors={vendorLegend(bars.map((b) => b.model.creatorName))}
+          />
           <span className="bm-legend-item">
             <i style={{ background: "#10b981" }} />
             本机已用
@@ -766,6 +781,7 @@ function ScatterPlot({
         cx: mapX(r.x),
         cy: mapY(r.y),
         country: benchmarkCreatorCountry(r.model.creatorName),
+        color: creatorColor(r.model.creatorName),
         isLocal: localMatches.has(r.model.id),
         isPareto: frontierIds.has(r.model.id),
       }));
@@ -872,7 +888,7 @@ function ScatterPlot({
 
   return (
     <div className="bm-scatter-wrap">
-      <ChartCountryLegend id={legendId} countries={countries} />
+      <ChartCountryLegend id={legendId} countries={countries} showFlags />
       <div className="bm-scatter-scroll">
         <svg
           className="bm-scatter-svg"
@@ -938,7 +954,7 @@ function ScatterPlot({
             <path
               d={siblingCurve.path}
               fill="none"
-              stroke={COUNTRY_COLORS[activePoint.country]}
+              stroke={activePoint.color}
               strokeWidth={2}
               strokeOpacity={0.85}
               pointerEvents="none"
@@ -1012,7 +1028,7 @@ function ScatterPlot({
                   cx={p.cx}
                   cy={p.cy}
                   r={r}
-                  fill={COUNTRY_COLORS[p.country]}
+                  fill={p.color}
                   fillOpacity={
                     isSelected || isCompared || isHovered || isSibling
                       ? 1
@@ -1079,6 +1095,9 @@ function ScatterPlot({
 
       <div className="bm-chart-foot">
         <div className="bm-chart-status">
+          <VendorLegendItems
+            vendors={vendorLegend(points.map((p) => p.model.creatorName))}
+          />
           <span className="bm-legend-item bm-legend-local">
             <i />
             本机已用
