@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.46] - 2026-12-05
+
+- Model leaderboard: ranking bars and their legend now show the developer's country flag using bundled artwork. Bar height still represents the score, and flags sit above bars that are too short to hold them. Both scatter plots use the same country colors and show country codes on labeled points.
+
 ## [0.1.45] - 2026-12-05
 
 - Model leaderboard: select multiple vendor countries or regions in one click per option and combine them with vendor filters. Model rows show the developer's country or region, with an Unknown option for unverified origins.

@@ -289,6 +289,103 @@ test("Benchmarks combines multiple countries with vendor selection in both table
     .toBe(0);
 });
 
+test("Benchmarks marks model countries consistently across chart modes", async ({
+  page,
+}) => {
+  const creators = ["OpenAI", "Anthropic", "DeepSeek", "Example Lab"];
+  await mockBenchmarkModels(page, [
+    ...creators.map((creatorName, index) => ({
+      id: `country-fixture-${index}`,
+      slug: `country-fixture-${index}`,
+      name: `${creatorName} Fixture`,
+      creatorName,
+      intelligenceIndex: 60 - index * 5,
+      priceInput1m: index === 2 ? 15 : 4 - index,
+      priceOutput1m: index === 2 ? 30 : 8 - index * 2,
+      medianTps: index === 2 ? 12 : 40 + index * 20,
+    })),
+    {
+      id: "short-flag-fixture",
+      slug: "short-flag-fixture",
+      name: "Short Flag Fixture",
+      creatorName: "Multiverse Computing",
+      intelligenceIndex: 1,
+    },
+  ]);
+  await openPage(page, "模型榜单");
+  const chart = page.locator(".bm-chart-panel");
+  const legend = chart.getByRole("list", { name: "国家 / 地区图例" });
+  await expect(legend.getByRole("listitem")).toHaveText([
+    "美国",
+    "中国",
+    /\?\s*未识别/,
+    "西班牙",
+  ]);
+  const legendFlags = legend.locator("img.bm-country-flag");
+  await expect(legendFlags).toHaveCount(3);
+  await legendFlags.evaluateAll((images) =>
+    Promise.all(images.map((image) => (image as HTMLImageElement).decode())),
+  );
+  const columns = chart.locator(".bm-bar-col");
+  await expect(chart.locator(".bm-bar-country")).toHaveText([
+    "US",
+    "US",
+    "CN",
+    "?",
+    "ES",
+  ]);
+  await expect(columns.locator(".bm-bar-flag")).toHaveCount(4);
+  await expect(columns.nth(3).locator(".bm-bar-flag")).toHaveCount(0);
+  await expect(columns.nth(0).locator(".bm-bar-flag")).toHaveAttribute(
+    "y",
+    (await columns.first().locator("rect").nth(1).getAttribute("y"))!,
+  );
+  const shortBar = columns.last();
+  const top = Number(await shortBar.locator("rect").nth(1).getAttribute("y"));
+  const shortFlag = shortBar.locator(".bm-bar-flag");
+  const flagBottom =
+    Number(await shortFlag.getAttribute("y")) +
+    Number(await shortFlag.getAttribute("height"));
+  expect(flagBottom).toBeLessThan(top);
+  const usBar = columns.first().locator("rect").nth(1);
+  const usColor = await usBar.getAttribute("fill");
+  await expect(columns.nth(1).locator(`rect[fill='${usColor}']`)).toBeVisible();
+  await expect(columns.nth(2).locator("rect").nth(1)).not.toHaveAttribute(
+    "fill",
+    usColor!,
+  );
+  await usBar.hover();
+  await expect(chart.locator(".bm-hover-readout")).toContainText(
+    "OpenAI · 美国",
+  );
+
+  for (const mode of ["性价比散点", "速度散点"]) {
+    await chart.getByRole("button", { name: mode }).click();
+    await expect(legend.getByRole("listitem")).toHaveText([
+      /US\s*美国/,
+      /CN\s*中国/,
+      /\?\s*未识别/,
+    ]);
+    await expect(
+      chart
+        .locator(".bm-pareto-label")
+        .filter({ hasText: /CN · DeepSeek Fixture/ }),
+    ).toBeVisible();
+    await expect(
+      chart.locator(`.bm-dot-group circle[fill='${usColor}']`),
+    ).toHaveCount(2);
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const plot = chart.locator(".bm-scatter-scroll");
+  await expect
+    .poll(() => plot.evaluate((el) => el.scrollWidth > el.clientWidth))
+    .toBe(true);
+  await expect
+    .poll(() => legend.evaluate((el) => el.scrollWidth === el.clientWidth))
+    .toBe(true);
+});
+
 test("The pool editor removes a company and restores the default", async ({
   page,
 }) => {

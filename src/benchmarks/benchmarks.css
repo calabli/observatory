@@ -651,7 +651,8 @@
   min-height: 32px;
 }
 
-.bm-bar-scroll {
+.bm-bar-scroll,
+.bm-scatter-scroll {
   width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
@@ -695,6 +696,12 @@
   font-weight: 600;
 }
 
+.bm-bar-country {
+  fill: var(--text);
+  font-size: 10px;
+  font-weight: 650;
+}
+
 .bm-legend-count {
   font-size: 11px;
   color: var(--muted);
@@ -729,6 +736,7 @@
 
 .bm-scatter-svg {
   width: 100%;
+  min-width: 740px;
   height: auto;
   max-height: 330px;
   display: block;
@@ -779,11 +787,44 @@
   border-top: 1px solid var(--line);
 }
 
-.bm-creator-legend {
+.bm-chart-status,
+.bm-country-legend {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.bm-country-legend {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bm-country-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.bm-country-flag {
+  flex: none;
+  border-radius: 2px;
+}
+
+.bm-country-code {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 16px;
+  border: 1px solid;
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
 }
 
 .bm-legend-item {

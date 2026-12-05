@@ -1,8 +1,14 @@
-import React, { useMemo, useState } from "react";
+import React, { useId, useMemo, useState } from "react";
+import {
+  benchmarkCountryLabel,
+  benchmarkCreatorCountry,
+  benchmarkCreatorLabel,
+  type BenchmarkCountryCode,
+} from "./benchmarkCreatorCountries";
+import { BENCHMARK_FLAGS } from "./benchmarkFlags";
 import {
   blendedPrice1m,
   computeParetoFrontier,
-  creatorColor,
   effectiveTps,
   effectiveTtftS,
   formatPrice1m,
@@ -41,9 +47,72 @@ interface PlotItem {
   y: number;
   cx: number;
   cy: number;
-  color: string;
+  country: BenchmarkCountryCode;
   isLocal: boolean;
   isPareto: boolean;
+}
+
+const COUNTRY_COLORS: Record<BenchmarkCountryCode, string> = {
+  AE: "#3f8354",
+  CA: "#a8712f",
+  CH: "#a9547e",
+  CN: "#cc534b",
+  ES: "#b85e32",
+  FR: "#885bc0",
+  IL: "#327a9e",
+  IN: "#6766a8",
+  KR: "#27877d",
+  SG: "#a04663",
+  US: "#397ed0",
+  ZZ: "#738092",
+};
+
+function countryMark(code: BenchmarkCountryCode): string {
+  return code === "ZZ" ? "?" : code;
+}
+
+function ChartCountryLegend({
+  id,
+  countries,
+  showFlags = false,
+}: {
+  id: string;
+  countries: readonly BenchmarkCountryCode[];
+  showFlags?: boolean;
+}) {
+  return (
+    <ul
+      id={id}
+      className="bm-country-legend"
+      role="list"
+      aria-label="国家 / 地区图例"
+    >
+      {countries.map((code) => {
+        const flag = showFlags ? BENCHMARK_FLAGS[code] : null;
+        return (
+          <li key={code} className="bm-country-legend-item">
+            {flag ? (
+              <img
+                className="bm-country-flag"
+                src={flag}
+                alt=""
+                width={20}
+                height={15}
+              />
+            ) : (
+              <span
+                className="bm-country-code"
+                style={{ borderColor: COUNTRY_COLORS[code] }}
+              >
+                {countryMark(code)}
+              </span>
+            )}
+            {benchmarkCountryLabel(code)}
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 const SCATTER_W = 860;
@@ -198,7 +267,8 @@ function OfficialBarChart({
   onToggleCompare?: (id: string) => void;
   localMatches: Map<string, LocalModelMatch>;
 }) {
-  const { bars, maxY, yTicks, creatorLegend, totalScored } = useMemo(() => {
+  const legendId = useId();
+  const { bars, maxY, yTicks, countries, totalScored } = useMemo(() => {
     const scored = models
       .map((model) => ({
         model,
@@ -239,13 +309,12 @@ function OfficialBarChart({
           score: number;
           familyKey: string;
           label: string;
-          tierLabel: string;
-          color: string;
+          country: BenchmarkCountryCode;
           isLocal: boolean;
         }>,
         maxY: 100,
         yTicks: [] as number[],
-        creatorLegend: [] as Array<{ name: string; color: string }>,
+        countries: [] as BenchmarkCountryCode[],
         totalScored: 0,
       };
     }
@@ -256,33 +325,20 @@ function OfficialBarChart({
     const ticks: number[] = [];
     for (let v = 0; v <= topY; v += step) ticks.push(v);
 
-    const creatorCounts = new Map<string, number>();
-    const items = sliced.map((s) => {
-      creatorCounts.set(
-        s.model.creatorName,
-        (creatorCounts.get(s.model.creatorName) ?? 0) + 1,
-      );
-      return {
-        model: s.model,
-        score: s.score,
-        familyKey: s.parsed.familyKey,
-        label: shortModelLabel(s.model),
-        tierLabel: s.parsed.tierLabel,
-        color: creatorColor(s.model.creatorName),
-        isLocal: localMatches.has(s.model.id),
-      };
-    });
-
-    const legend = [...creatorCounts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 8)
-      .map(([name]) => ({ name, color: creatorColor(name) }));
+    const items = sliced.map(({ model, score, parsed }) => ({
+      model,
+      score,
+      familyKey: parsed.familyKey,
+      label: shortModelLabel(model),
+      country: benchmarkCreatorCountry(model.creatorName),
+      isLocal: localMatches.has(model.id),
+    }));
 
     return {
       bars: items,
       maxY: topY,
       yTicks: ticks,
-      creatorLegend: legend,
+      countries: [...new Set(items.map((bar) => bar.country))],
       totalScored: total,
     };
   }, [models, dimension, limit, localMatches, comparedIds, selectedId]);
@@ -309,19 +365,26 @@ function OfficialBarChart({
   const padL = 104;
   const padR = 24;
   const padT = 28;
-  const padB = 142;
+  const padB = 162;
   const chartH = 215;
+  const baseline = padT + chartH;
   const totalH = padT + chartH + padB;
   // Keep every bar comfortably wide; scroll horizontally when showing >22 bars
   const slotW = bars.length <= 20 ? 40 : 34;
-  const barW = bars.length <= 20 ? 26 : 22;
   const svgW = Math.max(820, padL + padR + bars.length * slotW);
   const actualSlot = (svgW - padL - padR) / bars.length;
+  const barW = Math.min(50, actualSlot - 8);
+  const flagH = barW * 0.75;
+  const flagClipId = `${legendId}-flag-cap`;
+  // Match the 4 px top corners of the bar in the flag's normalized bounds.
+  const cornerX = 4 / barW;
+  const cornerY = 4 / flagH;
 
   const yPos = (val: number) => padT + (1 - val / maxY) * chartH;
 
   return (
     <div className="bm-scatter-wrap">
+      <ChartCountryLegend id={legendId} countries={countries} showFlags />
       <div className="bm-bar-scroll">
         <svg
           className="bm-bar-svg"
@@ -330,7 +393,15 @@ function OfficialBarChart({
           viewBox={`0 0 ${svgW} ${totalH}`}
           role="img"
           aria-label={`${dimensionLabel}柱形图`}
+          aria-describedby={legendId}
         >
+          <defs>
+            <clipPath id={flagClipId} clipPathUnits="objectBoundingBox">
+              <path
+                d={`M0,1 V${cornerY} A${cornerX},${cornerY} 0 0 1 ${cornerX},0 H${1 - cornerX} A${cornerX},${cornerY} 0 0 1 1,${cornerY} V1 Z`}
+              />
+            </clipPath>
+          </defs>
           {/* Horizontal grid lines */}
           {yTicks.map((tick) => {
             const y = yPos(tick);
@@ -359,8 +430,12 @@ function OfficialBarChart({
           {bars.map((b, idx) => {
             const cx = padL + actualSlot * idx + actualSlot / 2;
             const x = cx - barW / 2;
-            const top = yPos(b.score);
-            const h = Math.max(2, padT + chartH - top);
+            const h = Math.max(2, baseline - yPos(b.score));
+            const top = baseline - h;
+            const color = COUNTRY_COLORS[b.country];
+            const flag = BENCHMARK_FLAGS[b.country];
+            // Keep the score scale intact when the bar is shorter than its flag.
+            const markTop = flag && h < flagH + 2 ? top - flagH - 3 : top;
             const isSelected = b.model.id === selectedId;
             const isCompared = comparedIds?.has(b.model.id) ?? false;
             const isHovered = b.model.id === hoveredId;
@@ -393,6 +468,7 @@ function OfficialBarChart({
                   onSelectModel(b.model.id);
                 }}
               >
+                <title>{`${b.model.name} · ${benchmarkCreatorLabel(b.model.creatorName)} · ${formatScore(b.score)}`}</title>
                 {/* Invisible wider hit target for smooth hover */}
                 <rect
                   x={padL + actualSlot * idx}
@@ -410,30 +486,47 @@ function OfficialBarChart({
                   height={h}
                   rx={4}
                   ry={4}
-                  fill={b.color}
+                  fill={color}
                   fillOpacity={
                     isSelected || isCompared || isHovered || isSameFamily
                       ? 1
                       : 0.88
                   }
-                  stroke={
-                    isCompared
-                      ? "var(--accent)"
-                      : isSelected || isHovered
-                        ? "var(--text)"
-                        : isSameFamily
-                          ? b.color
-                          : "none"
-                  }
-                  strokeWidth={
-                    isCompared ? 2.2 : isSelected || isHovered ? 1.8 : 0
-                  }
                 />
+
+                {flag && (
+                  <image
+                    className="bm-bar-flag"
+                    href={flag}
+                    x={x}
+                    y={markTop}
+                    width={barW}
+                    height={flagH}
+                    clipPath={`url(#${flagClipId})`}
+                    pointerEvents="none"
+                    aria-hidden="true"
+                  />
+                )}
+
+                {(isCompared || isSelected || isHovered) && (
+                  <rect
+                    x={x}
+                    y={top}
+                    width={barW}
+                    height={h}
+                    rx={4}
+                    ry={4}
+                    fill="none"
+                    stroke={isCompared ? "var(--accent)" : "var(--text)"}
+                    strokeWidth={isCompared ? 2.2 : 1.8}
+                    pointerEvents="none"
+                  />
+                )}
 
                 {/* Score value right above bar */}
                 <text
                   x={cx}
-                  y={top - 6}
+                  y={markTop - 6}
                   textAnchor="middle"
                   className={`bm-bar-val ${isSelected || isCompared || isHovered || isSameFamily ? "active" : ""}`}
                 >
@@ -443,7 +536,7 @@ function OfficialBarChart({
                 {/* Compared selection diamond marker above score */}
                 {isCompared && (
                   <polygon
-                    points={`${cx},${top - 24} ${cx + 4},${top - 20} ${cx},${top - 16} ${cx - 4},${top - 20}`}
+                    points={`${cx},${markTop - 24} ${cx + 4},${markTop - 20} ${cx},${markTop - 16} ${cx - 4},${markTop - 20}`}
                     fill="var(--accent)"
                     stroke="var(--surface)"
                     strokeWidth={1}
@@ -454,7 +547,7 @@ function OfficialBarChart({
                 {b.isLocal && (
                   <circle
                     cx={isCompared ? cx + 8 : cx}
-                    cy={top - 19}
+                    cy={markTop - 19}
                     r={3.2}
                     fill="#10b981"
                     stroke="var(--surface)"
@@ -462,9 +555,27 @@ function OfficialBarChart({
                   />
                 )}
 
+                <rect
+                  x={cx - 11}
+                  y={baseline + 5}
+                  width={22}
+                  height={16}
+                  rx={4}
+                  fill="var(--surface)"
+                  stroke={color}
+                />
+                <text
+                  x={cx}
+                  y={baseline + 16.5}
+                  textAnchor="middle"
+                  className="bm-bar-country"
+                >
+                  {countryMark(b.country)}
+                </text>
+
                 {/* Angled X-axis model label */}
                 <g
-                  transform={`translate(${cx + 3}, ${padT + chartH + 10}) rotate(-42)`}
+                  transform={`translate(${cx + 3}, ${baseline + 32}) rotate(-42)`}
                 >
                   <text
                     x={0}
@@ -483,13 +594,7 @@ function OfficialBarChart({
 
       {/* Bottom Legend + Active Bar Readout */}
       <div className="bm-chart-foot">
-        <div className="bm-creator-legend">
-          {creatorLegend.map((c) => (
-            <span key={c.name} className="bm-legend-item">
-              <i style={{ background: c.color }} />
-              {c.name}
-            </span>
-          ))}
+        <div className="bm-chart-status">
           <span className="bm-legend-item">
             <i style={{ background: "#10b981" }} />
             本机已用
@@ -508,7 +613,7 @@ function OfficialBarChart({
         {activeBar && (
           <div className="bm-hover-readout">
             <strong>{activeBar.model.name}</strong>
-            <span>{activeBar.model.creatorName}</span>
+            <span>{benchmarkCreatorLabel(activeBar.model.creatorName)}</span>
             <span>
               {dimensionLabel} <b>{formatScore(activeBar.score)}</b>
             </span>
@@ -565,147 +670,130 @@ function ScatterPlot({
   onToggleCompare?: (id: string) => void;
   localMatches: Map<string, LocalModelMatch>;
 }) {
-  const {
-    points,
-    frontierPath,
-    xTicks,
-    yTicks,
-    creatorLegend,
-    totalPlottable,
-  } = useMemo(() => {
-    const allRaw: Array<{ model: BenchmarkModel; x: number; y: number }> = [];
-    for (const m of models) {
-      const y = getDimensionScore(m, dimension);
-      if (y == null) continue;
-      const x = axisMode === "price" ? blendedPrice1m(m) : effectiveTps(m);
-      if (x == null || x <= 0) continue;
-      allRaw.push({ model: m, x, y });
-    }
-    allRaw.sort(
-      (a, b) => b.y - a.y || a.model.name.localeCompare(b.model.name),
-    );
-    const total = allRaw.length;
-    const raw =
-      limit > 0
-        ? [
-            ...allRaw.slice(0, limit),
-            ...allRaw
-              .slice(limit)
-              .filter(
-                (r) =>
-                  (comparedIds?.has(r.model.id) ?? false) ||
-                  r.model.id === selectedId,
-              ),
-          ]
-        : allRaw;
-    if (raw.length === 0) {
-      return {
-        points: [] as PlotItem[],
-        frontierPath: "",
-        xTicks: [] as Array<{ pos: number; label: string }>,
-        yTicks: [] as Array<{ pos: number; label: string }>,
-        creatorLegend: [] as Array<{ name: string; color: string }>,
-        totalPlottable: 0,
-      };
-    }
-
-    const xs = raw.map((r) => r.x);
-    const ys = raw.map((r) => r.y);
-    const minY = Math.max(0, Math.floor((Math.min(...ys) - 3) / 5) * 5);
-    const maxY = Math.ceil((Math.max(...ys) + 3) / 5) * 5;
-    const spanY = Math.max(5, maxY - minY);
-
-    let mapX: (x: number) => number;
-    let builtXTicks: Array<{ pos: number; label: string }> = [];
-
-    if (axisMode === "price") {
-      const minLog = Math.log10(Math.max(0.05, Math.min(...xs) * 0.8));
-      const maxLog = Math.log10(Math.max(1, Math.max(...xs) * 1.25));
-      const spanLog = Math.max(0.5, maxLog - minLog);
-      mapX = (x) =>
-        PAD_L + ((Math.log10(Math.max(0.05, x)) - minLog) / spanLog) * PLOT_W;
-      const candidates = [0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100];
-      builtXTicks = candidates
-        .filter(
-          (v) => Math.log10(v) >= minLog - 0.02 && Math.log10(v) <= maxLog,
-        )
-        .map((v) => ({
-          pos: mapX(v),
-          label: `$${v}`,
-        }));
-    } else {
-      const maxX = Math.ceil((Math.max(...xs) * 1.08) / 50) * 50;
-      const spanX = Math.max(50, maxX);
-      mapX = (x) => PAD_L + (Math.min(x, spanX) / spanX) * PLOT_W;
-      const step =
-        spanX <= 150 ? 25 : spanX <= 350 ? 50 : spanX <= 700 ? 100 : 200;
-      for (let v = 0; v <= spanX; v += step) {
-        builtXTicks.push({ pos: mapX(v), label: `${v}` });
+  const legendId = useId();
+  const { points, frontierPath, xTicks, yTicks, countries, totalPlottable } =
+    useMemo(() => {
+      const allRaw: Array<{ model: BenchmarkModel; x: number; y: number }> = [];
+      for (const m of models) {
+        const y = getDimensionScore(m, dimension);
+        if (y == null) continue;
+        const x = axisMode === "price" ? blendedPrice1m(m) : effectiveTps(m);
+        if (x == null || x <= 0) continue;
+        allRaw.push({ model: m, x, y });
       }
-    }
-
-    const mapY = (y: number) => PAD_T + (1 - (y - minY) / spanY) * PLOT_H;
-
-    const yStep = spanY <= 25 ? 5 : spanY <= 60 ? 10 : 20;
-    const builtYTicks: Array<{ pos: number; label: string }> = [];
-    for (let v = minY; v <= maxY; v += yStep) {
-      builtYTicks.push({ pos: mapY(v), label: `${v}` });
-    }
-
-    const frontier = computeParetoFrontier(
-      raw.map((r) => ({ id: r.model.id, x: r.x, y: r.y })),
-      axisMode,
-    );
-    const frontierIds = new Set(frontier.map((f) => f.id));
-
-    const plotted: PlotItem[] = raw.map((r) => ({
-      id: r.model.id,
-      model: r.model,
-      x: r.x,
-      y: r.y,
-      cx: mapX(r.x),
-      cy: mapY(r.y),
-      color: creatorColor(r.model.creatorName),
-      isLocal: localMatches.has(r.model.id),
-      isPareto: frontierIds.has(r.model.id),
-    }));
-
-    const pathD = frontier
-      .map(
-        (pt, i) =>
-          `${i === 0 ? "M" : "L"}${mapX(pt.x).toFixed(1)},${mapY(pt.y).toFixed(1)}`,
-      )
-      .join(" ");
-
-    const creatorCounts = new Map<string, number>();
-    for (const p of plotted) {
-      creatorCounts.set(
-        p.model.creatorName,
-        (creatorCounts.get(p.model.creatorName) ?? 0) + 1,
+      allRaw.sort(
+        (a, b) => b.y - a.y || a.model.name.localeCompare(b.model.name),
       );
-    }
-    const legend = [...creatorCounts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 7)
-      .map(([name]) => ({ name, color: creatorColor(name) }));
+      const total = allRaw.length;
+      const raw =
+        limit > 0
+          ? [
+              ...allRaw.slice(0, limit),
+              ...allRaw
+                .slice(limit)
+                .filter(
+                  (r) =>
+                    (comparedIds?.has(r.model.id) ?? false) ||
+                    r.model.id === selectedId,
+                ),
+            ]
+          : allRaw;
+      if (raw.length === 0) {
+        return {
+          points: [] as PlotItem[],
+          frontierPath: "",
+          xTicks: [] as Array<{ pos: number; label: string }>,
+          yTicks: [] as Array<{ pos: number; label: string }>,
+          countries: [] as BenchmarkCountryCode[],
+          totalPlottable: 0,
+        };
+      }
 
-    return {
-      points: plotted,
-      frontierPath: pathD,
-      xTicks: builtXTicks,
-      yTicks: builtYTicks,
-      creatorLegend: legend,
-      totalPlottable: total,
-    };
-  }, [
-    models,
-    dimension,
-    axisMode,
-    limit,
-    localMatches,
-    comparedIds,
-    selectedId,
-  ]);
+      const xs = raw.map((r) => r.x);
+      const ys = raw.map((r) => r.y);
+      const minY = Math.max(0, Math.floor((Math.min(...ys) - 3) / 5) * 5);
+      const maxY = Math.ceil((Math.max(...ys) + 3) / 5) * 5;
+      const spanY = Math.max(5, maxY - minY);
+
+      let mapX: (x: number) => number;
+      let builtXTicks: Array<{ pos: number; label: string }> = [];
+
+      if (axisMode === "price") {
+        const minLog = Math.log10(Math.max(0.05, Math.min(...xs) * 0.8));
+        const maxLog = Math.log10(Math.max(1, Math.max(...xs) * 1.25));
+        const spanLog = Math.max(0.5, maxLog - minLog);
+        mapX = (x) =>
+          PAD_L + ((Math.log10(Math.max(0.05, x)) - minLog) / spanLog) * PLOT_W;
+        const candidates = [0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100];
+        builtXTicks = candidates
+          .filter(
+            (v) => Math.log10(v) >= minLog - 0.02 && Math.log10(v) <= maxLog,
+          )
+          .map((v) => ({
+            pos: mapX(v),
+            label: `$${v}`,
+          }));
+      } else {
+        const maxX = Math.ceil((Math.max(...xs) * 1.08) / 50) * 50;
+        const spanX = Math.max(50, maxX);
+        mapX = (x) => PAD_L + (Math.min(x, spanX) / spanX) * PLOT_W;
+        const step =
+          spanX <= 150 ? 25 : spanX <= 350 ? 50 : spanX <= 700 ? 100 : 200;
+        for (let v = 0; v <= spanX; v += step) {
+          builtXTicks.push({ pos: mapX(v), label: `${v}` });
+        }
+      }
+
+      const mapY = (y: number) => PAD_T + (1 - (y - minY) / spanY) * PLOT_H;
+
+      const yStep = spanY <= 25 ? 5 : spanY <= 60 ? 10 : 20;
+      const builtYTicks: Array<{ pos: number; label: string }> = [];
+      for (let v = minY; v <= maxY; v += yStep) {
+        builtYTicks.push({ pos: mapY(v), label: `${v}` });
+      }
+
+      const frontier = computeParetoFrontier(
+        raw.map((r) => ({ id: r.model.id, x: r.x, y: r.y })),
+        axisMode,
+      );
+      const frontierIds = new Set(frontier.map((f) => f.id));
+
+      const plotted: PlotItem[] = raw.map((r) => ({
+        id: r.model.id,
+        model: r.model,
+        x: r.x,
+        y: r.y,
+        cx: mapX(r.x),
+        cy: mapY(r.y),
+        country: benchmarkCreatorCountry(r.model.creatorName),
+        isLocal: localMatches.has(r.model.id),
+        isPareto: frontierIds.has(r.model.id),
+      }));
+
+      const pathD = frontier
+        .map(
+          (pt, i) =>
+            `${i === 0 ? "M" : "L"}${mapX(pt.x).toFixed(1)},${mapY(pt.y).toFixed(1)}`,
+        )
+        .join(" ");
+
+      return {
+        points: plotted,
+        frontierPath: pathD,
+        xTicks: builtXTicks,
+        yTicks: builtYTicks,
+        countries: [...new Set(plotted.map((point) => point.country))],
+        totalPlottable: total,
+      };
+    }, [
+      models,
+      dimension,
+      axisMode,
+      limit,
+      localMatches,
+      comparedIds,
+      selectedId,
+    ]);
 
   const activePoint = useMemo(
     () =>
@@ -741,7 +829,7 @@ function ScatterPlot({
     return { path, siblings };
   }, [activePoint, points]);
 
-  const paretoLabels = useMemo(() => {
+  const pointLabels = useMemo(() => {
     const comparedPoints = comparedIds?.size
       ? points.filter((p) => comparedIds.has(p.id))
       : [];
@@ -753,11 +841,18 @@ function ScatterPlot({
           ]
         : points.filter((p) => p.isPareto);
     const kept: PlotItem[] = [];
-    for (const p of candidates) {
-      const collides = kept.some(
-        (k) => Math.abs(k.cx - p.cx) < 96 && Math.abs(k.cy - p.cy) < 18,
+    const canPlaceLabel = (p: PlotItem) =>
+      !kept.some(
+        (k) => Math.abs(k.cx - p.cx) < 130 && Math.abs(k.cy - p.cy) < 18,
       );
-      if (!collides) kept.push(p);
+    for (const p of candidates) {
+      if (canPlaceLabel(p)) kept.push(p);
+    }
+    const labeledCountries = new Set(kept.map((p) => p.country));
+    for (const p of points) {
+      if (labeledCountries.has(p.country) || !canPlaceLabel(p)) continue;
+      kept.push(p);
+      labeledCountries.add(p.country);
     }
     return kept;
   }, [points, comparedIds]);
@@ -777,210 +872,213 @@ function ScatterPlot({
 
   return (
     <div className="bm-scatter-wrap">
-      <svg
-        className="bm-scatter-svg"
-        viewBox={`0 0 ${SCATTER_W} ${SCATTER_H}`}
-        role="img"
-        aria-label={`${dimensionLabel}散点图`}
-      >
-        {yTicks.map((t) => (
-          <g key={`y-${t.label}`}>
-            <line
-              x1={PAD_L}
-              y1={t.pos}
-              x2={SCATTER_W - PAD_R}
-              y2={t.pos}
-              className="bm-grid-line"
-            />
-            <text
-              x={PAD_L - 8}
-              y={t.pos + 4}
-              textAnchor="end"
-              className="bm-axis-text"
-            >
-              {t.label}
-            </text>
-          </g>
-        ))}
-
-        {xTicks.map((t) => (
-          <g key={`x-${t.label}`}>
-            <line
-              x1={t.pos}
-              y1={PAD_T}
-              x2={t.pos}
-              y2={SCATTER_H - PAD_B}
-              className="bm-grid-line"
-            />
-            <text
-              x={t.pos}
-              y={SCATTER_H - PAD_B + 16}
-              textAnchor="middle"
-              className="bm-axis-text"
-            >
-              {t.label}
-            </text>
-          </g>
-        ))}
-
-        <text
-          x={SCATTER_W - PAD_R}
-          y={SCATTER_H - 6}
-          textAnchor="end"
-          className="bm-axis-caption"
+      <ChartCountryLegend id={legendId} countries={countries} />
+      <div className="bm-scatter-scroll">
+        <svg
+          className="bm-scatter-svg"
+          viewBox={`0 0 ${SCATTER_W} ${SCATTER_H}`}
+          role="img"
+          aria-label={`${dimensionLabel}散点图`}
+          aria-describedby={legendId}
         >
-          {axisMode === "price"
-            ? "综合价格 ($ / 1M tokens，3:1 输入输出)"
-            : "平均输出速度 (tokens / s)"}
-        </text>
-
-        {frontierPath && <path d={frontierPath} className="bm-pareto-line" />}
-
-        {siblingCurve.path && activePoint && (
-          <path
-            d={siblingCurve.path}
-            fill="none"
-            stroke={activePoint.color}
-            strokeWidth={2}
-            strokeOpacity={0.85}
-            pointerEvents="none"
-          />
-        )}
-
-        {points.map((p) => {
-          const isSelected = p.id === selectedId;
-          const isCompared = comparedIds?.has(p.id) ?? false;
-          const isHovered = p.id === hoveredId;
-          const isSibling = siblingCurve.siblings.some((s) => s.id === p.id);
-          const r =
-            isSelected || isHovered
-              ? 7
-              : isCompared
-                ? 6.6
-                : isSibling
-                  ? 5.8
-                  : p.isPareto || p.isLocal
-                    ? 5.2
-                    : 3.8;
-          const dimmed =
-            hasVisibleCompared &&
-            !isCompared &&
-            !isSelected &&
-            !isHovered &&
-            !isSibling;
-          return (
-            <g
-              key={p.id}
-              className="bm-dot-group"
-              style={{ opacity: dimmed ? 0.28 : 1 }}
-              onMouseEnter={() => onHover(p.id)}
-              onMouseLeave={() => onHover(null)}
-              onClick={(e) => {
-                if ((e.metaKey || e.ctrlKey || e.shiftKey) && onToggleCompare) {
-                  e.preventDefault();
-                  onToggleCompare(p.id);
-                  return;
-                }
-                onSelectModel(p.id);
-              }}
-            >
-              {isCompared && (
-                <circle
-                  cx={p.cx}
-                  cy={p.cy}
-                  r={r + 4.5}
-                  fill="none"
-                  stroke="var(--accent)"
-                  strokeWidth={2}
-                  strokeOpacity={0.9}
-                />
-              )}
-              {p.isLocal && !isCompared && (
-                <circle
-                  cx={p.cx}
-                  cy={p.cy}
-                  r={r + 4}
-                  fill="none"
-                  stroke={p.color}
-                  strokeWidth={1.6}
-                  strokeOpacity={0.65}
-                />
-              )}
-              <circle
-                cx={p.cx}
-                cy={p.cy}
-                r={r}
-                fill={p.color}
-                fillOpacity={
-                  isSelected || isCompared || isHovered || isSibling
-                    ? 1
-                    : p.isPareto
-                      ? 0.92
-                      : 0.68
-                }
-                stroke={
-                  isCompared
-                    ? "var(--accent)"
-                    : isSelected || isHovered || isSibling
-                      ? "var(--text)"
-                      : "var(--surface)"
-                }
-                strokeWidth={
-                  isCompared || isSelected || isHovered
-                    ? 2
-                    : isSibling
-                      ? 1.6
-                      : 1.1
-                }
+          {yTicks.map((t) => (
+            <g key={`y-${t.label}`}>
+              <line
+                x1={PAD_L}
+                y1={t.pos}
+                x2={SCATTER_W - PAD_R}
+                y2={t.pos}
+                className="bm-grid-line"
               />
+              <text
+                x={PAD_L - 8}
+                y={t.pos + 4}
+                textAnchor="end"
+                className="bm-axis-text"
+              >
+                {t.label}
+              </text>
             </g>
-          );
-        })}
+          ))}
 
-        {siblingCurve.siblings.length >= 2
-          ? siblingCurve.siblings.map((s) => {
-              const anchor = s.cx > SCATTER_W - 140 ? "end" : "start";
-              const dx = anchor === "end" ? -9 : 9;
-              return (
-                <text
-                  key={`sib-${s.id}`}
-                  x={s.cx + dx}
-                  y={s.cy + 4}
-                  textAnchor={anchor}
-                  className="bm-pareto-label bm-sibling-label"
-                  pointerEvents="none"
-                >
-                  {s.tierLabel} ({formatScore(s.y)})
-                </text>
-              );
-            })
-          : paretoLabels.map((p) => {
-              const shortName = shortModelLabel(p.model);
-              const anchor = p.cx > SCATTER_W - 190 ? "end" : "start";
-              const dx = anchor === "end" ? -9 : 9;
-              return (
-                <text
-                  key={`lbl-${p.id}`}
-                  x={p.cx + dx}
-                  y={p.cy + 4}
-                  textAnchor={anchor}
-                  className="bm-pareto-label"
-                  pointerEvents="none"
-                >
-                  {shortName}
-                </text>
-              );
-            })}
-      </svg>
+          {xTicks.map((t) => (
+            <g key={`x-${t.label}`}>
+              <line
+                x1={t.pos}
+                y1={PAD_T}
+                x2={t.pos}
+                y2={SCATTER_H - PAD_B}
+                className="bm-grid-line"
+              />
+              <text
+                x={t.pos}
+                y={SCATTER_H - PAD_B + 16}
+                textAnchor="middle"
+                className="bm-axis-text"
+              >
+                {t.label}
+              </text>
+            </g>
+          ))}
+
+          <text
+            x={SCATTER_W - PAD_R}
+            y={SCATTER_H - 6}
+            textAnchor="end"
+            className="bm-axis-caption"
+          >
+            {axisMode === "price"
+              ? "综合价格 ($ / 1M tokens，3:1 输入输出)"
+              : "平均输出速度 (tokens / s)"}
+          </text>
+
+          {frontierPath && <path d={frontierPath} className="bm-pareto-line" />}
+
+          {siblingCurve.path && activePoint && (
+            <path
+              d={siblingCurve.path}
+              fill="none"
+              stroke={COUNTRY_COLORS[activePoint.country]}
+              strokeWidth={2}
+              strokeOpacity={0.85}
+              pointerEvents="none"
+            />
+          )}
+
+          {points.map((p) => {
+            const isSelected = p.id === selectedId;
+            const isCompared = comparedIds?.has(p.id) ?? false;
+            const isHovered = p.id === hoveredId;
+            const isSibling = siblingCurve.siblings.some((s) => s.id === p.id);
+            const r =
+              isSelected || isHovered
+                ? 7
+                : isCompared
+                  ? 6.6
+                  : isSibling
+                    ? 5.8
+                    : p.isPareto || p.isLocal
+                      ? 5.2
+                      : 3.8;
+            const dimmed =
+              hasVisibleCompared &&
+              !isCompared &&
+              !isSelected &&
+              !isHovered &&
+              !isSibling;
+            return (
+              <g
+                key={p.id}
+                className="bm-dot-group"
+                style={{ opacity: dimmed ? 0.28 : 1 }}
+                onMouseEnter={() => onHover(p.id)}
+                onMouseLeave={() => onHover(null)}
+                onClick={(e) => {
+                  if (
+                    (e.metaKey || e.ctrlKey || e.shiftKey) &&
+                    onToggleCompare
+                  ) {
+                    e.preventDefault();
+                    onToggleCompare(p.id);
+                    return;
+                  }
+                  onSelectModel(p.id);
+                }}
+              >
+                <title>{`${p.model.name} · ${benchmarkCreatorLabel(p.model.creatorName)} · ${formatScore(p.y)}`}</title>
+                {isCompared && (
+                  <circle
+                    cx={p.cx}
+                    cy={p.cy}
+                    r={r + 4.5}
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth={2}
+                    strokeOpacity={0.9}
+                  />
+                )}
+                {p.isLocal && !isCompared && (
+                  <circle
+                    cx={p.cx}
+                    cy={p.cy}
+                    r={r + 4}
+                    fill="none"
+                    stroke="var(--text-secondary)"
+                    strokeWidth={1.6}
+                    strokeOpacity={0.65}
+                  />
+                )}
+                <circle
+                  cx={p.cx}
+                  cy={p.cy}
+                  r={r}
+                  fill={COUNTRY_COLORS[p.country]}
+                  fillOpacity={
+                    isSelected || isCompared || isHovered || isSibling
+                      ? 1
+                      : p.isPareto
+                        ? 0.92
+                        : 0.86
+                  }
+                  stroke={
+                    isCompared
+                      ? "var(--accent)"
+                      : isSelected || isHovered || isSibling
+                        ? "var(--text)"
+                        : "var(--surface)"
+                  }
+                  strokeWidth={
+                    isCompared || isSelected || isHovered
+                      ? 2
+                      : isSibling
+                        ? 1.6
+                        : 1.1
+                  }
+                />
+              </g>
+            );
+          })}
+
+          {siblingCurve.siblings.length >= 2
+            ? siblingCurve.siblings.map((s) => {
+                const anchor = s.cx > SCATTER_W - 160 ? "end" : "start";
+                const dx = anchor === "end" ? -9 : 9;
+                return (
+                  <text
+                    key={`sib-${s.id}`}
+                    x={s.cx + dx}
+                    y={s.cy + 4}
+                    textAnchor={anchor}
+                    className="bm-pareto-label bm-sibling-label"
+                    pointerEvents="none"
+                  >
+                    {countryMark(s.country)} · {s.tierLabel} ({formatScore(s.y)}
+                    )
+                  </text>
+                );
+              })
+            : pointLabels.map((p) => {
+                const shortName = shortModelLabel(p.model);
+                const anchor = p.cx > SCATTER_W - 205 ? "end" : "start";
+                const dx = anchor === "end" ? -9 : 9;
+                return (
+                  <text
+                    key={`lbl-${p.id}`}
+                    x={p.cx + dx}
+                    y={p.cy + 4}
+                    textAnchor={anchor}
+                    className="bm-pareto-label"
+                    pointerEvents="none"
+                  >
+                    {countryMark(p.country)} · {shortName}
+                  </text>
+                );
+              })}
+        </svg>
+      </div>
 
       <div className="bm-chart-foot">
-        <div className="bm-creator-legend">
-          {creatorLegend.map((c) => (
-            <span key={c.name} className="bm-legend-item">
-              <i style={{ background: c.color }} />
-              {c.name}
-            </span>
-          ))}
+        <div className="bm-chart-status">
           <span className="bm-legend-item bm-legend-local">
             <i />
             本机已用
@@ -999,7 +1097,7 @@ function ScatterPlot({
         {activePoint && (
           <div className="bm-hover-readout">
             <strong>{activePoint.model.name}</strong>
-            <span>{activePoint.model.creatorName}</span>
+            <span>{benchmarkCreatorLabel(activePoint.model.creatorName)}</span>
             <span>
               {dimensionLabel} <b>{formatScore(activePoint.y)}</b>
             </span>
