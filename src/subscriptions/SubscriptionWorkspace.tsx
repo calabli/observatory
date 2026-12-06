@@ -9,7 +9,13 @@ import {
   Trash2,
 } from "lucide-react";
 import { parseUsageError, usageCall } from "../native/usageClient";
+import type {
+  ModelEffortStats,
+  ModelStats,
+  ModelTrendBucket,
+} from "../types/usage";
 import { AppGlyph } from "../usage/AppGlyph";
+import { ModelUsageSection } from "../usage/ModelUsageSection";
 import {
   UsageDialog,
   formatMoney,
@@ -68,6 +74,7 @@ const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "�
 const SUBSCRIPTION_USAGE_KEYS = [
   ["subscriptions", "usage"],
   ["subscriptions", "billing-weeks"],
+  ["subscriptions", "models"],
 ] as const;
 const defaultRule: WeeklyRule = {
   startDay: 4,
@@ -479,6 +486,67 @@ function SubscriptionWorkspaceImpl() {
     // The current period's endTime includes now, so a 30 second clock tick
     // changes the key; keep the previous data during the refetch so the
     // metrics and trend chart do not flash back to "—".
+    placeholderData: (previous, previousQuery) =>
+      usageScopeKey && previousQuery?.queryKey[2] === usageScopeKey
+        ? previous
+        : undefined,
+  });
+  const modelBreakdownParams = useMemo(() => {
+    if (!params || !item) return null;
+    if (mode === "days") {
+      const startDay = new Date(now);
+      startDay.setHours(0, 0, 0, 0);
+      startDay.setDate(startDay.getDate() - Math.max(1, days) + 1);
+      return {
+        startDate: Math.floor(startDay.getTime() / 1000),
+        appType: item.appType,
+        multiDevice: deviceScope === "all",
+      };
+    }
+    if (dateOverride) {
+      const [sy, sm, sd] = dateOverride.startDate.split("-").map(Number);
+      const [ey, em, ed] = dateOverride.endDate.split("-").map(Number);
+      const startSec = Math.floor(
+        new Date(sy, sm - 1, sd, 0, 0, 0).getTime() / 1000,
+      );
+      const endSec = Math.floor(
+        new Date(ey, em - 1, ed, 23, 59, 59).getTime() / 1000,
+      );
+      return {
+        startDate: startSec,
+        endDate: endSec,
+        appType: item.appType,
+        multiDevice: deviceScope === "all",
+      };
+    }
+    if (!queryPeriod) return null;
+    const startSec = Math.floor(queryPeriod.start.getTime() / 1000);
+    const closed = queryPeriod.end.getTime() <= now;
+    return {
+      startDate: startSec,
+      ...(closed
+        ? {
+            endDate: Math.max(
+              startSec,
+              Math.floor(queryPeriod.end.getTime() / 1000) - 1,
+            ),
+          }
+        : {}),
+      appType: item.appType,
+      multiDevice: deviceScope === "all",
+    };
+  }, [params, item, mode, days, dateOverride, queryPeriod, deviceScope, now]);
+  const modelBreakdown = useQuery({
+    queryKey: ["subscriptions", "models", usageScopeKey, modelBreakdownParams],
+    queryFn: () =>
+      usageCall<{
+        models: ModelStats[];
+        modelEfforts: ModelEffortStats[];
+        modelTrends: ModelTrendBucket[];
+      }>("model_usage_breakdown", modelBreakdownParams),
+    enabled: !!modelBreakdownParams,
+    staleTime: 15_000,
+    retry: false,
     placeholderData: (previous, previousQuery) =>
       usageScopeKey && previousQuery?.queryKey[2] === usageScopeKey
         ? previous
@@ -1277,6 +1345,17 @@ function SubscriptionWorkspaceImpl() {
                     </div>
                   )}
                 </section>
+                <ModelUsageSection
+                  title="周期内模型与思考等级消耗"
+                  subtitle="统计当前查询区间内各模型及思考等级消耗占比，定位主要额度来源"
+                  models={modelBreakdown.data?.models ?? []}
+                  modelEfforts={modelBreakdown.data?.modelEfforts ?? []}
+                  modelTrends={modelBreakdown.data?.modelTrends ?? []}
+                  metric={chartMetric}
+                  onMetricChange={setChartMetric}
+                  showTopBurner
+                  loading={modelBreakdown.isLoading}
+                />
                 <p className="hint">
                   {data.data?.lastScanAt
                     ? `最近本机扫描：${new Date(data.data.lastScanAt).toLocaleString("zh-CN", { hour12: false })}。`

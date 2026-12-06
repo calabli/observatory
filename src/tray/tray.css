@@ -186,7 +186,114 @@ body.tray-window {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin: 15px 0 6px;
+  gap: 8px;
+  margin: 14px 0 7px;
+}
+#observatory-root .tray-section-tabs {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+}
+#observatory-root .tray-section-tabs button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 5px;
+}
+#observatory-root .tray-section-tabs button[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+}
+#observatory-root .tray-effort-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+#observatory-root .tray-effort-toggle input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--primary);
+}
+#observatory-root .tray-models {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+#observatory-root .tray-models p {
+  color: var(--muted);
+}
+#observatory-root .tray-model-row {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+#observatory-root .tray-model-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+#observatory-root .tray-model-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-weight: 500;
+}
+#observatory-root .tray-model-name > i {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+#observatory-root .tray-model-name > span:first-of-type {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#observatory-root .tray-model-top b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+#observatory-root .tray-model-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#observatory-root .tray-model-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--soft);
+  overflow: hidden;
+}
+#observatory-root .tray-model-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+}
+#observatory-root .tray-model-sub small {
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 #observatory-root .tray-apps > div {
   display: flex;

@@ -739,9 +739,63 @@ html.top-bar-window #observatory-root {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   font-size: 11px;
   color: var(--tb-muted);
   margin-bottom: 6px;
+}
+
+.tb-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--tb-chip);
+}
+
+.tb-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--tb-muted);
+  font-size: 10.5px;
+  line-height: 15px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.tb-seg button[aria-selected="true"] {
+  background: var(--tb-chip-hover);
+  color: var(--tb-fg);
+  font-weight: 600;
+}
+
+.tb-model-trend {
+  margin: 2px 0 6px;
+}
+
+.tb-model-trend .mu-stacked-svg {
+  width: 100%;
+  height: 52px;
+  display: block;
+}
+
+.tb-model-trend .mu-empty-bar {
+  fill: rgba(128, 128, 128, 0.2);
+}
+
+.tb-token-strip {
+  margin: 0 0 8px;
+}
+
+.tb-token-strip .mu-token-bar {
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 1px;
+  background: rgba(128, 128, 128, 0.2);
 }
 
 .tb-app-card {

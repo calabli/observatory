@@ -97,9 +97,14 @@ test("Insights switches between its time ranges", async ({ page }) => {
     "近 14 天",
     "近 30 天",
     "本月",
+    "全部时间",
   ]);
   await group.getByRole("button", { name: "昨天" }).click();
   await expect(group.getByRole("button", { name: "昨天" })).toHaveClass(
+    /active/,
+  );
+  await group.getByRole("button", { name: "全部时间" }).click();
+  await expect(group.getByRole("button", { name: "全部时间" })).toHaveClass(
     /active/,
   );
 });
@@ -799,41 +804,50 @@ test("Overview ranks exact model IDs for the chosen time and device scope", asyn
     week.setDate(week.getDate() - 6);
     return { today: today.getTime() / 1000, week: week.getTime() / 1000 };
   });
-  const scopes: Array<{ startDate: number; multiDevice: boolean }> = [];
+  const scopes: Array<{ startDate?: number; multiDevice: boolean }> = [];
   await page.route("**/__observatory/usage", async (route) => {
     const { op, args } = route.request().postDataJSON();
     if (op !== "overview_model_usage") return route.fallback();
     scopes.push(args);
     const models =
-      args.startDate === bounds.week && args.multiDevice
+      args.startDate === undefined && args.multiDevice
         ? [
             {
-              modelId: "fixture/remote-model-v1",
-              requestCount: 10,
-              totalTokens: 200,
-              totalCost: "42.00",
+              modelId: "fixture/all-time-model-v1",
+              requestCount: 99,
+              totalTokens: 9000,
+              totalCost: "128.00",
             },
           ]
-        : [
-            {
-              modelId: "fixture/model-v1",
-              requestCount: 20,
-              totalTokens: 4000,
-              totalCost: "9.00",
-            },
-            {
-              modelId: "fixture/model-v2",
-              requestCount: 1,
-              totalTokens: 120,
-              totalCost: "1.00",
-            },
-            ...Array.from({ length: 5 }, (_, index) => ({
-              modelId: `fixture/alternate-${index + 1}`,
-              requestCount: index + 2,
-              totalTokens: 100,
-              totalCost: "0",
-            })),
-          ];
+        : args.startDate === bounds.week && args.multiDevice
+          ? [
+              {
+                modelId: "fixture/remote-model-v1",
+                requestCount: 10,
+                totalTokens: 200,
+                totalCost: "42.00",
+              },
+            ]
+          : [
+              {
+                modelId: "fixture/model-v1",
+                requestCount: 20,
+                totalTokens: 4000,
+                totalCost: "9.00",
+              },
+              {
+                modelId: "fixture/model-v2",
+                requestCount: 1,
+                totalTokens: 120,
+                totalCost: "1.00",
+              },
+              ...Array.from({ length: 5 }, (_, index) => ({
+                modelId: `fixture/alternate-${index + 1}`,
+                requestCount: index + 2,
+                totalTokens: 100,
+                totalCost: "0",
+              })),
+            ];
     await route.fulfill({
       json: {
         result: {
@@ -877,6 +891,11 @@ test("Overview ranks exact model IDs for the chosen time and device scope", asyn
   await expect(firstModel).toHaveText("fixture/remote-model-v1");
   await expect(panel.locator("tfoot")).toContainText("$42.00");
   expect(scopes).toContainEqual({ startDate: bounds.week, multiDevice: true });
+
+  await panel.getByRole("button", { name: "全部时间" }).click();
+  await expect(firstModel).toHaveText("fixture/all-time-model-v1");
+  await expect(panel.locator("tfoot")).toContainText("$128.00");
+  expect(scopes).toContainEqual({ multiDevice: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect
     .poll(() =>

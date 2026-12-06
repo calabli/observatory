@@ -7,6 +7,15 @@ import { X, ExternalLink, Power } from "lucide-react";
 import observatoryMark from "../assets/observatory-mark.svg";
 import { usageCall } from "../native/usageClient";
 import { AppGlyph } from "../usage/AppGlyph";
+import { effortLabel, effortToneClass } from "../usage/effortDisplay";
+import { modelDisplayName } from "../usage/modelDisplay";
+import {
+  OTHER_MODEL_COLOR,
+  buildModelSeries,
+  effortColor,
+  extractTokenParts,
+  modelCacheHitRate,
+} from "../usage/modelUsageShared";
 import { formatMoney, formatTokens, timeLabel } from "../usage/ui";
 import { trendTokens } from "../usage/chartData";
 import { presetRange, RANGE_PRESETS, TRAY_RANGES } from "../usage/timeRange";
@@ -15,7 +24,10 @@ import type { Dashboard, LanStatus, NativeStatus } from "../usage/types";
 import { usagePeers } from "../usage/usageShared";
 import "./tray.css";
 
-type TrayData = Pick<Dashboard, "summary" | "byApp" | "trends">;
+type TrayData = Pick<
+  Dashboard,
+  "summary" | "byApp" | "trends" | "models" | "modelEfforts"
+>;
 type TrayRange = (typeof TRAY_RANGES)[number];
 const intervals = (range: TrayRange) => {
   const today = new Date();
@@ -25,6 +37,8 @@ const intervals = (range: TrayRange) => {
 export function TrayPanel() {
   const [range, setRange] = useState<TrayRange>("today");
   const [scope, setScope] = useState("all");
+  const [listTab, setListTab] = useState<"model" | "app">("model");
+  const [showEffort, setShowEffort] = useState(false);
   const [dayKey, syncDayKey] = useLocalDayKey();
   const [visible, setVisible] = useState(
     document.visibilityState === "visible",
@@ -92,6 +106,7 @@ export function TrayPanel() {
       usageCall<TrayData>("tray_dashboard", {
         ...intervals(range),
         multiDevice: scope === "all",
+        includeModels: true,
         ...(peer ? { deviceId: peer.deviceId } : {}),
       }),
     enabled: visible && !!status.data && !!lan.data && selectedAvailable,
@@ -110,6 +125,31 @@ export function TrayPanel() {
   const apps = [...(visibleData?.byApp ?? [])]
     .sort((a, b) => Number(b.summary.totalCost) - Number(a.summary.totalCost))
     .slice(0, 3);
+  const rawModels = visibleData?.models ?? [];
+  const rawEfforts = visibleData?.modelEfforts ?? [];
+  const hasRecordedEfforts = rawEfforts.some((e) =>
+    Boolean(e.reasoningEffort?.trim()),
+  );
+  const { colorByModel, total: totalModelCost } = buildModelSeries(
+    rawModels,
+    "cost",
+    modelDisplayName,
+    5,
+  );
+  const topModels = [...rawModels]
+    .sort(
+      (a, b) =>
+        (Number(b.totalCost) || 0) - (Number(a.totalCost) || 0) ||
+        b.totalTokens - a.totalTokens,
+    )
+    .slice(0, 4);
+  const topEfforts = [...rawEfforts]
+    .sort(
+      (a, b) =>
+        (Number(b.totalCost) || 0) - (Number(a.totalCost) || 0) ||
+        b.totalTokens - a.totalTokens,
+    )
+    .slice(0, 4);
   // The slice also feeds the bar titles, so do not re-slice inside the loop.
   const recentTrend = (visibleData?.trends ?? []).slice(-15);
   const points = recentTrend.map(trendTokens);
@@ -272,37 +312,175 @@ export function TrayPanel() {
             ))}
           </div>
           <div className="tray-section">
-            <strong>应用用量</strong>
-            <span>
-              {(visibleData?.byApp.length ?? 0) > apps.length
-                ? "费用前三 · USD"
-                : "按费用 · USD"}
-            </span>
-          </div>
-          <div className="tray-apps">
-            {apps.length ? (
-              apps.map((a) => (
-                <div key={a.appType}>
-                  <AppGlyph app={a.appType} />
-                  <span>
-                    {name(a.appType)}
-                    <small>
-                      {a.summary.totalRequests.toLocaleString()} 次请求
-                    </small>
-                  </span>
-                  <b>{formatMoney(a.summary.totalCost)}</b>
-                </div>
-              ))
+            <div
+              className="tray-section-tabs"
+              role="tablist"
+              aria-label="用量分类"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={listTab === "model"}
+                onClick={() => setListTab("model")}
+              >
+                模型用量
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={listTab === "app"}
+                onClick={() => setListTab("app")}
+              >
+                应用用量
+              </button>
+            </div>
+            {listTab === "model" && hasRecordedEfforts ? (
+              <label className="tray-effort-toggle">
+                <input
+                  type="checkbox"
+                  checked={showEffort}
+                  onChange={(e) => setShowEffort(e.target.checked)}
+                />
+                <span>含等级</span>
+              </label>
             ) : (
-              <p>
-                {stats.isLoading
-                  ? "正在读取…"
-                  : unknownEmptyPeer
-                    ? "未发现可用缓存"
-                    : "暂无用量记录"}
-              </p>
+              <span>
+                {listTab === "model"
+                  ? rawModels.length > topModels.length
+                    ? "费用前四 · USD"
+                    : "按费用 · USD"
+                  : (visibleData?.byApp.length ?? 0) > apps.length
+                    ? "费用前三 · USD"
+                    : "按费用 · USD"}
+              </span>
             )}
           </div>
+          {listTab === "model" ? (
+            <div className="tray-models">
+              {showEffort && hasRecordedEfforts ? (
+                topEfforts.length ? (
+                  topEfforts.map((row, idx) => {
+                    const cost = Number(row.totalCost) || 0;
+                    const pct =
+                      totalModelCost > 0 ? (cost / totalModelCost) * 100 : 0;
+                    const mColor =
+                      colorByModel.get(row.model) ?? OTHER_MODEL_COLOR;
+                    const eColor = effortColor(row.reasoningEffort);
+                    return (
+                      <div
+                        className="tray-model-row"
+                        key={`${row.model}-${row.reasoningEffort ?? ""}-${idx}`}
+                      >
+                        <div className="tray-model-top">
+                          <span className="tray-model-name">
+                            <i style={{ background: mColor }} />
+                            <span title={row.model}>
+                              {modelDisplayName(row.model)}
+                            </span>
+                            <span
+                              className={`usage-effort-pill ${effortToneClass(row.reasoningEffort)}`}
+                            >
+                              {effortLabel(row.reasoningEffort)}
+                            </span>
+                          </span>
+                          <b>{formatMoney(row.totalCost)}</b>
+                        </div>
+                        <div className="tray-model-sub">
+                          <div className="tray-model-bar" aria-hidden="true">
+                            <span
+                              style={{
+                                width: `${Math.min(100, pct)}%`,
+                                background: eColor,
+                              }}
+                            />
+                          </div>
+                          <small>
+                            {formatTokens(row.totalTokens)} · {pct.toFixed(0)}%
+                          </small>
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <p>
+                    {stats.isLoading
+                      ? "正在读取…"
+                      : unknownEmptyPeer
+                        ? "未发现可用缓存"
+                        : "暂无模型用量记录"}
+                  </p>
+                )
+              ) : topModels.length ? (
+                topModels.map((m) => {
+                  const cost = Number(m.totalCost) || 0;
+                  const pct =
+                    totalModelCost > 0 ? (cost / totalModelCost) * 100 : 0;
+                  const color = colorByModel.get(m.model) ?? OTHER_MODEL_COLOR;
+                  const hit = modelCacheHitRate(extractTokenParts(m));
+                  return (
+                    <div className="tray-model-row" key={m.model}>
+                      <div className="tray-model-top">
+                        <span className="tray-model-name">
+                          <i style={{ background: color }} />
+                          <span title={m.model}>
+                            {modelDisplayName(m.model)}
+                          </span>
+                        </span>
+                        <b>{formatMoney(m.totalCost)}</b>
+                      </div>
+                      <div className="tray-model-sub">
+                        <div className="tray-model-bar" aria-hidden="true">
+                          <span
+                            style={{
+                              width: `${Math.min(100, pct)}%`,
+                              background: color,
+                            }}
+                          />
+                        </div>
+                        <small>
+                          {formatTokens(m.totalTokens)}
+                          {hit !== null ? ` · 命中 ${hit.toFixed(0)}%` : ""}
+                        </small>
+                      </div>
+                    </div>
+                  );
+                })
+              ) : (
+                <p>
+                  {stats.isLoading
+                    ? "正在读取…"
+                    : unknownEmptyPeer
+                      ? "未发现可用缓存"
+                      : "暂无模型用量记录"}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="tray-apps">
+              {apps.length ? (
+                apps.map((a) => (
+                  <div key={a.appType}>
+                    <AppGlyph app={a.appType} />
+                    <span>
+                      {name(a.appType)}
+                      <small>
+                        {a.summary.totalRequests.toLocaleString()} 次请求
+                      </small>
+                    </span>
+                    <b>{formatMoney(a.summary.totalCost)}</b>
+                  </div>
+                ))
+              ) : (
+                <p>
+                  {stats.isLoading
+                    ? "正在读取…"
+                    : unknownEmptyPeer
+                      ? "未发现可用缓存"
+                      : "暂无用量记录"}
+                </p>
+              )}
+            </div>
+          )}
           <div className="tray-foot">
             <span>
               本机采集：{status.data?.lastScanAt ? "已扫描" : "尚未扫描"}

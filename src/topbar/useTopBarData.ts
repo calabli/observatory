@@ -21,6 +21,15 @@ import {
   type UsageCyclePlan,
 } from "../usage/cycles";
 import type { Dashboard, LanStatus, NativeStatus } from "../usage/types";
+import { modelDisplayName } from "../usage/modelDisplay";
+import {
+  OTHER_MODEL_COLOR,
+  aggregateEffortTotals,
+  buildModelSeries,
+  buildStackedModelSeries,
+  extractTokenParts,
+  modelCacheHitRate,
+} from "../usage/modelUsageShared";
 import { usagePeers } from "../usage/usageShared";
 import {
   appBarColor,
@@ -33,7 +42,10 @@ import {
   type UsageSpeedSummary,
 } from "./topBarConfig";
 
-export type TopBarData = Pick<Dashboard, "summary" | "byApp" | "trends"> & {
+export type TopBarData = Pick<
+  Dashboard,
+  "summary" | "byApp" | "trends" | "models" | "modelEfforts" | "modelTrends"
+> & {
   speed?: UsageSpeedSummary;
   live?: TopBarLive;
 };
@@ -44,6 +56,16 @@ export type TopBarAppShare = {
   cost: number;
   requests: number;
   tokens: number;
+  color: string;
+};
+
+export type TopBarModelShare = {
+  id: string | null;
+  label: string;
+  cost: number;
+  requests: number;
+  tokens: number;
+  cacheHitPct: number | null;
   color: string;
 };
 
@@ -159,6 +181,7 @@ export function useTopBarData({
 
   const needSpeed = config.modules.speed || expanded;
   const needLive = config.modules.pace || config.modules.live || expanded;
+  const needModels = expanded;
   const cycleApp = cycleRange ? activePlan.appType || undefined : undefined;
 
   const stats = useQuery({
@@ -170,6 +193,7 @@ export function useTopBarData({
       dayKey,
       needSpeed,
       needLive,
+      needModels,
       queryBounds,
       cycleApp,
     ],
@@ -180,6 +204,7 @@ export function useTopBarData({
         multiDevice: config.scope === "all",
         includeSpeed: needSpeed,
         includeLive: needLive,
+        includeModels: needModels,
         appType: cycleApp,
       }),
     enabled: live && !!status.data && (!cycleRange || !!cyclesQuery.data),
@@ -308,6 +333,68 @@ export function useTopBarData({
   );
   const trendPeak = useMemo(() => Math.max(1, ...trendPoints), [trendPoints]);
 
+  const {
+    topModels,
+    totalModelCost,
+    modelStackedBars,
+    effortShares,
+    hasRecordedEfforts,
+  } = useMemo(() => {
+    const rawModels = stats.data?.models ?? [];
+    const { series, colorByModel, total } = buildModelSeries(
+      rawModels,
+      "cost",
+      modelDisplayName,
+      TOP_APPS,
+    );
+    const sorted = [...rawModels].sort(
+      (a, b) =>
+        (Number(b.totalCost) || 0) - (Number(a.totalCost) || 0) ||
+        b.totalTokens - a.totalTokens,
+    );
+    const head: TopBarModelShare[] = sorted.slice(0, TOP_APPS).map((m) => {
+      const parts = extractTokenParts(m);
+      return {
+        id: m.model,
+        label: modelDisplayName(m.model),
+        cost: Math.max(0, Number(m.totalCost) || 0),
+        requests: m.requestCount || 0,
+        tokens: m.totalTokens || 0,
+        cacheHitPct: modelCacheHitRate(parts),
+        color: colorByModel.get(m.model) ?? OTHER_MODEL_COLOR,
+      };
+    });
+    const rest = sorted.slice(TOP_APPS);
+    if (rest.length > 0) {
+      head.push({
+        id: null,
+        label: `其他 ${rest.length} 个模型`,
+        cost: rest.reduce(
+          (s, m) => s + Math.max(0, Number(m.totalCost) || 0),
+          0,
+        ),
+        requests: rest.reduce((s, m) => s + (m.requestCount || 0), 0),
+        tokens: rest.reduce((s, m) => s + (m.totalTokens || 0), 0),
+        cacheHitPct: null,
+        color: "var(--tb-muted)",
+      });
+    }
+    const bars = buildStackedModelSeries(
+      stats.data?.modelTrends ?? [],
+      series,
+      "cost",
+      10,
+    );
+    const eff = aggregateEffortTotals(stats.data?.modelEfforts ?? [], "cost");
+    return {
+      topModels: head,
+      totalModelCost: total,
+      modelStackedBars: bars,
+      effortShares: eff.items.slice(0, TOP_APPS + 1),
+      hasRecordedEfforts: eff.hasRecordedEfforts,
+    };
+  }, [stats.data?.models, stats.data?.modelEfforts, stats.data?.modelTrends]);
+
   const cacheHitPct = useMemo(() => {
     if (!summary) return null;
     const denom =
@@ -372,6 +459,11 @@ export function useTopBarData({
     summary,
     apps,
     totalAppCost,
+    topModels,
+    totalModelCost,
+    modelStackedBars,
+    effortShares,
+    hasRecordedEfforts,
     topApp,
     topAppPct:
       topApp && totalAppCost > 0

@@ -50,6 +50,10 @@ pub(crate) struct ModelUsageRow {
     model_id: String,
     request_count: u64,
     total_tokens: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_tokens: u64,
+    cache_read_tokens: u64,
     total_cost: String,
 }
 
@@ -57,6 +61,7 @@ pub(crate) struct ModelUsageRow {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelUsageOverview {
     models: Vec<ModelUsageRow>,
+    model_efforts: Vec<ModelEffortStats>,
     total_requests: u64,
     total_tokens: u64,
     total_cost: String,
@@ -305,6 +310,14 @@ pub struct ModelStats {
     pub request_count: u64,
     /// The real consumed tokens (fresh input + output + cache writes + cache hits), the same definition as the metric cards.
     pub total_tokens: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
     pub total_cost: String,
     pub avg_cost_per_request: String,
     pub success_rate: f32,
@@ -343,6 +356,14 @@ pub struct ModelEffortStats {
     pub reasoning_effort: Option<String>,
     pub request_count: u64,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
     pub total_cost: String,
     pub avg_cost_per_request: String,
     pub success_rate: f32,
@@ -352,6 +373,24 @@ pub struct ModelEffortStats {
     pub est_speed_duration_ms: u64,
     pub first_token_median_ms: Option<u64>,
     pub est_first_token_median_ms: Option<u64>,
+}
+
+/// Per-model usage slice inside a single time bucket of [`ModelTrendBucket`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTrendSlice {
+    pub model: String,
+    pub request_count: u64,
+    pub total_tokens: u64,
+    pub total_cost: String,
+}
+
+/// Usage trend bucket split by model (same hourly/daily granularity as [`DailyStats`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTrendBucket {
+    pub date: String,
+    pub models: Vec<ModelTrendSlice>,
 }
 
 /// Known provider option exposed to the Pricing Manager and filter pickers.
@@ -1543,39 +1582,65 @@ impl Database {
 
     pub(crate) fn overview_model_usage_on_conn(
         conn: &Connection,
-        start: i64,
+        start: Option<i64>,
         end: i64,
     ) -> Result<ModelUsageOverview, AppError> {
         let mut report = ModelUsageOverview {
             models: Vec::new(),
+            model_efforts: Vec::new(),
             total_requests: 0,
             total_tokens: 0,
             total_cost: "0.000000".to_string(),
         };
-        if start > end {
+        if start.is_some_and(|s| s > end) {
             return Ok(report);
         }
-        let detail_filter =
-            effective_usage_log_filter_for_range(conn, "l", Some(start), Some(end))?;
-        let bounds = compute_rollup_date_bounds(Some(start), Some(end))?;
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(start), Box::new(end)];
+        let detail_filter = effective_usage_log_filter_for_range(conn, "l", start, Some(end))?;
+        let bounds = compute_rollup_date_bounds(start, Some(end))?;
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let detail_time_where = match start {
+            Some(s) => {
+                params.push(Box::new(s));
+                params.push(Box::new(end));
+                "l.created_at BETWEEN ? AND ?"
+            }
+            None => {
+                params.push(Box::new(end));
+                "l.created_at <= ?"
+            }
+        };
         let mut rollup_conditions = Vec::new();
         push_rollup_date_filters(&mut rollup_conditions, &mut params, "r.date", &bounds);
-        let rollup_where = rollup_conditions.join(" AND ");
+        let rollup_where = if rollup_conditions.is_empty() {
+            "1 = 1".to_string()
+        } else {
+            rollup_conditions.join(" AND ")
+        };
         let detail_tokens = real_total_tokens_sql("l");
         let rollup_tokens = real_total_tokens_sql("r");
+        let detail_input = fresh_input_sql("l");
+        let rollup_input = fresh_input_sql("r");
         let sql = format!(
-            "SELECT model_id, SUM(requests), SUM(tokens), SUM(cost) AS total_cost
+            "SELECT model_id, SUM(requests), SUM(tokens), SUM(cost) AS total_cost,
+                    SUM(in_tok), SUM(out_tok), SUM(cw_tok), SUM(cr_tok)
              FROM (
                  SELECT l.model AS model_id, COUNT(*) AS requests,
                         SUM({detail_tokens}) AS tokens,
-                        SUM(CAST(l.total_cost_usd AS REAL)) AS cost
+                        SUM(CAST(l.total_cost_usd AS REAL)) AS cost,
+                        SUM({detail_input}) AS in_tok,
+                        SUM(l.output_tokens) AS out_tok,
+                        SUM(l.cache_creation_tokens) AS cw_tok,
+                        SUM(l.cache_read_tokens) AS cr_tok
                  FROM proxy_request_logs l
-                 WHERE l.created_at BETWEEN ? AND ? AND {detail_filter}
+                 WHERE {detail_time_where} AND {detail_filter}
                  GROUP BY l.model
                  UNION ALL
                  SELECT r.model, SUM(r.request_count), SUM({rollup_tokens}),
-                        SUM(CAST(r.total_cost_usd AS REAL))
+                        SUM(CAST(r.total_cost_usd AS REAL)),
+                        SUM({rollup_input}),
+                        SUM(r.output_tokens),
+                        SUM(r.cache_creation_tokens),
+                        SUM(r.cache_read_tokens)
                  FROM usage_daily_rollups r
                  WHERE {rollup_where}
                  GROUP BY r.model
@@ -1594,6 +1659,10 @@ impl Database {
                 model_id: row.get(0)?,
                 request_count,
                 total_tokens,
+                input_tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                output_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+                cache_creation_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+                cache_read_tokens: row.get::<_, i64>(7)?.max(0) as u64,
                 total_cost: format!("{cost:.6}"),
             });
             report.total_requests += request_count;
@@ -1601,6 +1670,8 @@ impl Database {
             total_cost += cost;
         }
         report.total_cost = format!("{total_cost:.6}");
+        report.model_efforts =
+            Self::model_effort_stats_impl(conn, start, Some(end), None, None, None, None, false)?;
         Ok(report)
     }
 
@@ -2198,6 +2269,343 @@ impl Database {
         Ok(stats)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn model_trends_with_effort_impl(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        exact_app: bool,
+    ) -> Result<Vec<ModelTrendBucket>, AppError> {
+        let end_ts = end_date.unwrap_or_else(|| Local::now().timestamp());
+        let mut start_ts = start_date.unwrap_or_else(|| end_ts - 24 * 60 * 60);
+        if start_ts > end_ts {
+            start_ts = end_ts - 24 * 60 * 60;
+        }
+        let duration = end_ts - start_ts;
+        let has_rollups_for_day = if duration <= 24 * 60 * 60 && reasoning_effort.is_none() {
+            match compute_rollup_date_bounds(Some(start_ts), Some(end_ts)) {
+                Ok(bounds) if !bounds.is_empty => {
+                    if let (Some(r_start), Some(r_end)) = (bounds.start, bounds.end) {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM usage_daily_rollups WHERE date >= ?1 AND date <= ?2)",
+                            params![r_start, r_end],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        let detail_model = effective_model_sql("l");
+        let real_total_detail = real_total_tokens_sql("l");
+
+        if duration <= 24 * 60 * 60 && !has_rollups_for_day {
+            let bucket_seconds: i64 = 60 * 60;
+            let bucket_count = if duration <= 0 {
+                1
+            } else {
+                ((duration + bucket_seconds - 1) / bucket_seconds).max(1)
+            };
+
+            let mut extra_conditions: Vec<String> = Vec::new();
+            let mut extra_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            if let Some(at) = app_type {
+                extra_conditions.push(format!(
+                    "{} = ?",
+                    app_type_filter_sql("l.app_type", exact_app)
+                ));
+                extra_params.push(Box::new(at.to_string()));
+            }
+            push_provider_model_filters(
+                &mut extra_conditions,
+                &mut extra_params,
+                "l",
+                "p",
+                provider_name,
+                model,
+            );
+            push_effort_filter(
+                &mut extra_conditions,
+                &mut extra_params,
+                None,
+                "l",
+                reasoning_effort,
+            );
+            let extra_filter = extra_conditions
+                .iter()
+                .map(|c| format!("AND {c}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let detail_join = if provider_name.is_some() {
+                providers_join("l", "p")
+            } else {
+                String::new()
+            };
+            let effective_filter =
+                effective_usage_log_filter_for_range(conn, "l", Some(start_ts), Some(end_ts))?;
+
+            let sql = format!(
+                "SELECT
+                    MIN(CAST((l.created_at - ?1) / ?3 AS INTEGER), ?4) as bucket_idx,
+                    {detail_model} as model_name,
+                    COUNT(*) as request_count,
+                    COALESCE(SUM({real_total_detail}), 0) as total_tokens,
+                    COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost
+                FROM proxy_request_logs l {detail_join}
+                WHERE l.created_at >= ?1 AND l.created_at <= ?2
+                  AND {effective_filter} {extra_filter}
+                GROUP BY bucket_idx, model_name
+                ORDER BY bucket_idx ASC, total_cost DESC, total_tokens DESC"
+            );
+
+            let mut all_params: Vec<Box<dyn rusqlite::ToSql>> = vec![
+                Box::new(start_ts),
+                Box::new(end_ts),
+                Box::new(bucket_seconds),
+                Box::new(bucket_count - 1),
+            ];
+            all_params.extend(extra_params);
+            let param_refs: Vec<&dyn rusqlite::ToSql> =
+                all_params.iter().map(|p| p.as_ref()).collect();
+
+            let mut map: HashMap<i64, Vec<ModelTrendSlice>> = HashMap::new();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                let cost: f64 = row.get(4)?;
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    ModelTrendSlice {
+                        model: row.get(1)?,
+                        request_count: row.get::<_, i64>(2)?.max(0) as u64,
+                        total_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                        total_cost: format!("{cost:.6}"),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (bucket_idx, slice) = row?;
+                map.entry(bucket_idx).or_default().push(slice);
+            }
+
+            let mut out = Vec::with_capacity(bucket_count as usize);
+            for i in 0..bucket_count {
+                let bucket_start_ts = start_ts + i * bucket_seconds;
+                let date = local_datetime_from_timestamp(bucket_start_ts)?.to_rfc3339();
+                out.push(ModelTrendBucket {
+                    date,
+                    models: map.remove(&i).unwrap_or_default(),
+                });
+            }
+            return Ok(out);
+        }
+
+        let start_day = local_datetime_from_timestamp(start_ts)?.date_naive();
+        let end_day = local_datetime_from_timestamp(end_ts)?.date_naive();
+        let bucket_count =
+            (end_day.signed_duration_since(start_day).num_days() + 1).max(1) as usize;
+
+        let mut extra_conditions: Vec<String> = Vec::new();
+        let mut extra_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(at) = app_type {
+            extra_conditions.push(format!(
+                "{} = ?",
+                app_type_filter_sql("l.app_type", exact_app)
+            ));
+            extra_params.push(Box::new(at.to_string()));
+        }
+        push_provider_model_filters(
+            &mut extra_conditions,
+            &mut extra_params,
+            "l",
+            "p",
+            provider_name,
+            model,
+        );
+        let mut rollup_conditions = Vec::new();
+        push_effort_filter(
+            &mut extra_conditions,
+            &mut extra_params,
+            Some(&mut rollup_conditions),
+            "l",
+            reasoning_effort,
+        );
+        let extra_filter = extra_conditions
+            .iter()
+            .map(|c| format!("AND {c}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let detail_join = if provider_name.is_some() {
+            providers_join("l", "p")
+        } else {
+            String::new()
+        };
+        let effective_filter =
+            effective_usage_log_filter_for_range(conn, "l", Some(start_ts), Some(end_ts))?;
+
+        let detail_sql = format!(
+            "SELECT
+                date(l.created_at, 'unixepoch', 'localtime') as bucket_date,
+                {detail_model} as model_name,
+                COUNT(*) as request_count,
+                COALESCE(SUM({real_total_detail}), 0) as total_tokens,
+                COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost
+            FROM proxy_request_logs l {detail_join}
+            WHERE l.created_at >= ?1 AND l.created_at <= ?2
+              AND {effective_filter} {extra_filter}
+            GROUP BY bucket_date, model_name"
+        );
+
+        let mut map: HashMap<NaiveDate, HashMap<String, (u64, u64, f64)>> = HashMap::new();
+        let mut detail_all_params: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(start_ts), Box::new(end_ts)];
+        detail_all_params.extend(extra_params);
+        let detail_refs: Vec<&dyn rusqlite::ToSql> =
+            detail_all_params.iter().map(|p| p.as_ref()).collect();
+        let mut detail_stmt = conn.prepare(&detail_sql)?;
+        let detail_rows = detail_stmt.query_map(detail_refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.max(0) as u64,
+                row.get::<_, i64>(3)?.max(0) as u64,
+                row.get::<_, f64>(4)?,
+            ))
+        })?;
+        for row in detail_rows {
+            let (bucket_date, model_name, req, tok, cost) = row?;
+            let date = NaiveDate::parse_from_str(&bucket_date, "%Y-%m-%d")
+                .map_err(|err| AppError::Database(format!("解析模型趋势日期失败: {err}")))?;
+            let entry = map
+                .entry(date)
+                .or_default()
+                .entry(model_name)
+                .or_insert((0, 0, 0.0));
+            entry.0 += req;
+            entry.1 += tok;
+            entry.2 += cost;
+        }
+
+        let rollup_bounds = compute_rollup_date_bounds(Some(start_ts), Some(end_ts))?;
+        let mut rollup_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        push_rollup_date_filters(
+            &mut rollup_conditions,
+            &mut rollup_params,
+            "r.date",
+            &rollup_bounds,
+        );
+        if let Some(at) = app_type {
+            rollup_conditions.push(format!(
+                "{} = ?",
+                app_type_filter_sql("r.app_type", exact_app)
+            ));
+            rollup_params.push(Box::new(at.to_string()));
+        }
+        push_provider_model_filters(
+            &mut rollup_conditions,
+            &mut rollup_params,
+            "r",
+            "p2",
+            provider_name,
+            model,
+        );
+        let rollup_where = if rollup_conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", rollup_conditions.join(" AND "))
+        };
+        let rollup_join = if provider_name.is_some() {
+            providers_join("r", "p2")
+        } else {
+            String::new()
+        };
+        let rollup_model = effective_model_sql("r");
+        let real_total_rollup = real_total_tokens_sql("r");
+        let rollup_sql = format!(
+            "SELECT
+                r.date,
+                {rollup_model} as model_name,
+                COALESCE(SUM(r.request_count), 0),
+                COALESCE(SUM({real_total_rollup}), 0),
+                COALESCE(SUM(CAST(r.total_cost_usd AS REAL)), 0)
+            FROM usage_daily_rollups r {rollup_join}
+            {rollup_where}
+            GROUP BY r.date, model_name"
+        );
+        let rollup_refs: Vec<&dyn rusqlite::ToSql> =
+            rollup_params.iter().map(|p| p.as_ref()).collect();
+        let mut rollup_stmt = conn.prepare(&rollup_sql)?;
+        let rollup_rows = rollup_stmt.query_map(rollup_refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.max(0) as u64,
+                row.get::<_, i64>(3)?.max(0) as u64,
+                row.get::<_, f64>(4)?,
+            ))
+        })?;
+        for row in rollup_rows {
+            let (bucket_date, model_name, req, tok, cost) = row?;
+            let date = NaiveDate::parse_from_str(&bucket_date, "%Y-%m-%d").map_err(|err| {
+                AppError::Database(format!("解析 rollup 模型趋势日期失败: {err}"))
+            })?;
+            let entry = map
+                .entry(date)
+                .or_default()
+                .entry(model_name)
+                .or_insert((0, 0, 0.0));
+            entry.0 += req;
+            entry.1 += tok;
+            entry.2 += cost;
+        }
+
+        let mut out = Vec::with_capacity(bucket_count);
+        let mut current_day = start_day;
+        for _ in 0..bucket_count {
+            let date = local_day_start_rfc3339(current_day);
+            let mut slices: Vec<(String, u64, u64, f64)> = map
+                .remove(&current_day)
+                .map(|m| {
+                    m.into_iter()
+                        .map(|(k, (req, tok, cost))| (k, req, tok, cost))
+                        .collect()
+                })
+                .unwrap_or_default();
+            slices.sort_by(|a, b| {
+                b.3.partial_cmp(&a.3)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            out.push(ModelTrendBucket {
+                date,
+                models: slices
+                    .into_iter()
+                    .map(
+                        |(model, request_count, total_tokens, cost)| ModelTrendSlice {
+                            model,
+                            request_count,
+                            total_tokens,
+                            total_cost: format!("{cost:.6}"),
+                        },
+                    )
+                    .collect(),
+            });
+            current_day = current_day.succ_opt().unwrap_or(current_day);
+        }
+
+        Ok(out)
+    }
+
     /// The earliest day that has a usage record (the local date `YYYY-MM-DD`), the detail records
     /// and the daily aggregates are looked at together; None when there is no record.
     ///
@@ -2746,6 +3154,8 @@ impl Database {
         // base and not under the name the upstream echoed or the client alias uses.
         let real_total_detail = real_total_tokens_sql("l");
         let real_total_rollup = real_total_tokens_sql("r");
+        let fresh_input_detail = fresh_input_sql("l");
+        let fresh_input_rollup = fresh_input_sql("r");
         let detail_model = effective_model_sql("l");
         let rollup_model = effective_model_sql("r");
         let speed_ok = speed_eligible_sql("l");
@@ -2760,7 +3170,11 @@ impl Database {
                 SUM(speed_output) as speed_output,
                 SUM(speed_gen_ms) as speed_gen_ms,
                 SUM(est_output) as est_output,
-                SUM(est_ms) as est_ms
+                SUM(est_ms) as est_ms,
+                SUM(input_tokens) as input_tokens,
+                SUM(output_tokens) as output_tokens,
+                SUM(cache_creation_tokens) as cache_creation_tokens,
+                SUM(cache_read_tokens) as cache_read_tokens
             FROM (
                 SELECT {detail_model} as model,
                     COUNT(*) as request_count,
@@ -2770,7 +3184,11 @@ impl Database {
                     COALESCE(SUM(CASE WHEN {speed_ok} THEN l.output_tokens ELSE 0 END), 0) as speed_output,
                     COALESCE(SUM(CASE WHEN {speed_ok} THEN l.latency_ms - l.first_token_ms ELSE 0 END), 0) as speed_gen_ms,
                     COALESCE(SUM(CASE WHEN {est_ok} THEN l.output_tokens ELSE 0 END), 0) as est_output,
-                    COALESCE(SUM(CASE WHEN {est_ok} THEN l.latency_ms ELSE 0 END), 0) as est_ms
+                    COALESCE(SUM(CASE WHEN {est_ok} THEN l.latency_ms ELSE 0 END), 0) as est_ms,
+                    COALESCE(SUM({fresh_input_detail}), 0) as input_tokens,
+                    COALESCE(SUM(l.output_tokens), 0) as output_tokens,
+                    COALESCE(SUM(l.cache_creation_tokens), 0) as cache_creation_tokens,
+                    COALESCE(SUM(l.cache_read_tokens), 0) as cache_read_tokens
                 FROM proxy_request_logs l
                 {detail_join}
                 {detail_where}
@@ -2784,7 +3202,11 @@ impl Database {
                     0,
                     0,
                     0,
-                    0
+                    0,
+                    COALESCE(SUM({fresh_input_rollup}), 0),
+                    COALESCE(SUM(r.output_tokens), 0),
+                    COALESCE(SUM(r.cache_creation_tokens), 0),
+                    COALESCE(SUM(r.cache_read_tokens), 0)
                 FROM usage_daily_rollups r
                 {rollup_join}
                 {rollup_where}
@@ -2842,6 +3264,10 @@ impl Database {
                 model,
                 request_count: request_count as u64,
                 total_tokens: row.get::<_, i64>(2)? as u64,
+                input_tokens: row.get::<_, i64>(9)?.max(0) as u64,
+                output_tokens: row.get::<_, i64>(10)?.max(0) as u64,
+                cache_creation_tokens: row.get::<_, i64>(11)?.max(0) as u64,
+                cache_read_tokens: row.get::<_, i64>(12)?.max(0) as u64,
                 total_cost: format!("{total_cost:.6}"),
                 avg_cost_per_request: format!("{avg_cost:.6}"),
                 success_rate,
@@ -3141,6 +3567,8 @@ impl Database {
 
         let real_total_detail = real_total_tokens_sql("l");
         let real_total_rollup = real_total_tokens_sql("r");
+        let fresh_input_detail = fresh_input_sql("l");
+        let fresh_input_rollup = fresh_input_sql("r");
         let detail_model = effective_model_sql("l");
         let rollup_model = effective_model_sql("r");
         let detail_effort = "COALESCE(NULLIF(LOWER(TRIM(l.reasoning_effort)), ''), '')";
@@ -3157,7 +3585,11 @@ impl Database {
                 SUM(speed_output) as speed_output,
                 SUM(speed_gen_ms) as speed_gen_ms,
                 SUM(est_output) as est_output,
-                SUM(est_ms) as est_ms
+                SUM(est_ms) as est_ms,
+                SUM(input_tokens) as input_tokens,
+                SUM(output_tokens) as output_tokens,
+                SUM(cache_creation_tokens) as cache_creation_tokens,
+                SUM(cache_read_tokens) as cache_read_tokens
             FROM (
                 SELECT {detail_model} as model,
                     {detail_effort} as effort,
@@ -3168,7 +3600,11 @@ impl Database {
                     COALESCE(SUM(CASE WHEN {speed_ok} THEN l.output_tokens ELSE 0 END), 0) as speed_output,
                     COALESCE(SUM(CASE WHEN {speed_ok} THEN l.latency_ms - l.first_token_ms ELSE 0 END), 0) as speed_gen_ms,
                     COALESCE(SUM(CASE WHEN {est_ok} THEN l.output_tokens ELSE 0 END), 0) as est_output,
-                    COALESCE(SUM(CASE WHEN {est_ok} THEN l.latency_ms ELSE 0 END), 0) as est_ms
+                    COALESCE(SUM(CASE WHEN {est_ok} THEN l.latency_ms ELSE 0 END), 0) as est_ms,
+                    COALESCE(SUM({fresh_input_detail}), 0) as input_tokens,
+                    COALESCE(SUM(l.output_tokens), 0) as output_tokens,
+                    COALESCE(SUM(l.cache_creation_tokens), 0) as cache_creation_tokens,
+                    COALESCE(SUM(l.cache_read_tokens), 0) as cache_read_tokens
                 FROM proxy_request_logs l
                 {detail_join}
                 {detail_where}
@@ -3183,7 +3619,11 @@ impl Database {
                     0,
                     0,
                     0,
-                    0
+                    0,
+                    COALESCE(SUM({fresh_input_rollup}), 0),
+                    COALESCE(SUM(r.output_tokens), 0),
+                    COALESCE(SUM(r.cache_creation_tokens), 0),
+                    COALESCE(SUM(r.cache_read_tokens), 0)
                 FROM usage_daily_rollups r
                 {rollup_join}
                 {rollup_where}
@@ -3244,6 +3684,10 @@ impl Database {
                 reasoning_effort,
                 request_count: request_count.max(0) as u64,
                 total_tokens: total_tokens.max(0) as u64,
+                input_tokens: row.get::<_, i64>(10)?.max(0) as u64,
+                output_tokens: row.get::<_, i64>(11)?.max(0) as u64,
+                cache_creation_tokens: row.get::<_, i64>(12)?.max(0) as u64,
+                cache_read_tokens: row.get::<_, i64>(13)?.max(0) as u64,
                 total_cost: format!("{total_cost:.6}"),
                 avg_cost_per_request: format!("{avg_cost:.6}"),
                 success_rate,

@@ -130,6 +130,10 @@ export interface ModelStats {
   requestCount: number;
   /** Real token consumption (fresh input + output + cache write + cache hit), same metric as the stat cards */
   totalTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheCreationTokens?: number;
+  cacheReadTokens?: number;
   totalCost: string;
   avgCostPerRequest: string;
   successRate: number;
@@ -161,6 +165,10 @@ export interface ModelEffortStats {
   reasoningEffort?: string | null;
   requestCount: number;
   totalTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheCreationTokens?: number;
+  cacheReadTokens?: number;
   totalCost: string;
   avgCostPerRequest: string;
   successRate: number;
@@ -170,6 +178,18 @@ export interface ModelEffortStats {
   estSpeedDurationMs?: number;
   firstTokenMedianMs?: number | null;
   estFirstTokenMedianMs?: number | null;
+}
+
+export interface ModelTrendSlice {
+  model: string;
+  requestCount: number;
+  totalTokens: number;
+  totalCost: string;
+}
+
+export interface ModelTrendBucket {
+  date: string;
+  models: ModelTrendSlice[];
 }
 
 export interface LogFilters {

@@ -99,6 +99,13 @@ export interface ReportSubscriptionRoi {
   usdRoiMultiple: number | null;
 }
 
+export interface ReportShareSlice {
+  key: string;
+  requests: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
 export interface ReportInsightsData {
   cacheSavings: ReportCacheSavings;
   forecast: ReportCostForecast;
@@ -109,6 +116,8 @@ export interface ReportInsightsData {
   tokenMix: ReportDailyTokenMix[];
   status: ReportStatusHealth;
   subscriptions: ReportSubscriptionRoi[];
+  modelShares?: ReportShareSlice[];
+  appShares?: ReportShareSlice[];
 }
 
 export interface ReportOptions {
@@ -218,6 +227,73 @@ export function buildMarkdownReport(opts: ReportOptions): string {
     );
   }
 
+  const modelShares = data.modelShares ?? [];
+  const appShares = data.appShares ?? [];
+  if (modelShares.length > 0 || appShares.length > 1 || tok.total > 0) {
+    lines.push("", "## Token 与花费分布");
+    if (modelShares.length > 0) {
+      const mTotalTok = modelShares.reduce((s, m) => s + m.totalTokens, 0);
+      const mTotalCost = modelShares.reduce((s, m) => s + m.costUsd, 0);
+      lines.push("", "### 按模型分布", "");
+      lines.push("| 模型 | 请求数 | Token | Token 占比 | 费用 | 费用占比 |");
+      lines.push("| --- | ---: | ---: | ---: | ---: | ---: |");
+      for (const m of [...modelShares]
+        .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+        .slice(0, 10)) {
+        const tokPct =
+          mTotalTok > 0
+            ? `${((m.totalTokens / mTotalTok) * 100).toFixed(1)}%`
+            : "—";
+        const costPct =
+          mTotalCost > 0
+            ? `${((m.costUsd / mTotalCost) * 100).toFixed(1)}%`
+            : "—";
+        lines.push(
+          `| ${m.key.replace(/\|/g, "/")} | ${m.requests.toLocaleString()} | ${fmtTokens(m.totalTokens)} | ${tokPct} | ${fmtUsd(m.costUsd)} | ${costPct} |`,
+        );
+      }
+    }
+    if (tok.total > 0) {
+      lines.push("", "### Token 构成分布", "");
+      lines.push("| 类型 | Token | 占比 |");
+      lines.push("| --- | ---: | ---: |");
+      const mixRows: [string, number][] = [
+        ["缓存读取", tok.cacheRead],
+        ["缓存写入", tok.cacheCreation],
+        ["新增输入", tok.freshInput],
+        ["模型输出", tok.output],
+      ];
+      for (const [label, value] of mixRows) {
+        lines.push(
+          `| ${label} | ${fmtTokens(value)} | ${((value / tok.total) * 100).toFixed(1)}% |`,
+        );
+      }
+    }
+    if (appShares.length > 1) {
+      const aTotalTok = appShares.reduce((s, a) => s + a.totalTokens, 0);
+      const aTotalCost = appShares.reduce((s, a) => s + a.costUsd, 0);
+      lines.push("", "### 按应用分布", "");
+      lines.push("| 应用 | 请求数 | Token | Token 占比 | 费用 | 费用占比 |");
+      lines.push("| --- | ---: | ---: | ---: | ---: | ---: |");
+      for (const a of [...appShares].sort(
+        (x, y) => y.costUsd - x.costUsd || y.totalTokens - x.totalTokens,
+      )) {
+        const appLabel = (sourceName.get(a.key) ?? a.key).replace(/\|/g, "/");
+        const tokPct =
+          aTotalTok > 0
+            ? `${((a.totalTokens / aTotalTok) * 100).toFixed(1)}%`
+            : "—";
+        const costPct =
+          aTotalCost > 0
+            ? `${((a.costUsd / aTotalCost) * 100).toFixed(1)}%`
+            : "—";
+        lines.push(
+          `| ${appLabel} | ${a.requests.toLocaleString()} | ${fmtTokens(a.totalTokens)} | ${tokPct} | ${fmtUsd(a.costUsd)} | ${costPct} |`,
+        );
+      }
+    }
+  }
+
   if (data.subscriptions.length > 0) {
     lines.push("", "## 订阅回本仪", "");
     lines.push(
@@ -267,6 +343,124 @@ export function buildMarkdownReport(opts: ReportOptions): string {
   }
 
   return lines.join("\n");
+}
+
+const REPORT_PIE_PALETTE = [
+  "#7c3aed",
+  "#2563eb",
+  "#0891b2",
+  "#d97706",
+  "#db2777",
+  "#059669",
+];
+
+interface ReportPieItem {
+  label: string;
+  value: number;
+  color: string;
+  sub?: string;
+}
+
+function foldReportPieSlices(
+  raw: { label: string; value: number; color?: string; sub?: string }[],
+  maxSlices = 6,
+): ReportPieItem[] {
+  const positive = raw
+    .filter((item) => Number.isFinite(item.value) && item.value > 0)
+    .sort((a, b) => b.value - a.value);
+  if (positive.length === 0) return [];
+  const head = positive.slice(0, maxSlices);
+  const rest = positive.slice(maxSlices);
+  const slices: ReportPieItem[] = head.map((item, idx) => ({
+    label: item.label,
+    value: item.value,
+    color: item.color ?? REPORT_PIE_PALETTE[idx % REPORT_PIE_PALETTE.length],
+    sub: item.sub,
+  }));
+  if (rest.length > 0) {
+    slices.push({
+      label: `其他 ${rest.length} 项`,
+      value: rest.reduce((s, x) => s + x.value, 0),
+      color: "#94a3b8",
+    });
+  }
+  return slices;
+}
+
+function reportDonutArc(
+  cx: number,
+  cy: number,
+  outerR: number,
+  innerR: number,
+  startRad: number,
+  endRad: number,
+): string {
+  const x1 = cx + outerR * Math.cos(startRad);
+  const y1 = cy + outerR * Math.sin(startRad);
+  const x2 = cx + outerR * Math.cos(endRad);
+  const y2 = cy + outerR * Math.sin(endRad);
+  const x3 = cx + innerR * Math.cos(endRad);
+  const y3 = cy + innerR * Math.sin(endRad);
+  const x4 = cx + innerR * Math.cos(startRad);
+  const y4 = cy + innerR * Math.sin(startRad);
+  const large = endRad - startRad > Math.PI ? 1 : 0;
+  return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${outerR} ${outerR} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} L ${x3.toFixed(2)} ${y3.toFixed(2)} A ${innerR} ${innerR} 0 ${large} 0 ${x4.toFixed(2)} ${y4.toFixed(2)} Z`;
+}
+
+function buildDonutPieHtml(
+  slices: ReportPieItem[],
+  centerTitle: string,
+  formatVal: (v: number) => string,
+  emptyText: string,
+): string {
+  const total = slices.reduce((s, item) => s + item.value, 0);
+  if (slices.length === 0 || total <= 0) {
+    return `<div class="empty">${esc(emptyText)}</div>`;
+  }
+  const cx = 86;
+  const cy = 86;
+  const outerR = 76;
+  const innerR = 46;
+  let angle = -Math.PI / 2;
+  const svgParts: string[] = [];
+  const legendRows: string[] = [];
+
+  for (const slice of slices) {
+    const ratio = slice.value / total;
+    const pct = ratio * 100;
+    const tipLines = [
+      `数值：${formatVal(slice.value)}`,
+      `占比：${pct.toFixed(1)}%`,
+      ...(slice.sub ? [slice.sub] : []),
+    ];
+    if (ratio >= 0.9999) {
+      svgParts.push(
+        `<circle cx="${cx}" cy="${cy}" r="${((outerR + innerR) / 2).toFixed(1)}" fill="none" stroke="${slice.color}" stroke-width="${outerR - innerR}" class="pie-slice" ${tipAttrs(slice.label, tipLines)} />`,
+      );
+    } else {
+      const next = angle + ratio * Math.PI * 2;
+      const d = reportDonutArc(cx, cy, outerR, innerR, angle, next);
+      svgParts.push(
+        `<path d="${d}" fill="${slice.color}" stroke="#ffffff" stroke-width="1.6" class="pie-slice" ${tipAttrs(slice.label, tipLines)} />`,
+      );
+      angle = next;
+    }
+    legendRows.push(
+      `<div class="pie-leg-row hover-row" ${tipAttrs(slice.label, tipLines)}>
+        <span class="pie-leg-name"><i class="dot" style="background:${slice.color}"></i><span class="truncate">${esc(slice.label)}</span></span>
+        <span class="pie-leg-val"><strong>${esc(formatVal(slice.value))}</strong> <span class="muted">${pct.toFixed(1)}%</span></span>
+      </div>`,
+    );
+  }
+
+  return `<div class="pie-grid">
+    <svg class="pie-svg" viewBox="0 0 172 172" role="img" aria-label="${esc(centerTitle)}">
+      ${svgParts.join("")}
+      <text x="${cx}" y="${cy - 5}" text-anchor="middle" font-size="10.5" fill="#64748b">${esc(centerTitle)}</text>
+      <text x="${cx}" y="${cy + 14}" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">${esc(formatVal(total))}</text>
+    </svg>
+    <div class="pie-legend">${legendRows.join("")}</div>
+  </div>`;
 }
 
 function buildDailyCostSvg(
@@ -845,6 +1039,21 @@ export function buildHtmlReport(opts: ReportOptions): string {
   .bar-fill.cyan { background: var(--cyan); }
   .bar-fill.red { background: var(--red); }
   .svg-chart { width: 100%; height: auto; display: block; }
+  .pie-grid { display: grid; grid-template-columns: 168px minmax(0, 1fr); align-items: center; gap: 16px; }
+  .pie-svg { width: 168px; height: 168px; display: block; }
+  .pie-slice { cursor: pointer; transition: opacity 0.12s ease; }
+  .pie-slice:hover { opacity: 0.85; }
+  .pie-legend { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .pie-leg-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 3px 6px; font-size: 11.5px; }
+  .pie-leg-name { display: inline-flex; align-items: center; min-width: 0; }
+  .pie-leg-val { flex-shrink: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .pie-tabs { display: inline-flex; gap: 3px; background: #f1f5f9; padding: 2px; border-radius: 8px; }
+  .pie-tab { border: 0; background: transparent; color: #475569; font-size: 11px; padding: 2px 8px; border-radius: 6px; cursor: pointer; font-weight: 500; }
+  .pie-tab.active { background: #ffffff; color: #0f172a; font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
+  .pie-pane { display: none; }
+  .pie-pane.active { display: block; }
+  @media (max-width: 560px) { .pie-grid { grid-template-columns: 1fr; justify-items: center; } .pie-legend { width: 100%; } }
+  @media print { .pie-tabs { display: none; } }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 6px; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; margin-right: 5px; vertical-align: middle; }
   .proj-row { padding: 8px 0; border-bottom: 1px solid #f1f5f9; }
@@ -970,6 +1179,173 @@ export function buildHtmlReport(opts: ReportOptions): string {
           <span class="badge ${overBudget ? "danger" : "good"}">${overBudget ? "预计超预算" : `${budgetPct.toFixed(0)}%`}</span>
         </div>
       </div>
+    </section>
+
+    <section class="two-col">
+      ${(() => {
+        const modelShares = data.modelShares ?? [];
+        const appShares = data.appShares ?? [];
+        const tokenViews: { key: string; label: string; html: string }[] = [];
+        if (modelShares.length > 0) {
+          tokenViews.push({
+            key: "tok-model",
+            label: "按模型",
+            html: buildDonutPieHtml(
+              foldReportPieSlices(
+                modelShares.map((m) => ({
+                  label: m.key,
+                  value: m.totalTokens,
+                  sub: `${m.requests.toLocaleString()} 次 · ${fmtUsd(m.costUsd)}`,
+                })),
+              ),
+              "总 Token",
+              fmtTokens,
+              "当前范围内暂无按模型 Token 分布",
+            ),
+          });
+        }
+        tokenViews.push({
+          key: "tok-mix",
+          label: "按构成",
+          html: buildDonutPieHtml(
+            foldReportPieSlices(
+              [
+                { label: "缓存读取", value: tok.cacheRead, color: "#10b981" },
+                {
+                  label: "缓存写入",
+                  value: tok.cacheCreation,
+                  color: "#f59e0b",
+                },
+                { label: "新增输入", value: tok.freshInput, color: "#06b6d4" },
+                { label: "模型输出", value: tok.output, color: "#8b5cf6" },
+              ],
+              4,
+            ),
+            "总 Token",
+            fmtTokens,
+            "当前范围内暂无 Token 构成数据",
+          ),
+        });
+        if (appShares.length > 1) {
+          tokenViews.push({
+            key: "tok-app",
+            label: "按应用",
+            html: buildDonutPieHtml(
+              foldReportPieSlices(
+                appShares.map((a) => ({
+                  label: sourceName.get(a.key) ?? a.key,
+                  value: a.totalTokens,
+                  sub: `${a.requests.toLocaleString()} 次 · ${fmtUsd(a.costUsd)}`,
+                })),
+              ),
+              "总 Token",
+              fmtTokens,
+              "当前范围内暂无按应用 Token 分布",
+            ),
+          });
+        }
+
+        const costViews: { key: string; label: string; html: string }[] = [];
+        if (modelShares.length > 0) {
+          costViews.push({
+            key: "cost-model",
+            label: "按模型",
+            html: buildDonutPieHtml(
+              foldReportPieSlices(
+                modelShares.map((m) => ({
+                  label: m.key,
+                  value: m.costUsd,
+                  sub: `${m.requests.toLocaleString()} 次 · ${fmtTokens(m.totalTokens)} Token`,
+                })),
+              ),
+              "估算总花费",
+              fmtUsd,
+              "当前范围内暂无按模型花费分布",
+            ),
+          });
+        }
+        if (appShares.length > 1) {
+          costViews.push({
+            key: "cost-app",
+            label: "按应用",
+            html: buildDonutPieHtml(
+              foldReportPieSlices(
+                appShares.map((a) => ({
+                  label: sourceName.get(a.key) ?? a.key,
+                  value: a.costUsd,
+                  sub: `${a.requests.toLocaleString()} 次 · ${fmtTokens(a.totalTokens)} Token`,
+                })),
+              ),
+              "估算总花费",
+              fmtUsd,
+              "当前范围内暂无按应用花费分布",
+            ),
+          });
+        }
+        if (data.projects.length > 0 || costViews.length === 0) {
+          costViews.push({
+            key: "cost-project",
+            label: "按项目",
+            html: buildDonutPieHtml(
+              foldReportPieSlices(
+                data.projects.map((p) => ({
+                  label: p.projectName,
+                  value: p.costUsd,
+                  sub: `${p.sessions} 会话 · ${fmtTokens(p.totalTokens)} Token`,
+                })),
+              ),
+              "估算总花费",
+              fmtUsd,
+              "当前范围内暂无花费分布数据",
+            ),
+          });
+        }
+
+        const renderPieCard = (
+          groupId: string,
+          title: string,
+          subtitle: string,
+          views: { key: string; label: string; html: string }[],
+        ) => `<div class="card" data-pie-group="${groupId}">
+          <div class="card-head">
+            <div>
+              <h2>${esc(title)}</h2>
+              <p class="sub">${esc(subtitle)}</p>
+            </div>
+            ${
+              views.length > 1
+                ? `<div class="pie-tabs">${views
+                    .map(
+                      (v, idx) =>
+                        `<button type="button" class="pie-tab${idx === 0 ? " active" : ""}" data-pie-target="${v.key}">${esc(v.label)}</button>`,
+                    )
+                    .join("")}</div>`
+                : `<span class="pill">${esc(views[0]?.label ?? "")}</span>`
+            }
+          </div>
+          ${views
+            .map(
+              (v, idx) =>
+                `<div class="pie-pane${idx === 0 ? " active" : ""}" data-pie-pane="${v.key}">${v.html}</div>`,
+            )
+            .join("")}
+        </div>`;
+
+        return (
+          renderPieCard(
+            "token-dist",
+            "Token 分布饼图",
+            "直观对比各模型、四段构成及应用的 Token 消耗占比",
+            tokenViews,
+          ) +
+          renderPieCard(
+            "cost-dist",
+            "花费分布饼图",
+            "直观对比各模型、应用及项目仓库的花费占比",
+            costViews,
+          )
+        );
+      })()}
     </section>
 
     <section class="two-col">
@@ -1124,6 +1500,19 @@ export function buildHtmlReport(opts: ReportOptions): string {
       });
       document.addEventListener("pointerleave", hide);
       window.addEventListener("scroll", hide, true);
+      document.addEventListener("click", function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest("[data-pie-target]") : null;
+        if (!btn) return;
+        var card = btn.closest("[data-pie-group]");
+        if (!card) return;
+        var target = btn.getAttribute("data-pie-target");
+        card.querySelectorAll("[data-pie-target]").forEach(function (b) {
+          b.classList.toggle("active", b === btn);
+        });
+        card.querySelectorAll("[data-pie-pane]").forEach(function (p) {
+          p.classList.toggle("active", p.getAttribute("data-pie-pane") === target);
+        });
+      });
     })();
   </script>
 </body>

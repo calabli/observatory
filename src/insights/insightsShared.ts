@@ -1,4 +1,8 @@
-import { INSIGHTS_RANGES, presetRange } from "../usage/timeRange";
+import {
+  INSIGHTS_RANGES,
+  presetRange,
+  RANGE_PRESETS,
+} from "../usage/timeRange";
 import { localDayKey, localDayStart } from "../usage/useLocalDayKey";
 
 export interface CacheSavings {
@@ -175,6 +179,13 @@ export interface SessionTraceDetail {
   turns: SessionTurnRow[];
 }
 
+export interface ShareSlice {
+  key: string;
+  requests: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
 export interface InsightsData {
   cacheSavings: CacheSavings;
   forecast: CostForecast;
@@ -185,13 +196,27 @@ export interface InsightsData {
   tokenMix: DailyTokenMix[];
   status: StatusHealth;
   subscriptions: SubscriptionRoi[];
+  modelShares?: ShareSlice[];
+  appShares?: ShareSlice[];
 }
 
-export type RangeKey = (typeof INSIGHTS_RANGES)[number];
+export type RangeKey = (typeof INSIGHTS_RANGES)[number] | "all";
+
+export const INSIGHTS_RANGE_KEYS: readonly RangeKey[] = [
+  ...INSIGHTS_RANGES,
+  "all",
+];
+
+export const rangeLabel = (range: RangeKey): string =>
+  range === "all" ? "全部时间" : RANGE_PRESETS[range].label;
 
 export type HeatMode = "cost" | "requests" | "speed";
 
 export type StabMode = "ttft" | "speed";
+
+export type TokenPieMode = "model" | "mix" | "app";
+
+export type CostPieMode = "model" | "app" | "project";
 
 export type SessionSort = "cost" | "turns" | "context" | "recent";
 
@@ -242,9 +267,12 @@ export function projectBase(dir: string | null | undefined): string {
   return parts[parts.length - 1] || trimmed;
 }
 
-/** Rolling ranges stay open-ended so forecasts measure up to now. */
-export const rangeBounds = (range: RangeKey, dayKey = localDayKey()) =>
-  presetRange(range, localDayStart(dayKey), "open");
+/** Rolling ranges stay open-ended so forecasts measure up to now; "all" omits bounds. */
+export const rangeBounds = (
+  range: RangeKey,
+  dayKey = localDayKey(),
+): { startDate?: number; endDate?: number } =>
+  range === "all" ? {} : presetRange(range, localDayStart(dayKey), "open");
 
 export function fmtUsd(v: number): string {
   if (v >= 100) return `$${v.toFixed(1)}`;

@@ -231,10 +231,21 @@ impl UsageBackend {
                 Some(_) => Vec::new(),
                 None => Database::usage_summary_by_app_on_conn(conn, start, Some(end), None, None)?,
             };
-            let trends = if requested_end.is_none() && start.is_some_and(|start| start > end) {
+            let trend_start = match start {
+                Some(s) => Some(s),
+                None => Database::first_usage_date_on_conn(conn, app, None, None)?
+                    .as_deref()
+                    .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+                    .and_then(|day| day.and_hms_opt(0, 0, 0))
+                    .and_then(|day| chrono::Local.from_local_datetime(&day).earliest())
+                    .map(|time| time.timestamp()),
+            };
+            let trends = if (requested_end.is_none() && start.is_some_and(|start| start > end))
+                || (start.is_none() && trend_start.is_none())
+            {
                 Vec::new()
             } else {
-                Database::daily_trends_impl(conn, start, Some(end), app, None, None, false)?
+                Database::daily_trends_impl(conn, trend_start, Some(end), app, None, None, false)?
             };
             let mut value = json!({"summary":summary,"byApp":by_app,"trends":trends});
             if args
@@ -243,6 +254,52 @@ impl UsageBackend {
                 .unwrap_or(false)
             {
                 value["speed"] = json!(Database::usage_speed_on_conn(conn, start, Some(end), app)?);
+            }
+            if args
+                .get("includeModels")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let models = Database::model_stats_with_effort_impl(
+                    conn,
+                    start,
+                    Some(end),
+                    app,
+                    None,
+                    None,
+                    None,
+                    false,
+                )?;
+                let model_efforts = Database::model_effort_stats_impl(
+                    conn,
+                    start,
+                    Some(end),
+                    app,
+                    None,
+                    None,
+                    None,
+                    false,
+                )?;
+                let model_trends = if (requested_end.is_none()
+                    && start.is_some_and(|start| start > end))
+                    || (start.is_none() && trend_start.is_none())
+                {
+                    Vec::new()
+                } else {
+                    Database::model_trends_with_effort_impl(
+                        conn,
+                        trend_start,
+                        Some(end),
+                        app,
+                        None,
+                        None,
+                        None,
+                        false,
+                    )?
+                };
+                value["models"] = json!(models);
+                value["modelEfforts"] = json!(model_efforts);
+                value["modelTrends"] = json!(model_trends);
             }
             store_result(key, &value);
             Ok::<_, AppError>(value)
@@ -260,17 +317,15 @@ impl UsageBackend {
 
     fn overview_model_usage_at(
         db: &Database,
-        start: i64,
+        start: Option<i64>,
         now: chrono::DateTime<chrono::Local>,
     ) -> Result<Value, AppError> {
         let end = now.timestamp();
-        let mut key = result_key_at(
-            db,
-            db.data_epoch(),
-            "overview_model_usage",
-            &json!({ "startDate": start }),
-            now,
-        );
+        let key_args = match start {
+            Some(s) => json!({ "startDate": s }),
+            None => json!({}),
+        };
+        let mut key = result_key_at(db, db.data_epoch(), "overview_model_usage", &key_args, now);
         db.with_read_connection(|conn| {
             include_latest_request_in_key(conn, &mut key, end)?;
             if let Some(hit) = cached_result(&key) {
@@ -665,6 +720,16 @@ impl UsageBackend {
                 ef,
                 false,
             )?;
+            let model_trends = Database::model_trends_with_effort_impl(
+                conn,
+                trend_start,
+                Some(e.unwrap_or_else(|| chrono::Utc::now().timestamp())),
+                a,
+                p,
+                m,
+                ef,
+                false,
+            )?;
             let providers =
                 Database::provider_stats_with_effort_impl(conn, s, e, a, p, m, ef, true)?;
             let models = Database::model_stats_with_effort_impl(conn, s, e, a, p, m, ef, true)?;
@@ -714,7 +779,7 @@ impl UsageBackend {
             let effort_skips_rollups = ef.is_some()
                 && usage_stats::rollups_exist_in_range(conn, s, e, a)?;
             Ok::<_, AppError>(
-                json!({"summary":summary,"trends":trends,"providers":providers,"models":models,"modelProviders":model_providers,"modelEfforts":model_efforts,"logs":logs,"byApp":by_app,"firstDate":first_date,"effortSkipsRollups":effort_skips_rollups,"options":{"models":option_models,"providers":option_providers,"efforts":option_efforts}}),
+                json!({"summary":summary,"trends":trends,"modelTrends":model_trends,"providers":providers,"models":models,"modelProviders":model_providers,"modelEfforts":model_efforts,"logs":logs,"byApp":by_app,"firstDate":first_date,"effortSkipsRollups":effort_skips_rollups,"options":{"models":option_models,"providers":option_providers,"efforts":option_efforts}}),
             )
         })?;
         store_result(key, &value);
@@ -1060,10 +1125,13 @@ impl UsageBackend {
                 .await
             }
             "overview_model_usage" => {
-                let start = args
-                    .get("startDate")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| AppError::InvalidInput("Missing startDate".into()))?;
+                let start = match args.get("startDate") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_i64()
+                            .ok_or_else(|| AppError::InvalidInput("Invalid startDate".into()))?,
+                    ),
+                };
                 let multi_device = args
                     .get("multiDevice")
                     .and_then(Value::as_bool)
@@ -1073,6 +1141,104 @@ impl UsageBackend {
                         && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
                     let db = Self::query_database(db, multi)?;
                     Self::overview_model_usage_at(&db, start, chrono::Local::now())
+                })
+                .await
+            }
+            "model_usage_breakdown" => {
+                let q: Query = serde_json::from_value(args.clone())
+                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                let cache_args = args.clone();
+                self.call_blocking(move |db| {
+                    let multi = q.multi_device
+                        && db.with_read_connection(lan_usage::projection::has_peer_snapshots)?;
+                    let target_db = if multi {
+                        Self::query_selected_database(db, &q)?
+                    } else {
+                        db.clone()
+                    };
+                    let epoch = target_db.data_epoch();
+                    let now = chrono::Local::now();
+                    let mut key =
+                        result_key_at(&target_db, epoch, "model_usage_breakdown", &cache_args, now);
+                    let f = &q.filters;
+                    let (s, requested_end) = (f.start_date, f.end_date);
+                    let end = requested_end.unwrap_or_else(|| now.timestamp());
+                    let a = f.app_type.as_deref().filter(|v| !v.is_empty());
+                    let p = f.provider_name.as_deref().filter(|v| !v.is_empty());
+                    let m = f.model.as_deref().filter(|v| !v.is_empty());
+                    let ef = f
+                        .reasoning_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    target_db.with_read_connection(|conn| {
+                        if requested_end.is_none() {
+                            include_latest_request_in_key(conn, &mut key, end)?;
+                        }
+                        if let Some(hit) = cached_result(&key) {
+                            return Ok(hit);
+                        }
+                        if s.is_some_and(|start| start > end) {
+                            let empty = json!({"models":[],"modelEfforts":[],"modelTrends":[]});
+                            store_result(key, &empty);
+                            return Ok(empty);
+                        }
+                        let models = Database::model_stats_with_effort_impl(
+                            conn,
+                            s,
+                            Some(end),
+                            a,
+                            p,
+                            m,
+                            ef,
+                            false,
+                        )?;
+                        let model_efforts = Database::model_effort_stats_impl(
+                            conn,
+                            s,
+                            Some(end),
+                            a,
+                            p,
+                            m,
+                            ef,
+                            false,
+                        )?;
+                        let trend_start =
+                            match s {
+                                Some(start) => Some(start),
+                                None => Database::first_usage_date_with_effort_on_conn(
+                                    conn, a, p, m, ef,
+                                )?
+                                .as_deref()
+                                .and_then(|date| {
+                                    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+                                })
+                                .and_then(|day| day.and_hms_opt(0, 0, 0))
+                                .and_then(|day| chrono::Local.from_local_datetime(&day).earliest())
+                                .map(|time| time.timestamp()),
+                            };
+                        let model_trends = if s.is_none() && trend_start.is_none() {
+                            Vec::new()
+                        } else {
+                            Database::model_trends_with_effort_impl(
+                                conn,
+                                trend_start,
+                                Some(end),
+                                a,
+                                p,
+                                m,
+                                ef,
+                                false,
+                            )?
+                        };
+                        let value = json!({
+                            "models": models,
+                            "modelEfforts": model_efforts,
+                            "modelTrends": model_trends,
+                        });
+                        store_result(key, &value);
+                        Ok(value)
+                    })
                 })
                 .await
             }
@@ -2348,7 +2514,8 @@ mod tests {
         let args = json!({ "startDate": ts - 3600, "includeSpeed": true });
         let query: Query = serde_json::from_value(args.clone()).unwrap();
         let before = UsageBackend::tray_dashboard_at(&db, &query, &args, now).unwrap();
-        let models_before = UsageBackend::overview_model_usage_at(&db, ts - 3600, now).unwrap();
+        let models_before =
+            UsageBackend::overview_model_usage_at(&db, Some(ts - 3600), now).unwrap();
         let after = UsageBackend::tray_dashboard_at(
             &db,
             &query,
@@ -2358,7 +2525,7 @@ mod tests {
         .unwrap();
         let models_after = UsageBackend::overview_model_usage_at(
             &db,
-            ts - 3600,
+            Some(ts - 3600),
             now + chrono::Duration::seconds(10),
         )
         .unwrap();
@@ -2458,7 +2625,40 @@ mod tests {
             assert_eq!(models.len(), 2);
             assert_eq!(models[0]["modelId"], "model-a");
             assert_eq!(models[0]["totalCost"], model_a_cost);
+            assert!(models[0]["inputTokens"].as_u64().unwrap() > 0);
+            assert!(models[0]["outputTokens"].as_u64().unwrap() > 0);
+            assert!(report["modelEfforts"].is_array());
             assert_eq!(models[1]["modelId"], "model-b");
+
+            let expected_effective = if multi { 2 } else { 1 };
+            let breakdown = backend
+                .call(
+                    "model_usage_breakdown",
+                    json!({"startDate": start, "multiDevice": multi}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                breakdown["models"].as_array().unwrap().len(),
+                expected_effective
+            );
+            assert!(!breakdown["modelTrends"].as_array().unwrap().is_empty());
+
+            let tray_with_models = backend
+                .call(
+                    "tray_dashboard",
+                    json!({"startDate": start, "multiDevice": multi, "includeModels": true}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                tray_with_models["models"].as_array().unwrap().len(),
+                expected_effective
+            );
+            assert!(!tray_with_models["modelTrends"]
+                .as_array()
+                .unwrap()
+                .is_empty());
         }
     }
 
@@ -2624,5 +2824,54 @@ mod tests {
             Some((true, false))
         );
         assert!(storage::list_devices(&db).unwrap()[0].has_snapshot);
+    }
+
+    #[tokio::test]
+    async fn overview_and_tray_support_all_time_range() {
+        let db = Arc::new(Database::memory().unwrap());
+        let now = chrono::Local::now();
+        let old_ts = now.timestamp() - 45 * 86_400;
+        let recent_ts = now.timestamp() - 60;
+        let rollup_day = (now.date_naive() - chrono::Days::new(60)).to_string();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                  status_code, latency_ms, created_at, total_cost_usd)
+                 VALUES ('old', 'p', 'claude', 'model-old', 100, 20, 200, 10, ?1, '2.5'),
+                        ('new', 'p', 'codex', 'model-new', 200, 40, 200, 10, ?2, '3.5')",
+                rusqlite::params![old_ts, recent_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_daily_rollups
+                 (date, app_type, provider_id, model, request_count, success_count,
+                  input_tokens, output_tokens, total_cost_usd)
+                 VALUES (?1, 'claude', 'p', 'model-rollup', 3, 3, 300, 60, '4.0')",
+                [&rollup_day],
+            )?;
+            Ok::<_, AppError>(())
+        })
+        .unwrap();
+        let backend = UsageBackend::with_database(db);
+
+        let models = backend
+            .call("overview_model_usage", json!({ "multiDevice": false }))
+            .await
+            .unwrap();
+        assert_eq!(models["totalRequests"], 5);
+        assert_eq!(models["totalCost"], "10.000000");
+        assert_eq!(models["models"].as_array().unwrap().len(), 3);
+
+        let tray = backend
+            .call("tray_dashboard", json!({ "multiDevice": false }))
+            .await
+            .unwrap();
+        assert_eq!(tray["summary"]["totalRequests"], 5);
+        assert_eq!(tray["summary"]["totalCost"], "10.000000");
+        assert_eq!(tray["byApp"].as_array().unwrap().len(), 2);
+        // Trends span from the 60-day-old rollup through today (daily buckets, not 24 hourly).
+        let trends = tray["trends"].as_array().unwrap();
+        assert!(trends.len() >= 60);
+        assert!(trends[0]["date"].as_str().unwrap().starts_with(&rollup_day));
     }
 }

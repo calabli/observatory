@@ -6,6 +6,12 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.49] - 2026-12-06
+
+- Model usage across five surfaces: added unified model analytics to AI Usage, Overview, Subscriptions, the Top Bar drawer, and the Tray panel, including four-part token breakdown (`input`, `output`, `cache write`, `cache read`), cache hit rate, stacked model share bars, reasoning-effort breakdown, and per-model usage trends.
+- Insights — Token & Cost distribution pie charts: added interactive donut pie charts for Token distribution (by model, token mix, and app) and Cost distribution (by model, app, and project), with matching interactive SVG charts in exported HTML reports and breakdown tables in exported Markdown reports.
+- All-time range in Insights and Overview: added an All Time (`全部时间`) option to Insights (both Panorama Insights and Token Audit) and Overview (page-level `今天` / `近 7 天` / `近 30 天` / `全部时间` switcher synced with the Model Usage panel, KPI cards, app cost ranking, and adaptive bucketed trend bars), with accurate 30-day run-rate projection and full-history trend anchoring.
+
 ## [0.1.48] - 2026-12-05
 
 - Model leaderboard: each country flag now sits just above its bar instead of covering the top of it, so the whole bar shows its vendor color and its height is only the score. Flags have a fixed small size, centered over the bar.

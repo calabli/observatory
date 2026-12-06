@@ -7,21 +7,27 @@ import { scanRevisionInterval, useUsageRefresh } from "../native/usageEvents";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import {
+  appColor,
   BUDGET_KEY,
+  type CostPieMode,
   DAILY_BUDGET_KEY,
   fmtTokens,
   fmtUsd,
   type HeatMode,
+  INSIGHTS_RANGE_KEYS,
   type InsightsData,
   projectBase,
   rangeBounds,
   type RangeKey,
+  rangeLabel,
   readNumberStorage,
   type RhythmCell,
   type SessionSort,
   type StabMode,
+  type TokenPieMode,
   WEEKDAYS,
 } from "./insightsShared";
+import { modelDisplayName } from "../usage/modelDisplay";
 import { usageCall } from "../native/usageClient";
 import { useLocalDayKey } from "../usage/useLocalDayKey";
 import { usagePeers } from "../usage/usageShared";
@@ -35,9 +41,10 @@ import {
   X,
 } from "lucide-react";
 import { AppGlyph } from "../usage/AppGlyph";
-import { INSIGHTS_RANGES, RANGE_PRESETS } from "../usage/timeRange";
 import {
+  DonutPieChart,
   ForecastSparkline,
+  preparePieSlices,
   ProjectRanking,
   SessionScatter,
   StabilityDumbbell,
@@ -59,6 +66,8 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
   const [app, setApp] = useState<string>("");
   const [multiDevice, setMultiDevice] = useState<boolean>(false);
   const [heatMode, setHeatMode] = useState<HeatMode>("cost");
+  const [tokenPieMode, setTokenPieMode] = useState<TokenPieMode>("model");
+  const [costPieMode, setCostPieMode] = useState<CostPieMode>("model");
   const [stabMode, setStabMode] = useState<StabMode>("ttft");
   const [stabTouched, setStabTouched] = useState(false);
   const [budget, setBudget] = useState<number>(() =>
@@ -139,7 +148,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
     queryKey: ["usage", "insights", range, dayKey, app, effectiveMultiDevice],
     queryFn: () =>
       usageCall<InsightsData>("insights", {
-        ...rangeBounds(range),
+        ...bounds,
         appType: app || undefined,
         multiDevice: effectiveMultiDevice,
       }),
@@ -248,6 +257,108 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
     () => (data?.stability ?? []).some((m) => m.ttftP50Ms != null),
     [data?.stability],
   );
+  const effectiveTokenPieMode: TokenPieMode =
+    app !== "" && tokenPieMode === "app" ? "model" : tokenPieMode;
+  const effectiveCostPieMode: CostPieMode =
+    app !== "" && costPieMode === "app" ? "model" : costPieMode;
+
+  const tokenPieSlices = useMemo(() => {
+    if (!data) return [];
+    if (effectiveTokenPieMode === "mix") {
+      let freshInput = 0;
+      let output = 0;
+      let cacheCreation = 0;
+      let cacheRead = 0;
+      for (const d of data.tokenMix) {
+        freshInput += d.freshInput;
+        output += d.output;
+        cacheCreation += d.cacheCreation;
+        cacheRead += d.cacheRead;
+      }
+      const colors = new Map<string, string>([
+        ["cacheRead", "var(--accent-cyan)"],
+        ["cacheCreation", "var(--accent-orange)"],
+        ["freshInput", "var(--accent-violet)"],
+        ["output", "var(--accent-pink)"],
+      ]);
+      return preparePieSlices(
+        [
+          { id: "cacheRead", label: "缓存读取", value: cacheRead },
+          { id: "cacheCreation", label: "缓存写入", value: cacheCreation },
+          { id: "freshInput", label: "新增输入", value: freshInput },
+          { id: "output", label: "模型输出", value: output },
+        ],
+        4,
+        colors,
+      );
+    }
+    if (effectiveTokenPieMode === "app") {
+      const colors = new Map(
+        (data.appShares ?? []).map((a) => [a.key, appColor(a.key)]),
+      );
+      return preparePieSlices(
+        (data.appShares ?? []).map((a) => ({
+          id: a.key,
+          label: sourceName.get(a.key) ?? a.key,
+          value: a.totalTokens,
+          sub: `${a.requests.toLocaleString()} 次 · ${fmtUsd(a.costUsd)}`,
+        })),
+        6,
+        colors,
+      );
+    }
+    return preparePieSlices(
+      (data.modelShares ?? []).map((m) => ({
+        id: m.key,
+        label: modelDisplayName(m.key),
+        rawLabel: m.key,
+        value: m.totalTokens,
+        sub: `${m.requests.toLocaleString()} 次 · ${fmtUsd(m.costUsd)}`,
+      })),
+      6,
+    );
+  }, [data, effectiveTokenPieMode, sourceName]);
+
+  const costPieSlices = useMemo(() => {
+    if (!data) return [];
+    if (effectiveCostPieMode === "app") {
+      const colors = new Map(
+        (data.appShares ?? []).map((a) => [a.key, appColor(a.key)]),
+      );
+      return preparePieSlices(
+        (data.appShares ?? []).map((a) => ({
+          id: a.key,
+          label: sourceName.get(a.key) ?? a.key,
+          value: a.costUsd,
+          sub: `${a.requests.toLocaleString()} 次 · ${fmtTokens(a.totalTokens)} Token`,
+        })),
+        6,
+        colors,
+      );
+    }
+    if (effectiveCostPieMode === "project") {
+      return preparePieSlices(
+        data.projects.map((p) => ({
+          id: p.projectDir,
+          label: p.projectName,
+          rawLabel: p.projectDir,
+          value: p.costUsd,
+          sub: `${p.sessions} 会话 · ${fmtTokens(p.totalTokens)} Token`,
+        })),
+        6,
+      );
+    }
+    return preparePieSlices(
+      (data.modelShares ?? []).map((m) => ({
+        id: m.key,
+        label: modelDisplayName(m.key),
+        rawLabel: m.key,
+        value: m.costUsd,
+        sub: `${m.requests.toLocaleString()} 次 · ${fmtTokens(m.totalTokens)} Token`,
+      })),
+      6,
+    );
+  }, [data, effectiveCostPieMode, sourceName]);
   const hasSpeed = useMemo(
     () => (data?.stability ?? []).some((m) => m.speedP50 != null),
     [data?.stability],
@@ -279,7 +390,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
     if (monthRatio >= 1) {
       return {
         level: "danger" as const,
-        text: `按近 ${Math.max(1, Math.round(fc.elapsedDays))} 天有效日均推算，30 天预计花费 ${fmtUsd(fc.projected30dUsd)}，已超出月度预算 ${fmtUsd(budget)}。`,
+        text: `按${range === "all" ? "全部" : "近"} ${Math.max(1, Math.round(fc.elapsedDays))} 天有效日均推算，30 天预计花费 ${fmtUsd(fc.projected30dUsd)}，已超出月度预算 ${fmtUsd(budget)}。`,
       };
     }
     if (dailyRatio >= 0.8) {
@@ -295,7 +406,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
       };
     }
     return null;
-  }, [fc, dailyRatio, monthRatio, dailyBudget, budget]);
+  }, [fc, dailyRatio, monthRatio, dailyBudget, budget, range]);
 
   const filteredSessions = useMemo(() => {
     const q = sessionQuery.trim().toLowerCase();
@@ -425,14 +536,14 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
                 role="group"
                 aria-label="时间范围"
               >
-                {INSIGHTS_RANGES.map((k) => (
+                {INSIGHTS_RANGE_KEYS.map((k) => (
                   <button
                     key={k}
                     type="button"
                     className={`insights-pill-btn${range === k ? " active" : ""}`}
                     onClick={() => setRange(k)}
                   >
-                    {RANGE_PRESETS[k].label}
+                    {rangeLabel(k)}
                   </button>
                 ))}
               </div>
@@ -451,7 +562,7 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
                     : "本机";
                   setReport({
                     data,
-                    rangeLabel: RANGE_PRESETS[range].label,
+                    rangeLabel: rangeLabel(range),
                     scopeLabel: `${appLabel} · ${deviceLabel}`,
                     sourceName,
                     budget,
@@ -683,6 +794,86 @@ export function InsightsWorkspace({ sources }: { sources: SourceStatus[] }) {
                       </strong>
                     </span>
                   </div>
+                </div>
+              </section>
+
+              {/* Row 1.5: Token & Cost Distribution Pie Charts */}
+              <section
+                className="insights-split-grid"
+                aria-label="Token 与花费分布"
+              >
+                <div className="insights-card">
+                  <div className="insights-card-head">
+                    <div>
+                      <h2 className="insights-card-title">Token 分布</h2>
+                      <p className="insights-card-sub">
+                        按模型、Token 四段构成或应用查看消耗占比
+                      </p>
+                    </div>
+                    <div className="insights-pill-group subtle">
+                      {(
+                        [
+                          ["model", "按模型"],
+                          ["mix", "按构成"],
+                          ...(app === "" ? ([["app", "按应用"]] as const) : []),
+                        ] as [TokenPieMode, string][]
+                      ).map(([modeKey, label]) => (
+                        <button
+                          key={modeKey}
+                          type="button"
+                          className={`insights-pill-btn${effectiveTokenPieMode === modeKey ? " active" : ""}`}
+                          onClick={() => setTokenPieMode(modeKey)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <DonutPieChart
+                    slices={tokenPieSlices}
+                    centerTitle="总 Token"
+                    formatValue={fmtTokens}
+                    emptyText="当前范围内暂无 Token 分布数据"
+                    onHover={showTip}
+                    onLeave={() => setTip(null)}
+                  />
+                </div>
+
+                <div className="insights-card">
+                  <div className="insights-card-head">
+                    <div>
+                      <h2 className="insights-card-title">花费分布</h2>
+                      <p className="insights-card-sub">
+                        按模型、应用或项目仓库定位主要开销来源
+                      </p>
+                    </div>
+                    <div className="insights-pill-group subtle">
+                      {(
+                        [
+                          ["model", "按模型"],
+                          ...(app === "" ? ([["app", "按应用"]] as const) : []),
+                          ["project", "按项目"],
+                        ] as [CostPieMode, string][]
+                      ).map(([modeKey, label]) => (
+                        <button
+                          key={modeKey}
+                          type="button"
+                          className={`insights-pill-btn${effectiveCostPieMode === modeKey ? " active" : ""}`}
+                          onClick={() => setCostPieMode(modeKey)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <DonutPieChart
+                    slices={costPieSlices}
+                    centerTitle="估算总花费"
+                    formatValue={fmtUsd}
+                    emptyText="当前范围内暂无花费分布数据"
+                    onHover={showTip}
+                    onLeave={() => setTip(null)}
+                  />
                 </div>
               </section>
 

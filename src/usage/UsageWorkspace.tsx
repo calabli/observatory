@@ -50,6 +50,7 @@ import {
 import { CycleNavigator } from "./CycleNavigator";
 import { CycleConfigModal } from "./CycleConfigModal";
 import { CycleHistoryPanel, type CycleHistoryEntry } from "./CycleHistoryPanel";
+import { ModelUsageSection } from "./ModelUsageSection";
 import {
   Activity,
   ArrowLeft,
@@ -1475,6 +1476,18 @@ function UsageWorkspaceImpl({
           onSelectOffset={(off) => change(() => setCycleOffset(off))}
         />
       )}
+      <ModelUsageSection
+        title="模型用量分布与趋势"
+        subtitle="按模型切分堆叠趋势、Token 四段构成与思考等级（Reasoning Effort）细分消耗"
+        models={dashboard.data?.models ?? []}
+        modelEfforts={dashboard.data?.modelEfforts ?? []}
+        modelTrends={dashboard.data?.modelTrends ?? []}
+        metric={metric === "hitRate" ? "cost" : metric}
+        onMetricChange={(next) => setMetric(next)}
+        activeModelFilter={model}
+        onFilterModel={(nextModel) => change(() => setModel(nextModel))}
+        loading={dashboard.isLoading}
+      />
       <ModelSpeedChart models={dashboard.data?.models ?? []} />
       <ActivityGrid
         data={dashboard.data?.trends ?? []}

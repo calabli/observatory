@@ -53,6 +53,7 @@ import deepseek from "./assets/deepseek.svg";
 import zcode from "./assets/zcode.png";
 import "./styles.css";
 import "./usage/usage.css";
+import "./usage/modelUsage.css";
 import "./theme/ccSwitchTheme.css";
 import "./theme/redesign.css";
 import {
@@ -64,7 +65,8 @@ import {
 // Page stylesheets are imported here, not in the lazily loaded pages, so they stay
 // in the main bundle in this order and widget.css (imported last) still overrides them.
 import "./usage/multiDeviceScan.css";
-import { useLocalDayKey } from "./usage/useLocalDayKey";
+import { localDayStart, useLocalDayKey } from "./usage/useLocalDayKey";
+import { presetRange, RANGE_PRESETS } from "./usage/timeRange";
 import "./insights/insights.css";
 import "./markets/markets.css";
 import "./benchmarks/benchmarks.css";
@@ -75,9 +77,16 @@ import packageInfo from "../package.json";
 import { usageCall } from "./native/usageClient";
 import "./activity/activity.css";
 import { waveColor } from "./theme/wave";
-import { formatTokens } from "./usage/ui";
-import { trendTokens } from "./usage/chartData";
-import { ModelUsagePanel } from "./overview/ModelUsagePanel";
+import {
+  ModelUsagePanel,
+  OVERVIEW_MODEL_RANGES,
+  type OverviewModelRange,
+} from "./overview/ModelUsagePanel";
+import {
+  buildOverviewBars,
+  downsampleSeries,
+  pickAxisLabels,
+} from "./overview/overviewTrends";
 import {
   countSyncFailures,
   usagePeers,
@@ -535,29 +544,31 @@ function App() {
     }
   }, [nativeInfo.data]);
   const [dayKey, syncDayKey] = useLocalDayKey();
-  const todayStartSec = () => {
-    const d = new Date();
-    d.setHours(0, 0, 0, 0);
-    return Math.floor(d.getTime() / 1000);
+  const [overviewRange, setOverviewRange] =
+    useState<OverviewModelRange>("today");
+  const [modelUsageRange, setModelUsageRange] =
+    useState<OverviewModelRange>("today");
+  const selectOverviewRange = (next: OverviewModelRange) => {
+    setOverviewRange(next);
+    setModelUsageRange(next);
   };
-  const weekStartSec = () => {
-    const d = new Date();
-    d.setDate(d.getDate() - 6);
-    d.setHours(0, 0, 0, 0);
-    return Math.floor(d.getTime() / 1000);
-  };
+  const overviewRangeArgs = (r: OverviewModelRange) =>
+    r === "all" ? {} : presetRange(r, localDayStart(dayKey), "open");
+  const overviewRangeTitle = (r: OverviewModelRange) =>
+    r === "today" ? "今日" : r === "all" ? "全部时间" : RANGE_PRESETS[r].label;
   // The overview only needs the summary, trends and per-app grouping: use
   // the lightweight tray_dashboard so the backend does not also compute
   // request pagination, provider/model stats with medians and the filter
   // dropdowns.
-  // "Today" queries leave endDate open: the engine then counts up to now and keys its
-  // result cache by date, so polls with no new data are cache hits.
+  // Open-ended queries leave endDate unset: the engine then counts up to now and keys its
+  // result cache by date/hour, so polls with no new data are cache hits.
   const overviewUsage = useQuery({
-    queryKey: ["usage", "overview", dayKey],
+    queryKey: ["usage", "overview", overviewRange, dayKey],
     queryFn: () =>
-      usageCall<OverviewUsage>("tray_dashboard", {
-        startDate: todayStartSec(),
-      }),
+      usageCall<OverviewUsage>(
+        "tray_dashboard",
+        overviewRangeArgs(overviewRange),
+      ),
     enabled: page === "overview",
     staleTime: 30000,
     refetchInterval:
@@ -574,17 +585,18 @@ function App() {
   const overviewWeek = useQuery({
     queryKey: ["usage", "overview-week", dayKey],
     queryFn: () =>
-      usageCall<OverviewUsage>("tray_dashboard", {
-        startDate: weekStartSec(),
-      }),
-    enabled: page === "overview",
+      usageCall<OverviewUsage>(
+        "tray_dashboard",
+        presetRange("7d", localDayStart(dayKey), "open"),
+      ),
+    enabled: page === "overview" && overviewRange === "today",
     staleTime: 60000,
   });
   const overviewAllDevices = useQuery({
-    queryKey: ["usage", "overview-all", dayKey],
+    queryKey: ["usage", "overview-all", overviewRange, dayKey],
     queryFn: () =>
       usageCall<Pick<Dashboard, "summary" | "trends">>("tray_dashboard", {
-        startDate: todayStartSec(),
+        ...overviewRangeArgs(overviewRange),
         multiDevice: true,
       }),
     enabled: page === "overview",
@@ -654,14 +666,57 @@ function App() {
           minute: "2-digit",
         })
       : "尚未同步";
-  const weekTrends = overviewWeek.data?.trends ?? [];
-  const weekTokens = weekTrends.map(trendTokens);
+  const trendSource =
+    overviewRange === "today"
+      ? (overviewWeek.data?.trends ?? [])
+      : (overviewUsage.data?.trends ?? []);
+  const trendSeries = buildOverviewBars(trendSource, 30);
+  const trendAxis = pickAxisLabels(
+    trendSeries.bars.map((b) => b.label),
+    6,
+  );
+  const trendTitle =
+    overviewRange === "all"
+      ? "全部时间用量"
+      : overviewRange === "30d"
+        ? "近 30 天用量"
+        : "近 7 天用量";
+  const trendSub = trendSeries.bucketed
+    ? "分段总 Token · 本机"
+    : "每日总 Token · 本机";
+  const overviewRangeLabel = overviewRangeTitle(overviewRange);
+  const overviewRangeSelector = (
+    <div
+      className="segmented overview-range-control"
+      role="group"
+      aria-label="运行总览时间范围"
+    >
+      {OVERVIEW_MODEL_RANGES.map((preset) => (
+        <button
+          key={preset}
+          type="button"
+          aria-pressed={overviewRange === preset}
+          onClick={() => selectOverviewRange(preset)}
+        >
+          {preset === "all" ? "全部时间" : RANGE_PRESETS[preset].label}
+        </button>
+      ))}
+    </div>
+  );
+  const overviewTopApps =
+    overviewUsage.data?.byApp
+      .filter((a) => a.summary.totalRequests > 0)
+      .sort((a, b) => Number(b.summary.totalCost) - Number(a.summary.totalCost))
+      .slice(0, 4) ?? [];
   const overview = (
     <>
+      {isMobile && (
+        <div className="overview-mobile-range">{overviewRangeSelector}</div>
+      )}
       <div className="stats-grid">
         <Stat
           className="ov-cost"
-          label="本机今日 AI 费用"
+          label={`本机${overviewRangeLabel} AI 费用`}
           value={
             overviewUsage.data
               ? "$" + Number(overviewUsage.data.summary.totalCost).toFixed(2)
@@ -675,10 +730,17 @@ function App() {
             </>
           }
           icon={Boxes}
-          values={overviewUsage.data?.trends.map((t) => Number(t.totalCost))}
+          values={
+            overviewUsage.data
+              ? downsampleSeries(
+                  overviewUsage.data.trends.map((t) => Number(t.totalCost)),
+                  24,
+                )
+              : undefined
+          }
         />
         <Stat
-          label="全部设备今日费用"
+          label={`全部设备${overviewRangeLabel}费用`}
           value={
             overviewAllDevices.data
               ? "$" +
@@ -696,9 +758,16 @@ function App() {
           icon={Laptop}
           className="ov-all"
           accent="var(--accent-cyan)"
-          values={overviewAllDevices.data?.trends.map((t) =>
-            Number(t.totalCost),
-          )}
+          values={
+            overviewAllDevices.data
+              ? downsampleSeries(
+                  overviewAllDevices.data.trends.map((t) =>
+                    Number(t.totalCost),
+                  ),
+                  24,
+                )
+              : undefined
+          }
         />
         <Stat
           label="采集健康"
@@ -730,22 +799,32 @@ function App() {
           icon={Radio}
         />
       </div>
-      <ModelUsagePanel dayKey={dayKey} refreshInterval={refreshInterval} />
+      <ModelUsagePanel
+        dayKey={dayKey}
+        refreshInterval={refreshInterval}
+        range={modelUsageRange}
+        onRangeChange={setModelUsageRange}
+      />
       <div className="overview-grid">
-        <Panel title="近 7 天用量" sub="每日总 Token · 本机">
-          {weekTrends.length ? (
+        <Panel title={trendTitle} sub={trendSub}>
+          {trendSeries.bars.length ? (
             <>
               <Bars
-                className="week-bars"
-                values={weekTokens}
-                titles={weekTrends.map(
-                  (t) =>
-                    `${t.date.slice(5, 10)} · ${formatTokens(trendTokens(t))}`,
-                )}
+                className={
+                  trendSeries.bars.length > 10
+                    ? "week-bars is-dense"
+                    : "week-bars"
+                }
+                values={trendSeries.bars.map((b) => b.tokens)}
+                titles={trendSeries.bars.map((b) => b.title)}
               />
-              <div className="week-labels">
-                {weekTrends.map((t) => (
-                  <span key={t.date}>{t.date.slice(5, 10)}</span>
+              <div
+                className={
+                  trendAxis.sparse ? "week-labels is-sparse" : "week-labels"
+                }
+              >
+                {trendAxis.items.map((label, idx) => (
+                  <span key={`${label}-${idx}`}>{label}</span>
                 ))}
               </div>
             </>
@@ -754,10 +833,7 @@ function App() {
           )}
           <div className="panel-foot">
             <span className="muted">
-              共{" "}
-              <b className="foreground">
-                {weekTrends.reduce((acc, t) => acc + t.requestCount, 0)}
-              </b>{" "}
+              共 <b className="foreground">{trendSeries.totalRequests}</b>{" "}
               次请求
             </span>
             <button className="text-button" onClick={() => go("usage")}>
@@ -824,6 +900,7 @@ function App() {
       <div className="bottom-grid">
         <Panel
           title="本机应用费用前四"
+          sub={`${overviewRangeLabel} · 本机`}
           actions={
             <button className="text-button" onClick={() => go("usage")}>
               用量明细
@@ -832,41 +909,37 @@ function App() {
           }
         >
           <div className="app-costs">
-            {overviewUsage.data?.byApp
-              .filter((a) => a.summary.totalRequests > 0)
-              .sort(
-                (a, b) =>
-                  Number(b.summary.totalCost) - Number(a.summary.totalCost),
-              )
-              .slice(0, 4)
-              .map((a) => (
-                <div key={a.appType}>
-                  <div className="app-cost-label">
-                    <span className="inline">
-                      {brandIcons[a.appType] && <BrandIcon id={a.appType} />}{" "}
-                      {nativeStatus?.sources.find((s) => s.id === a.appType)
-                        ?.name ?? a.appType}
-                    </span>
-                    <code>{money(Number(a.summary.totalCost))}</code>
-                  </div>
-                  <div className="meter">
-                    <span
-                      style={{
-                        width:
-                          Math.max(
-                            1,
-                            (Number(a.summary.totalCost) /
-                              Math.max(
-                                0.0001,
-                                Number(overviewUsage.data?.summary.totalCost),
-                              )) *
-                              100,
-                          ) + "%",
-                      }}
-                    />
-                  </div>
+            {overviewTopApps.map((a) => (
+              <div key={a.appType}>
+                <div className="app-cost-label">
+                  <span className="inline">
+                    {brandIcons[a.appType] && <BrandIcon id={a.appType} />}{" "}
+                    {nativeStatus?.sources.find((s) => s.id === a.appType)
+                      ?.name ?? a.appType}
+                  </span>
+                  <code>{money(Number(a.summary.totalCost))}</code>
                 </div>
-              ))}
+                <div className="meter">
+                  <span
+                    style={{
+                      width:
+                        Math.max(
+                          1,
+                          (Number(a.summary.totalCost) /
+                            Math.max(
+                              0.0001,
+                              Number(overviewUsage.data?.summary.totalCost),
+                            )) *
+                            100,
+                        ) + "%",
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
+            {overviewUsage.data && overviewTopApps.length === 0 && (
+              <p className="hint">所选范围暂无应用费用记录。</p>
+            )}
             {!overviewUsage.data && (
               <p className="hint">本地统计尚未连接，请打开 AI 用量页。</p>
             )}
@@ -1293,14 +1366,17 @@ function App() {
             </div>
             <div className="page-controls">
               {page === "overview" && (
-                <button
-                  className="icon-button"
-                  aria-label="刷新当前指标"
-                  onClick={refreshOverview}
-                  disabled={busy}
-                >
-                  <RefreshCw size={15} className={busy ? "refreshing" : ""} />
-                </button>
+                <>
+                  {overviewRangeSelector}
+                  <button
+                    className="icon-button"
+                    aria-label="刷新当前指标"
+                    onClick={refreshOverview}
+                    disabled={busy}
+                  >
+                    <RefreshCw size={15} className={busy ? "refreshing" : ""} />
+                  </button>
+                </>
               )}
             </div>
           </div>

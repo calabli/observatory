@@ -453,7 +453,7 @@ export function TokenAuditPanel({
                   className={`insights-pill-btn${days === d ? " active" : ""}`}
                   onClick={() => setDays(d)}
                 >
-                  近 {d} 天
+                  {d === 0 ? "全部时间" : `近 ${d} 天`}
                 </button>
               ))}
             </div>
@@ -655,7 +655,9 @@ export function TokenAuditPanel({
                 <div className="ta-score-stats">
                   <strong>
                     {fmtAuditTokens(report.totalTokens)}{" "}
-                    <small>近 {report.days} 天</small>
+                    <small>
+                      {report.days === 0 ? "全部时间" : `近 ${report.days} 天`}
+                    </small>
                   </strong>
                   <span>
                     {NUM_FORMAT.format(report.totalTurns)} 轮 · 缓存命中{" "}
@@ -945,7 +947,9 @@ export function TokenAuditPanel({
                   </div>
                 ) : (
                   <p className="ta-empty-box">
-                    近 {report.days} 天内未发现本地会话记录。
+                    {report.days === 0
+                      ? "未发现本地会话记录。"
+                      : `近 ${report.days} 天内未发现本地会话记录。`}
                   </p>
                 ))}
 
@@ -1001,7 +1005,9 @@ export function TokenAuditPanel({
                   </div>
                 ) : (
                   <p className="ta-empty-box">
-                    近 {report.days} 天内未检测到 ≥10 KB 的冗长工具输出。
+                    {report.days === 0
+                      ? "未检测到 ≥10 KB 的冗长工具输出。"
+                      : `近 ${report.days} 天内未检测到 ≥10 KB 的冗长工具输出。`}
                   </p>
                 ))}
 

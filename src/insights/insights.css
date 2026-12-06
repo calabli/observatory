@@ -489,6 +489,143 @@ html[data-theme="dark"]
   display: block;
 }
 
+/* Distribution Donut Pie Charts */
+.insights-pie-layout {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  align-items: center;
+  gap: 18px;
+}
+
+@media (max-width: 640px) {
+  .insights-pie-layout {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+  .insights-pie-legend {
+    width: 100%;
+  }
+}
+
+.insights-pie-visual {
+  width: 184px;
+  height: 184px;
+  flex-shrink: 0;
+}
+
+.insights-pie-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.insights-pie-slice {
+  cursor: pointer;
+  transition:
+    opacity 0.14s ease,
+    transform 0.14s ease;
+  transform-origin: 92px 92px;
+}
+
+.insights-pie-slice.is-active {
+  transform: scale(1.03);
+}
+
+.insights-pie-slice.is-dimmed {
+  opacity: 0.35;
+}
+
+.insights-pie-center-label {
+  fill: var(--muted);
+  font-size: 11px;
+}
+
+.insights-pie-center-val {
+  fill: var(--text);
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.insights-pie-center-sub {
+  fill: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.insights-pie-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.insights-pie-legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  transition:
+    background 0.12s ease,
+    opacity 0.14s ease;
+  cursor: default;
+}
+
+.insights-pie-legend-row.is-active {
+  background: var(--soft);
+}
+
+.insights-pie-legend-row.is-dimmed {
+  opacity: 0.48;
+}
+
+.insights-pie-legend-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.insights-pie-legend-left > i {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.insights-pie-legend-left > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.insights-pie-legend-right {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.insights-pie-legend-right strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.insights-pie-legend-right small {
+  color: var(--muted);
+  font-size: 11px;
+  min-width: 38px;
+  text-align: right;
+}
+
 /* Session detail drill-down modal */
 .insights-modal::backdrop {
   background: rgba(0, 0, 0, 0.48);

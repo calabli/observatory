@@ -123,6 +123,34 @@ const data = {
       usdRoiMultiple: 1.5,
     },
   ],
+  modelShares: [
+    {
+      key: "claude-opus-4-6|<img src=x>",
+      requests: 80,
+      totalTokens: 7000,
+      costUsd: 9.5,
+    },
+    {
+      key: "gpt-5.4-codex",
+      requests: 40,
+      totalTokens: 3700,
+      costUsd: 3.0,
+    },
+  ],
+  appShares: [
+    {
+      key: "claude",
+      requests: 80,
+      totalTokens: 7000,
+      costUsd: 9.5,
+    },
+    {
+      key: "codex",
+      requests: 40,
+      totalTokens: 3700,
+      costUsd: 3.0,
+    },
+  ],
 };
 const opts = {
   data,
@@ -142,12 +170,20 @@ test("HTML report escapes user text and keeps its sections", () => {
   assert.ok(!html.includes("<script>alert"), "session title must be escaped");
   assert.ok(html.includes("&lt;script&gt;alert"));
   assert.ok(!html.includes("<b>app</b>"), "project path must be escaped");
+  assert.ok(!html.includes("<img src=x>"), "model share label must be escaped");
+  assert.ok(html.includes("Token 分布饼图"));
+  assert.ok(html.includes("花费分布饼图"));
+  assert.ok(html.includes("pie-svg"));
   assert.ok(html.includes("$12.50"));
 });
 
 test("Markdown report keeps table rows intact", () => {
   const md = buildMarkdownReport(opts);
   assert.ok(md.startsWith("# Observatory AI 编程复盘报告（近 3 天）"));
+  assert.ok(md.includes("## Token 与花费分布"));
+  assert.ok(md.includes("### 按模型分布"));
+  assert.ok(md.includes("### Token 构成分布"));
+  assert.ok(md.includes("### 按应用分布"));
   // A pipe in a name would split the table cell; it is replaced.
   const projectRow = md.split("\n").find((l) => l.includes("app / main"));
   assert.ok(projectRow, "project name with | is rewritten");

@@ -1,0 +1,444 @@
+/* Shared Model Usage Breakdown, Stacked Trends & Effort Structure */
+#observatory-root .mu-section {
+  min-width: 0;
+}
+#observatory-root .mu-head {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+#observatory-root .mu-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+#observatory-root .mu-title svg {
+  color: var(--accent-violet, var(--accent));
+}
+#observatory-root .mu-subtitle {
+  margin: 2px 0 0;
+  font-size: 11px;
+}
+#observatory-root .mu-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#observatory-root .mu-focus-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+}
+#observatory-root .mu-focus-chip span {
+  font-size: 13px;
+  line-height: 1;
+}
+
+#observatory-root .mu-top-burner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+#observatory-root .mu-top-burner > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#observatory-root .mu-top-burner b {
+  color: var(--accent);
+}
+
+#observatory-root .mu-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 14px;
+}
+@media (max-width: 980px) {
+  #observatory-root .mu-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+#observatory-root .mu-card {
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+#observatory-root .mu-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#observatory-root .mu-card-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+#observatory-root .mu-card-head small {
+  display: block;
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+#observatory-root .mu-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#observatory-root .mu-legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11px;
+  transition:
+    opacity 0.15s ease,
+    border-color 0.15s ease;
+}
+#observatory-root .mu-legend-chip:hover {
+  border-color: var(--accent);
+}
+#observatory-root .mu-legend-chip.is-active {
+  border-color: var(--primary);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+#observatory-root .mu-legend-chip.is-dimmed {
+  opacity: 0.42;
+}
+#observatory-root .mu-legend-chip i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+#observatory-root .mu-legend-chip small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+/* Stacked SVG */
+#observatory-root .mu-stacked-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+#observatory-root .mu-grid-line {
+  stroke: var(--line);
+  stroke-dasharray: 3 3;
+}
+#observatory-root .mu-axis {
+  fill: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+#observatory-root .mu-empty-bar {
+  fill: var(--soft);
+}
+#observatory-root .mu-bar-seg {
+  transition: opacity 0.15s ease;
+}
+#observatory-root .mu-bar-seg.is-dimmed {
+  opacity: 0.22;
+}
+
+#observatory-root .mu-readout {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 11px;
+}
+#observatory-root .mu-readout-detail {
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Right Ranking List */
+#observatory-root .mu-rank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+#observatory-root .mu-rank-item {
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition:
+    opacity 0.15s ease,
+    border-color 0.15s ease;
+}
+#observatory-root .mu-rank-item.is-expanded {
+  border-color: var(--accent);
+}
+#observatory-root .mu-rank-item.is-dimmed {
+  opacity: 0.42;
+}
+#observatory-root .mu-rank-trigger {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  color: inherit;
+}
+#observatory-root .mu-rank-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+#observatory-root .mu-rank-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 500;
+  color: var(--text);
+}
+#observatory-root .mu-rank-name > span:first-of-type {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#observatory-root .mu-rank-name > svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+#observatory-root .mu-rank-name > i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+#observatory-root .mu-rank-val {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  flex-shrink: 0;
+}
+#observatory-root .mu-rank-val small {
+  color: var(--muted);
+  font-size: 11px;
+}
+#observatory-root .mu-meter {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--soft);
+  overflow: hidden;
+}
+#observatory-root .mu-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+}
+
+/* Expanded Row Detail */
+#observatory-root .mu-rank-detail {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11px;
+}
+#observatory-root .mu-detail-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#observatory-root .mu-token-bar {
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 1px;
+  background: var(--soft);
+}
+#observatory-root .mu-token-bar.is-compact {
+  height: 5px;
+}
+#observatory-root .mu-parts-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+#observatory-root .mu-parts-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+#observatory-root .mu-parts-legend i {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  display: inline-block;
+}
+#observatory-root .mu-effort-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
+#observatory-root .mu-effort-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  font-size: 11px;
+}
+#observatory-root .mu-effort-chip small {
+  color: var(--muted);
+  font-size: 10px;
+}
+#observatory-root .mu-detail-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+#observatory-root .mu-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+#observatory-root .mu-effort-row {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+#observatory-root .mu-effort-row-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+}
+#observatory-root .mu-more-btn {
+  align-self: flex-start;
+  font-size: 12px;
+}
+
+/* Reasoning Effort Summary Strip */
+#observatory-root .mu-effort-summary {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+#observatory-root .mu-effort-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+#observatory-root .mu-effort-summary-head > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#observatory-root .mu-effort-summary-head b {
+  color: var(--text);
+}
+#observatory-root .mu-effort-capsule {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+  background: var(--soft);
+}
+#observatory-root .mu-effort-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+#observatory-root .mu-effort-stat {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+}
+#observatory-root .mu-effort-stat-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+#observatory-root .mu-effort-stat-top > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+}
+#observatory-root .mu-effort-stat-top i {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+}
+#observatory-root .mu-effort-stat-val {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}

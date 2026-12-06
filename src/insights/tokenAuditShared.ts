@@ -106,7 +106,7 @@ export interface TokenAuditReport {
   checks: AuditCheckItem[];
 }
 
-export const AUDIT_DAY_OPTIONS = [3, 7, 14, 30] as const;
+export const AUDIT_DAY_OPTIONS = [3, 7, 14, 30, 0] as const;
 
 export function fmtAuditTokens(n: number): string {
   if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";

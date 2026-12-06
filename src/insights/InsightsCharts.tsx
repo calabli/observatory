@@ -720,3 +720,253 @@ export function ProjectRanking({
     </div>
   );
 }
+
+export interface PieDatum {
+  id: string;
+  label: string;
+  value: number;
+  color: string;
+  sub?: string;
+  rawLabel?: string;
+}
+
+const PIE_PALETTE = [
+  "var(--accent-violet)",
+  "var(--accent-blue)",
+  "var(--accent-cyan)",
+  "var(--accent-orange)",
+  "var(--accent-pink)",
+  "var(--accent-green)",
+];
+
+export function preparePieSlices(
+  raw: Omit<PieDatum, "color">[],
+  maxSlices = 6,
+  colorOverrides?: Map<string, string>,
+): PieDatum[] {
+  const positive = raw
+    .filter((item) => Number.isFinite(item.value) && item.value > 0)
+    .sort((a, b) => b.value - a.value);
+  if (positive.length === 0) return [];
+  const head = positive.slice(0, maxSlices);
+  const rest = positive.slice(maxSlices);
+  const slices: PieDatum[] = head.map((item, idx) => ({
+    ...item,
+    color:
+      colorOverrides?.get(item.id) ?? PIE_PALETTE[idx % PIE_PALETTE.length],
+  }));
+  if (rest.length > 0) {
+    slices.push({
+      id: "__other__",
+      label: `其他 ${rest.length} 项`,
+      value: rest.reduce((sum, item) => sum + item.value, 0),
+      color: "var(--muted)",
+    });
+  }
+  return slices;
+}
+
+function donutArcPath(
+  cx: number,
+  cy: number,
+  outerR: number,
+  innerR: number,
+  startRad: number,
+  endRad: number,
+): string {
+  const x1 = cx + outerR * Math.cos(startRad);
+  const y1 = cy + outerR * Math.sin(startRad);
+  const x2 = cx + outerR * Math.cos(endRad);
+  const y2 = cy + outerR * Math.sin(endRad);
+  const x3 = cx + innerR * Math.cos(endRad);
+  const y3 = cy + innerR * Math.sin(endRad);
+  const x4 = cx + innerR * Math.cos(startRad);
+  const y4 = cy + innerR * Math.sin(startRad);
+  const large = endRad - startRad > Math.PI ? 1 : 0;
+  return [
+    `M ${x1.toFixed(2)} ${y1.toFixed(2)}`,
+    `A ${outerR} ${outerR} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`,
+    `L ${x3.toFixed(2)} ${y3.toFixed(2)}`,
+    `A ${innerR} ${innerR} 0 ${large} 0 ${x4.toFixed(2)} ${y4.toFixed(2)}`,
+    "Z",
+  ].join(" ");
+}
+
+export function DonutPieChart({
+  slices,
+  centerTitle,
+  formatValue,
+  emptyText,
+  onHover,
+  onLeave,
+}: {
+  slices: PieDatum[];
+  centerTitle: string;
+  formatValue: (v: number) => string;
+  emptyText: string;
+  onHover: (e: React.MouseEvent, title: string, lines: string[]) => void;
+  onLeave: () => void;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const total = useMemo(
+    () => slices.reduce((sum, s) => sum + s.value, 0),
+    [slices],
+  );
+
+  if (slices.length === 0 || total <= 0) {
+    return <div className="insights-empty">{emptyText}</div>;
+  }
+
+  const cx = 92;
+  const cy = 92;
+  const outerR = 80;
+  const innerR = 49;
+  const arcs: {
+    slice: PieDatum;
+    pct: number;
+    d: string;
+    fullCircle: boolean;
+  }[] = [];
+
+  let angle = -Math.PI / 2;
+  for (const slice of slices) {
+    const ratio = slice.value / total;
+    const sweep = ratio * Math.PI * 2;
+    const fullCircle = ratio >= 0.9999;
+    const next = angle + sweep;
+    arcs.push({
+      slice,
+      pct: ratio * 100,
+      d: fullCircle ? "" : donutArcPath(cx, cy, outerR, innerR, angle, next),
+      fullCircle,
+    });
+    angle = next;
+  }
+
+  const activeArc = hoverIdx != null && arcs[hoverIdx] ? arcs[hoverIdx] : null;
+
+  return (
+    <div className="insights-pie-layout">
+      <div className="insights-pie-visual">
+        <svg
+          className="insights-pie-svg"
+          viewBox="0 0 184 184"
+          role="img"
+          aria-label={centerTitle}
+          onMouseLeave={() => {
+            setHoverIdx(null);
+            onLeave();
+          }}
+        >
+          {arcs.map((arc, idx) => {
+            const active = hoverIdx === idx;
+            const dimmed = hoverIdx != null && !active;
+            const lines = [
+              `数值：${formatValue(arc.slice.value)}`,
+              `占比：${arc.pct.toFixed(1)}%`,
+              ...(arc.slice.sub ? [arc.slice.sub] : []),
+            ];
+            return arc.fullCircle ? (
+              <circle
+                key={arc.slice.id}
+                cx={cx}
+                cy={cy}
+                r={(outerR + innerR) / 2}
+                fill="none"
+                stroke={arc.slice.color}
+                strokeWidth={outerR - innerR}
+                className="insights-pie-slice"
+                onMouseMove={(e) => {
+                  setHoverIdx(idx);
+                  onHover(e, arc.slice.rawLabel ?? arc.slice.label, lines);
+                }}
+              />
+            ) : (
+              <path
+                key={arc.slice.id}
+                d={arc.d}
+                fill={arc.slice.color}
+                stroke="var(--surface)"
+                strokeWidth={1.6}
+                className={
+                  "insights-pie-slice" +
+                  (active ? " is-active" : "") +
+                  (dimmed ? " is-dimmed" : "")
+                }
+                onMouseMove={(e) => {
+                  setHoverIdx(idx);
+                  onHover(e, arc.slice.rawLabel ?? arc.slice.label, lines);
+                }}
+              />
+            );
+          })}
+          <text
+            x={cx}
+            y={cy - 6}
+            textAnchor="middle"
+            className="insights-pie-center-label"
+          >
+            {activeArc
+              ? activeArc.slice.label.length > 12
+                ? activeArc.slice.label.slice(0, 11) + "…"
+                : activeArc.slice.label
+              : centerTitle}
+          </text>
+          <text
+            x={cx}
+            y={cy + 14}
+            textAnchor="middle"
+            className="insights-pie-center-val"
+          >
+            {activeArc ? `${activeArc.pct.toFixed(1)}%` : formatValue(total)}
+          </text>
+          {activeArc && (
+            <text
+              x={cx}
+              y={cy + 29}
+              textAnchor="middle"
+              className="insights-pie-center-sub"
+            >
+              {formatValue(activeArc.slice.value)}
+            </text>
+          )}
+        </svg>
+      </div>
+
+      <div
+        className="insights-pie-legend"
+        onMouseLeave={() => {
+          setHoverIdx(null);
+          onLeave();
+        }}
+      >
+        {arcs.map((arc, idx) => {
+          const active = hoverIdx === idx;
+          const dimmed = hoverIdx != null && !active;
+          return (
+            <div
+              key={arc.slice.id}
+              className={
+                "insights-pie-legend-row" +
+                (active ? " is-active" : "") +
+                (dimmed ? " is-dimmed" : "")
+              }
+              onMouseEnter={() => setHoverIdx(idx)}
+            >
+              <span className="insights-pie-legend-left">
+                <i style={{ background: arc.slice.color }} />
+                <span title={arc.slice.rawLabel ?? arc.slice.label}>
+                  {arc.slice.label}
+                </span>
+              </span>
+              <span className="insights-pie-legend-right">
+                <strong>{formatValue(arc.slice.value)}</strong>
+                <small>{arc.pct.toFixed(1)}%</small>
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

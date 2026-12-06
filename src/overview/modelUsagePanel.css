@@ -159,6 +159,111 @@
   margin-top: 6px;
 }
 
+/* Visual Model Share Strip */
+#observatory-root .overview-model-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+#observatory-root .overview-model-strip-bar {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+  background: var(--soft);
+}
+#observatory-root .overview-model-strip-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+#observatory-root .overview-model-strip-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+#observatory-root .overview-model-strip-legend i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+#observatory-root .overview-model-strip-legend b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Enhanced row cells & expandable details */
+#observatory-root .overview-model-clickable {
+  cursor: pointer;
+}
+#observatory-root .overview-model-clickable:hover,
+#observatory-root .overview-model-clickable.is-expanded {
+  background: var(--soft);
+}
+#observatory-root .overview-model-name-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#observatory-root .overview-model-caret {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+#observatory-root .overview-model-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+#observatory-root .overview-model-display {
+  font-weight: 500;
+  color: var(--text);
+}
+#observatory-root .overview-model-raw {
+  display: block;
+  font-size: 10px;
+  color: var(--muted);
+}
+#observatory-root .overview-model-tokens-cell > div:first-child {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+#observatory-root .overview-model-hit {
+  font-size: 10px;
+  color: var(--muted);
+}
+#observatory-root .overview-model-detail-row td {
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  padding: 10px 14px;
+}
+#observatory-root .overview-model-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px 18px;
+}
+#observatory-root .overview-model-detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+}
+#observatory-root .overview-model-detail-block .mu-effort-chips {
+  border-top: 0;
+  padding-top: 0;
+}
+
 @container (max-width: 530px) {
   #observatory-root .overview-model-table .overview-model-share,
   #observatory-root .overview-model-column-label {

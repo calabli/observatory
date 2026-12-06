@@ -1,4 +1,7 @@
+import { useState } from "react";
 import { ExternalLink, EyeOff, RefreshCw, Settings2 } from "lucide-react";
+import { effortLabel } from "../usage/effortDisplay";
+import { ModelStackedSvg, TokenPartsBar } from "../usage/ModelUsageSection";
 import { formatMoney, formatTokens } from "../usage/ui";
 import { formatCountdown } from "../usage/cycles";
 import {
@@ -163,59 +166,201 @@ export function TopBarDrawer({
   );
 }
 
-/** Cost share per tool, with each tool's requests and tokens, and the total underneath. */
+/** Switchable cost share card: Models, Reasoning Effort, or Tools. */
 function AppShares({ model }: { model: TopBarModel }) {
-  const { apps, totalAppCost, sourceName } = model;
-  const totalRequests = apps.reduce((sum, a) => sum + a.requests, 0);
-  const totalTokens = apps.reduce((sum, a) => sum + a.tokens, 0);
+  const {
+    apps,
+    totalAppCost,
+    topModels,
+    totalModelCost,
+    effortShares,
+    hasRecordedEfforts,
+    sourceName,
+  } = model;
+  const [mode, setMode] = useState<"model" | "effort" | "app">("model");
+  const effectiveMode =
+    mode === "effort" && !hasRecordedEfforts ? "model" : mode;
+
+  const totalAppRequests = apps.reduce((sum, a) => sum + a.requests, 0);
+  const totalAppTokens = apps.reduce((sum, a) => sum + a.tokens, 0);
+  const totalModelRequests = topModels.reduce((sum, m) => sum + m.requests, 0);
+  const totalModelTokens = topModels.reduce((sum, m) => sum + m.tokens, 0);
+
   return (
     <div className="tb-card tb-app-card">
       <div className="tb-section-head">
-        <span>工具消耗构成</span>
+        <div className="tb-seg" role="tablist" aria-label="构成维度">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveMode === "model"}
+            onClick={() => setMode("model")}
+          >
+            模型
+          </button>
+          {hasRecordedEfforts && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveMode === "effort"}
+              onClick={() => setMode("effort")}
+            >
+              等级
+            </button>
+          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveMode === "app"}
+            onClick={() => setMode("app")}
+          >
+            工具
+          </button>
+        </div>
         <span>{model.scopeLabel}</span>
       </div>
-      <div className="tb-app-rows">
-        {apps.length > 0 ? (
-          apps.map((a) => {
-            const pct =
-              totalAppCost > 0 ? Math.round((a.cost / totalAppCost) * 100) : 0;
-            return (
-              <div className="tb-app-entry" key={a.appType ?? "other"}>
-                <div className="tb-app-row">
-                  <span
-                    className="tb-app-dot"
-                    style={{ background: a.color }}
-                  />
-                  <span className="tb-app-name">{sourceName(a.appType)}</span>
-                  <div className="tb-app-meter">
-                    <span style={{ width: `${pct}%`, background: a.color }} />
+
+      {effectiveMode === "model" ? (
+        <>
+          <div className="tb-app-rows">
+            {topModels.length > 0 ? (
+              topModels.map((m) => {
+                const pct =
+                  totalModelCost > 0
+                    ? Math.round((m.cost / totalModelCost) * 100)
+                    : 0;
+                return (
+                  <div className="tb-app-entry" key={m.id ?? "other"}>
+                    <div className="tb-app-row">
+                      <span
+                        className="tb-app-dot"
+                        style={{ background: m.color }}
+                      />
+                      <span className="tb-app-name" title={m.id ?? m.label}>
+                        {m.label}
+                      </span>
+                      <div className="tb-app-meter">
+                        <span
+                          style={{ width: `${pct}%`, background: m.color }}
+                        />
+                      </div>
+                      <span className="tb-app-cost tb-num">
+                        {formatMoney(String(m.cost))}
+                      </span>
+                      <span className="tb-app-pct tb-num">{pct}%</span>
+                    </div>
+                    <div className="tb-app-detail tb-num">
+                      {m.requests} 次 · {formatTokens(m.tokens)} tok
+                      {m.cacheHitPct !== null
+                        ? ` · 命中 ${Math.round(m.cacheHitPct)}%`
+                        : ""}
+                    </div>
                   </div>
-                  <span className="tb-app-cost tb-num">
-                    {formatMoney(String(a.cost))}
-                  </span>
-                  <span className="tb-app-pct tb-num">{pct}%</span>
+                );
+              })
+            ) : (
+              <div className="tb-card-label">当前时段暂无模型用量</div>
+            )}
+          </div>
+          {topModels.length > 1 && (
+            <div className="tb-app-total tb-num">
+              <span className="tb-muted">合计</span>
+              <span>
+                {formatMoney(String(totalModelCost))}
+                <span className="tb-muted">
+                  {" "}
+                  · {totalModelRequests} 次 · {formatTokens(totalModelTokens)}{" "}
+                  tok
+                </span>
+              </span>
+            </div>
+          )}
+        </>
+      ) : effectiveMode === "effort" ? (
+        <div className="tb-app-rows">
+          {effortShares.length > 0 ? (
+            effortShares.map((e) => {
+              const pct = Math.round(e.sharePct);
+              return (
+                <div className="tb-app-entry" key={e.key || "none"}>
+                  <div className="tb-app-row">
+                    <span
+                      className="tb-app-dot"
+                      style={{ background: e.color }}
+                    />
+                    <span className="tb-app-name">
+                      {effortLabel(e.key || null)}
+                    </span>
+                    <div className="tb-app-meter">
+                      <span style={{ width: `${pct}%`, background: e.color }} />
+                    </div>
+                    <span className="tb-app-cost tb-num">
+                      {formatMoney(String(e.cost))}
+                    </span>
+                    <span className="tb-app-pct tb-num">{pct}%</span>
+                  </div>
+                  <div className="tb-app-detail tb-num">
+                    {e.requests} 次 · {formatTokens(e.tokens)} tok
+                  </div>
                 </div>
-                <div className="tb-app-detail tb-num">
-                  {a.requests} 次 · {formatTokens(a.tokens)} tok
-                </div>
-              </div>
-            );
-          })
-        ) : (
-          <div className="tb-card-label">当前时段暂无用量记录</div>
-        )}
-      </div>
-      {apps.length > 1 && (
-        <div className="tb-app-total tb-num">
-          <span className="tb-muted">合计</span>
-          <span>
-            {formatMoney(String(totalAppCost))}
-            <span className="tb-muted">
-              {" "}
-              · {totalRequests} 次 · {formatTokens(totalTokens)} tok
-            </span>
-          </span>
+              );
+            })
+          ) : (
+            <div className="tb-card-label">当前时段暂无思考等级记录</div>
+          )}
         </div>
+      ) : (
+        <>
+          <div className="tb-app-rows">
+            {apps.length > 0 ? (
+              apps.map((a) => {
+                const pct =
+                  totalAppCost > 0
+                    ? Math.round((a.cost / totalAppCost) * 100)
+                    : 0;
+                return (
+                  <div className="tb-app-entry" key={a.appType ?? "other"}>
+                    <div className="tb-app-row">
+                      <span
+                        className="tb-app-dot"
+                        style={{ background: a.color }}
+                      />
+                      <span className="tb-app-name">
+                        {sourceName(a.appType)}
+                      </span>
+                      <div className="tb-app-meter">
+                        <span
+                          style={{ width: `${pct}%`, background: a.color }}
+                        />
+                      </div>
+                      <span className="tb-app-cost tb-num">
+                        {formatMoney(String(a.cost))}
+                      </span>
+                      <span className="tb-app-pct tb-num">{pct}%</span>
+                    </div>
+                    <div className="tb-app-detail tb-num">
+                      {a.requests} 次 · {formatTokens(a.tokens)} tok
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="tb-card-label">当前时段暂无用量记录</div>
+            )}
+          </div>
+          {apps.length > 1 && (
+            <div className="tb-app-total tb-num">
+              <span className="tb-muted">合计</span>
+              <span>
+                {formatMoney(String(totalAppCost))}
+                <span className="tb-muted">
+                  {" "}
+                  · {totalAppRequests} 次 · {formatTokens(totalAppTokens)} tok
+                </span>
+              </span>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -228,30 +373,64 @@ function TrendAndQuota({
   model: TopBarModel;
   config: TopBarConfig;
 }) {
-  const { trendPoints, trendPeak, cyclePace, activePlan } = model;
+  const {
+    trendPoints,
+    trendPeak,
+    modelStackedBars,
+    summary,
+    cyclePace,
+    activePlan,
+  } = model;
+  const hasModelTrend = modelStackedBars.some((b) => b.total > 0);
+
   return (
     <div className="tb-card">
       <div className="tb-section-head">
-        <span>趋势分布</span>
+        <span>{hasModelTrend ? "模型堆叠趋势" : "趋势分布"}</span>
         <span className="tb-num">
           {model.speedText ?? TOP_BAR_RANGE_LABELS[config.range]}
         </span>
       </div>
-      <div className="tb-chart-bars">
-        {(trendPoints.length > 0
-          ? trendPoints
-          : Array.from({ length: 10 }, () => 0)
-        ).map((val, i, arr) => (
-          <span
-            key={i}
-            style={{
-              height: `${Math.max(5, Math.round((val / trendPeak) * 42))}px`,
-              background: waveBarColor(i, arr.length),
-              opacity: val > 0 ? 0.92 : 0.24,
-            }}
+      {hasModelTrend ? (
+        <div className="tb-model-trend">
+          <ModelStackedSvg
+            bars={modelStackedBars}
+            metric="cost"
+            stackMode="abs"
+            focusedId={null}
+            compact
           />
-        ))}
-      </div>
+        </div>
+      ) : (
+        <div className="tb-chart-bars">
+          {(trendPoints.length > 0
+            ? trendPoints
+            : Array.from({ length: 10 }, () => 0)
+          ).map((val, i, arr) => (
+            <span
+              key={i}
+              style={{
+                height: `${Math.max(5, Math.round((val / trendPeak) * 42))}px`,
+                background: waveBarColor(i, arr.length),
+                opacity: val > 0 ? 0.92 : 0.24,
+              }}
+            />
+          ))}
+        </div>
+      )}
+      {summary && (
+        <div className="tb-token-strip">
+          <TokenPartsBar
+            parts={{
+              input: summary.totalInputTokens,
+              output: summary.totalOutputTokens,
+              cacheWrite: summary.totalCacheCreationTokens,
+              cacheRead: summary.totalCacheReadTokens,
+            }}
+            compact
+          />
+        </div>
+      )}
       <div className="tb-quota-box">
         <div className="tb-quota-head">
           <span className="tb-muted">{activePlan.name}</span>

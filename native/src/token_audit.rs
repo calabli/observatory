@@ -959,7 +959,7 @@ fn audit_db_apps(
         let effective = crate::services::usage_stats::effective_usage_log_filter_for_range(
             conn,
             "l",
-            Some(cutoff_ts),
+            (cutoff_ts > 0).then_some(cutoff_ts),
             Some(now_ts),
         )?;
         let app_expr = "CASE WHEN l.app_type = 'claude-desktop' THEN 'claude' ELSE l.app_type END";
@@ -1376,7 +1376,11 @@ pub(crate) fn run_audit_with_roots(
     codex_dir: &Path,
 ) -> Result<TokenAuditReport, AppError> {
     let started = Instant::now();
-    let days = query.days.unwrap_or(7).clamp(1, 90);
+    let days = match query.days {
+        Some(0) => 0,
+        Some(d) => d.clamp(1, 90),
+        None => 7,
+    };
     let top_n = query.top.unwrap_or(10).clamp(3, 50);
     let app_filter = query
         .app_type
@@ -1390,7 +1394,11 @@ pub(crate) fn run_audit_with_roots(
     };
 
     let now_ts = Utc::now().timestamp();
-    let cutoff_ts = now_ts.saturating_sub((days as i64) * 86_400);
+    let cutoff_ts = if days == 0 {
+        0
+    } else {
+        now_ts.saturating_sub((days as i64) * 86_400)
+    };
 
     let mut tools = Vec::new();
     let mut sessions = Vec::new();
@@ -2011,5 +2019,51 @@ mod tests {
         assert_eq!(result.tools[0].source_kind, "database");
         assert_eq!(result.total_tokens, 130);
         assert_eq!(result.cache_hit_rate, 50.0);
+    }
+
+    #[test]
+    fn zero_days_audits_all_time_history() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Database::memory().unwrap();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                (request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                 latency_ms, status_code, created_at, cache_read_tokens)
+                VALUES ('ancient', 'p', 'codex', 'gpt', 200, 40, 0, 200, ?1, 0)",
+                [Utc::now().timestamp() - 120 * 86_400],
+            )?;
+            Ok::<_, AppError>(())
+        })
+        .unwrap();
+        let bounded = run_audit_with_roots(
+            &db,
+            &TokenAuditQuery {
+                days: Some(30),
+                app_type: Some("codex".to_string()),
+                ..Default::default()
+            },
+            home.path(),
+            &home.path().join(".claude"),
+            &home.path().join(".codex"),
+        )
+        .unwrap();
+        assert_eq!(bounded.total_turns, 0);
+
+        let all_time = run_audit_with_roots(
+            &db,
+            &TokenAuditQuery {
+                days: Some(0),
+                app_type: Some("codex".to_string()),
+                ..Default::default()
+            },
+            home.path(),
+            &home.path().join(".claude"),
+            &home.path().join(".codex"),
+        )
+        .unwrap();
+        assert_eq!(all_time.days, 0);
+        assert_eq!(all_time.total_turns, 1);
+        assert_eq!(all_time.total_tokens, 240);
     }
 }

@@ -2,6 +2,7 @@ import type {
   UsageSummary,
   UsageSummaryByApp,
   DailyStats,
+  ModelTrendBucket,
   ProviderStats,
   ModelStats,
   ModelProviderStats,
@@ -41,6 +42,7 @@ export interface Dashboard {
   summary: UsageSummary;
   byApp: UsageSummaryByApp[];
   trends: DailyStats[];
+  modelTrends?: ModelTrendBucket[];
   providers: ProviderStats[];
   models: ModelStats[];
   modelProviders?: ModelProviderStats[];

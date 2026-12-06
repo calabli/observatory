@@ -505,12 +505,37 @@ body {
   height: 26px;
   margin-top: 12px;
 }
+#observatory-root .overview-range-control {
+  padding: 3px;
+  border: 1px solid var(--line);
+}
+#observatory-root .overview-range-control button {
+  font-size: 11px;
+  padding: 4px 10px;
+}
+#observatory-root .overview-mobile-range {
+  display: flex;
+  margin-bottom: 12px;
+}
+#observatory-root .overview-mobile-range .overview-range-control {
+  width: 100%;
+  justify-content: space-between;
+}
+#observatory-root .overview-mobile-range .overview-range-control button {
+  flex: 1;
+}
 #observatory-root .week-bars {
   height: 150px;
   gap: 10px;
 }
+#observatory-root .week-bars.is-dense {
+  gap: 3px;
+}
 #observatory-root .week-bars > i {
   border-radius: 8px;
+}
+#observatory-root .week-bars.is-dense > i {
+  border-radius: 4px;
 }
 #observatory-root .week-labels {
   display: flex;
@@ -522,6 +547,15 @@ body {
 #observatory-root .week-labels > span {
   flex: 1;
   text-align: center;
+}
+#observatory-root .week-labels.is-sparse {
+  justify-content: space-between;
+  gap: 6px;
+}
+#observatory-root .week-labels.is-sparse > span {
+  flex: 0 0 auto;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
 }
 #observatory-root .app-costs .meter > span {
   --meter-color: var(--accent-violet);

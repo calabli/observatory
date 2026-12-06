@@ -21,6 +21,15 @@ use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ShareSlice {
+    pub key: String,
+    pub requests: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InsightsData {
     pub cache_savings: CacheSavings,
     pub forecast: CostForecast,
@@ -31,6 +40,8 @@ pub struct InsightsData {
     pub token_mix: Vec<DailyTokenMix>,
     pub status: StatusHealth,
     pub subscriptions: Vec<SubscriptionRoi>,
+    pub model_shares: Vec<ShareSlice>,
+    pub app_shares: Vec<ShareSlice>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -322,15 +333,19 @@ pub fn query_insights_on_conn(
         .map(|dt| dt.timestamp());
 
     // 2. Daily trends for token mix + forecast sparkline.
-    let trends = Database::daily_trends_impl(
-        conn,
-        start_date.or(first_usage_ts),
-        Some(effective_end),
-        app_type,
-        None,
-        None,
-        false,
-    )?;
+    let trends = if start_date.is_none() && first_usage_ts.is_none() {
+        Vec::new()
+    } else {
+        Database::daily_trends_impl(
+            conn,
+            start_date.or(first_usage_ts),
+            Some(effective_end),
+            app_type,
+            None,
+            None,
+            false,
+        )?
+    };
     let daily_costs: Vec<DailyCostPoint> = trends
         .iter()
         .map(|d| DailyCostPoint {
@@ -395,8 +410,13 @@ pub fn query_insights_on_conn(
         (1.0, 0.0)
     };
     let daily_avg_usd = actual_cost_usd / elapsed_days;
-    // Never project below actual spend when the selected calendar month has 31 days.
-    let projected_30d_usd = daily_avg_usd * 30.0f64.max(elapsed_days);
+    // Never project below actual spend when the selected calendar month has 31 days;
+    // for unbounded all-time queries (`start_date == None`), project a true 30-day run rate.
+    let projected_30d_usd = if start_date.is_some() {
+        daily_avg_usd * 30.0f64.max(elapsed_days)
+    } else {
+        daily_avg_usd * 30.0
+    };
     let delta_pct = (previous_cost_usd > 0.0001)
         .then(|| ((actual_cost_usd - previous_cost_usd) / previous_cost_usd) * 100.0);
     let today_start_ts = Local::now()
@@ -821,6 +841,42 @@ pub fn query_insights_on_conn(
         });
     }
 
+    // 10. Model & App distribution shares (for Token & Cost pie charts + exported reports).
+    let model_shares: Vec<ShareSlice> =
+        Database::model_stats_impl(conn, start_date, end_date, app_type, None, None, false)?
+            .into_iter()
+            .filter(|m| m.request_count > 0 || m.total_tokens > 0)
+            .map(|m| ShareSlice {
+                key: m.model,
+                requests: m.request_count,
+                total_tokens: m.total_tokens,
+                cost_usd: m.total_cost.parse::<f64>().unwrap_or(0.0).max(0.0),
+            })
+            .collect();
+    let app_shares: Vec<ShareSlice> = match app_type {
+        Some(selected) if summary.total_requests > 0 || summary.real_total_tokens > 0 => {
+            vec![ShareSlice {
+                key: selected.to_string(),
+                requests: summary.total_requests,
+                total_tokens: summary.real_total_tokens,
+                cost_usd: actual_cost_usd.max(0.0),
+            }]
+        }
+        Some(_) => Vec::new(),
+        None => Database::usage_summary_by_app_with_effort_on_conn(
+            conn, start_date, end_date, None, None, None,
+        )?
+        .into_iter()
+        .filter(|a| a.summary.total_requests > 0 || a.summary.real_total_tokens > 0)
+        .map(|a| ShareSlice {
+            key: a.app_type,
+            requests: a.summary.total_requests,
+            total_tokens: a.summary.real_total_tokens,
+            cost_usd: a.summary.total_cost.parse::<f64>().unwrap_or(0.0).max(0.0),
+        })
+        .collect(),
+    };
+
     Ok(InsightsData {
         cache_savings,
         forecast,
@@ -831,6 +887,8 @@ pub fn query_insights_on_conn(
         token_mix,
         status,
         subscriptions,
+        model_shares,
+        app_shares,
     })
 }
 
@@ -1696,5 +1754,45 @@ mod tests {
             .unwrap();
         assert!((data.forecast.current_cost_usd - 2.0).abs() < 1e-9);
         assert!((data.forecast.previous_cost_usd - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn insights_all_time_spans_full_history_and_projects_30d_rate() {
+        let db = Database::memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let old_ts = now - 60 * 86_400;
+        {
+            let conn = db.conn.lock().unwrap();
+            for (id, at, app, model, cost) in [
+                ("old-1", old_ts, "claude", "claude-old", "60"),
+                ("new-1", now - 120, "codex", "gpt-new", "60"),
+            ] {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                        latency_ms, status_code, session_id, is_streaming, cost_multiplier,
+                        created_at, data_source, input_token_semantics
+                    ) VALUES (?1, 'p1', ?2, ?3, ?3, 100, 50, 0, 0,
+                        '0', '0', '0', '0', ?4, 100, 200, 's', 1, '1', ?5, 'proxy', ?6)",
+                    rusqlite::params![id, app, model, cost, at, INPUT_TOKEN_SEMANTICS_FRESH],
+                )
+                .unwrap();
+            }
+        }
+        let data = db
+            .with_read_connection(|conn| query_insights_on_conn(conn, None, None, None, &[]))
+            .unwrap();
+        assert_eq!(data.cache_savings.total_requests, 2);
+        assert!((data.forecast.current_cost_usd - 120.0).abs() < 1e-6);
+        assert!(data.forecast.delta_pct.is_none());
+        assert!(data.forecast.elapsed_days >= 60.0);
+        // 30-day run rate (~$60) rather than full 60-day total ($120).
+        assert!(data.forecast.projected_30d_usd < 65.0);
+        assert!(data.forecast.projected_30d_usd > 55.0);
+        assert!(data.forecast.daily_costs.len() >= 60);
+        assert_eq!(data.model_shares.len(), 2);
+        assert_eq!(data.app_shares.len(), 2);
     }
 }
