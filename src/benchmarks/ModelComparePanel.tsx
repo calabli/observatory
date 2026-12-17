@@ -318,10 +318,10 @@ export function ModelComparePanel({
             {hasAnyLocal && (
               <>
                 <tr className="bm-cmp-group-row">
-                  <td colSpan={models.length + 1}>本机实测对照</td>
+                  <td colSpan={models.length + 1}>全部设备实测对照</td>
                 </tr>
                 <tr>
-                  <td className="bm-cmp-metric-col">本机实测速度</td>
+                  <td className="bm-cmp-metric-col">全部设备实测速度</td>
                   {models.map((m) => {
                     const hit = localMatches.get(m.id);
                     return (
@@ -337,7 +337,7 @@ export function ModelComparePanel({
                   })}
                 </tr>
                 <tr>
-                  <td className="bm-cmp-metric-col">本机调用 / 花费</td>
+                  <td className="bm-cmp-metric-col">全部设备调用 / 花费</td>
                   {models.map((m) => {
                     const hit = localMatches.get(m.id);
                     return (

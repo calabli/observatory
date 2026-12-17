@@ -294,6 +294,49 @@ test("Benchmarks combines multiple countries with vendor selection in both table
     .toBe(0);
 });
 
+test("Benchmarks highlights synced usage across devices and filters the chart", async ({
+  page,
+}) => {
+  await mockBenchmarkModels(
+    page,
+    ["alpha", "beta"].map((id) => ({
+      id,
+      name: id,
+      slug: id,
+      creatorName: "OpenAI",
+      intelligenceIndex: 50,
+      medianTps: 40,
+    })),
+  );
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op !== "dashboard" || !args.multiDevice || args.pageSize !== 1)
+      return route.fallback();
+    await route.fulfill({
+      json: {
+        result: {
+          models: [
+            {
+              model: "beta",
+              requestCount: 3,
+              totalTokens: 90,
+              totalCost: "0.1",
+            },
+          ],
+          modelEfforts: [],
+        },
+      },
+    });
+  });
+  await openPage(page, "模型榜单");
+  const used = page.locator('.bm-bar-col[data-used="true"]');
+  await expect(used.locator(".bm-bar-xlabel")).toHaveText("beta");
+  await expect(used.locator(".bm-bar-country")).toContainText("✓");
+  await page.getByRole("button", { name: /仅看我用过的/ }).click();
+  await expect(page.locator(".bm-bar-col")).toHaveCount(1);
+  await expect(used).toBeVisible();
+});
+
 test("Benchmarks marks model countries consistently across chart modes", async ({
   page,
 }) => {

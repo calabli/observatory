@@ -51,7 +51,7 @@ interface PlotItem {
   country: BenchmarkCountryCode;
   /** Vendor colour: colour shows the vendor, the flag or code shows the country. */
   color: string;
-  isLocal: boolean;
+  isUsed: boolean;
   isPareto: boolean;
 }
 
@@ -167,7 +167,7 @@ export function BenchmarkChartsPanel({
           </h3>
           <p className="bm-chart-sub">
             {chartMode === "bar"
-              ? "悬停柱子高亮同模型全部等级，绿点代表本机已用；按住 Cmd/Ctrl 点击可快捷加入多选对比"
+              ? "悬停柱子高亮同模型全部等级，按住 Cmd/Ctrl 点击可快捷加入多选对比"
               : `虚线为帕累托前沿（${chartMode === "price" ? "越靠左上性价比越高" : "越靠右上又快又强"}），按住 Cmd/Ctrl 点击散点可多选对比`}
           </p>
         </div>
@@ -321,7 +321,7 @@ function OfficialBarChart({
           label: string;
           country: BenchmarkCountryCode;
           color: string;
-          isLocal: boolean;
+          isUsed: boolean;
         }>,
         maxY: 100,
         yTicks: [] as number[],
@@ -343,7 +343,7 @@ function OfficialBarChart({
       label: shortModelLabel(model),
       country: benchmarkCreatorCountry(model.creatorName),
       color: creatorColor(model.creatorName),
-      isLocal: localMatches.has(model.id),
+      isUsed: localMatches.has(model.id),
     }));
 
     return {
@@ -376,6 +376,7 @@ function OfficialBarChart({
 
   const padL = 104;
   const padR = 24;
+  const hasUsage = bars.some((bar) => bar.isUsed);
   const padB = 162;
   const chartH = 215;
   // Keep every bar comfortably wide; scroll horizontally when showing >22 bars
@@ -469,6 +470,7 @@ function OfficialBarChart({
               <g
                 key={b.model.id}
                 className="bm-bar-col"
+                data-used={b.isUsed}
                 style={{ opacity: dimmed ? 0.36 : 1 }}
                 onMouseEnter={() => onHover(b.model.id)}
                 onMouseLeave={() => onHover(null)}
@@ -506,7 +508,9 @@ function OfficialBarChart({
                   fillOpacity={
                     isSelected || isCompared || isHovered || isSameFamily
                       ? 1
-                      : 0.88
+                      : hasUsage && !b.isUsed
+                        ? 0.38
+                        : 0.88
                   }
                 />
 
@@ -559,26 +563,14 @@ function OfficialBarChart({
                   />
                 )}
 
-                {/* Local-used emerald indicator dot above score */}
-                {b.isLocal && (
-                  <circle
-                    cx={isCompared ? cx + 8 : cx}
-                    cy={markTop - 19}
-                    r={3.2}
-                    fill="#10b981"
-                    stroke="var(--surface)"
-                    strokeWidth={1}
-                  />
-                )}
-
                 <rect
-                  x={cx - 11}
+                  x={cx - (b.isUsed ? 15 : 11)}
                   y={baseline + 5}
-                  width={22}
+                  width={b.isUsed ? 30 : 22}
                   height={16}
                   rx={4}
-                  fill="var(--surface)"
-                  stroke={color}
+                  fill={b.isUsed ? "#5ae6b0" : "var(--surface)"}
+                  stroke={b.isUsed ? "none" : color}
                 />
                 <text
                   x={cx}
@@ -586,6 +578,7 @@ function OfficialBarChart({
                   textAnchor="middle"
                   className="bm-bar-country"
                 >
+                  {b.isUsed && <tspan aria-hidden="true">✓ </tspan>}
                   {countryMark(b.country)}
                 </text>
 
@@ -615,8 +608,7 @@ function OfficialBarChart({
             vendors={vendorLegend(bars.map((b) => b.model.creatorName))}
           />
           <span className="bm-legend-item">
-            <i style={{ background: "#10b981" }} />
-            本机已用
+            <b className="bm-used-check">✓</b> 任一设备用过
           </span>
           {(comparedIds?.size ?? 0) > 0 && (
             <span className="bm-legend-item bm-legend-compared">
@@ -651,7 +643,7 @@ function OfficialBarChart({
             </span>
             {localMatches.has(activeBar.model.id) && (
               <span className="bm-readout-local">
-                本机 {localMatches.get(activeBar.model.id)!.requests} 次 · $
+                全部设备 {localMatches.get(activeBar.model.id)!.requests} 次 · $
                 {localMatches.get(activeBar.model.id)!.totalCostUsd.toFixed(2)}
               </span>
             )}
@@ -786,7 +778,7 @@ function ScatterPlot({
         cy: mapY(r.y),
         country: benchmarkCreatorCountry(r.model.creatorName),
         color: creatorColor(r.model.creatorName),
-        isLocal: localMatches.has(r.model.id),
+        isUsed: localMatches.has(r.model.id),
         isPareto: frontierIds.has(r.model.id),
       }));
 
@@ -977,7 +969,7 @@ function ScatterPlot({
                   ? 6.6
                   : isSibling
                     ? 5.8
-                    : p.isPareto || p.isLocal
+                    : p.isPareto || p.isUsed
                       ? 5.2
                       : 3.8;
             const dimmed =
@@ -1017,15 +1009,14 @@ function ScatterPlot({
                     strokeOpacity={0.9}
                   />
                 )}
-                {p.isLocal && !isCompared && (
+                {p.isUsed && (
                   <circle
                     cx={p.cx}
                     cy={p.cy}
-                    r={r + 4}
+                    r={r + (isCompared ? 8 : 4)}
                     fill="none"
-                    stroke="var(--text-secondary)"
-                    strokeWidth={1.6}
-                    strokeOpacity={0.65}
+                    stroke="var(--bm-used)"
+                    strokeWidth={2.5}
                   />
                 )}
                 <circle
@@ -1104,7 +1095,7 @@ function ScatterPlot({
           />
           <span className="bm-legend-item bm-legend-local">
             <i />
-            本机已用
+            任一设备用过
           </span>
           {(comparedIds?.size ?? 0) > 0 && (
             <span className="bm-legend-item bm-legend-compared">
@@ -1139,7 +1130,7 @@ function ScatterPlot({
             </span>
             {localMatches.has(activePoint.id) && (
               <span className="bm-readout-local">
-                本机 {localMatches.get(activePoint.id)!.requests} 次 · $
+                全部设备 {localMatches.get(activePoint.id)!.requests} 次 · $
                 {localMatches.get(activePoint.id)!.totalCostUsd.toFixed(2)}
               </span>
             )}

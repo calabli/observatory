@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.50] - 2026-12-17
+
+- Model leaderboard: green checks on bars and green rings on scatter plots highlight models used on this device or any synced device. The usage filter, model details, and comparisons now include synced history.
+
 ## [0.1.49] - 2026-12-06
 
 - Model usage across five surfaces: added unified model analytics to AI Usage, Overview, Subscriptions, the Top Bar drawer, and the Tray panel, including four-part token breakdown (`input`, `output`, `cache write`, `cache read`), cache hit rate, stacked model share bars, reasoning-effort breakdown, and per-model usage trends.

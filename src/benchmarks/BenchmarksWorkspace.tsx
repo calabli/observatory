@@ -111,12 +111,12 @@ export function BenchmarksWorkspace() {
     queryFn: () => usageCall<BenchmarksState>("benchmarks_get", {}),
   });
 
-  // Load local model stats (all-time) to correlate benchmark models with real local usage
-  const localDashQuery = useQuery({
-    queryKey: ["benchmarks", "local-models"],
+  // Include synced device snapshots and invalidate with the other usage queries.
+  const usageQuery = useQuery({
+    queryKey: ["usage", "benchmark-models", "all-devices"],
     queryFn: () =>
       usageCall<Dashboard>("dashboard", {
-        multiDevice: false,
+        multiDevice: true,
         page: 1,
         pageSize: 1,
       }),
@@ -213,9 +213,11 @@ export function BenchmarksWorkspace() {
     () =>
       matchLocalUsage(
         allModels,
-        localDashQuery.data?.modelEfforts ?? localDashQuery.data?.models ?? [],
+        usageQuery.data?.modelEfforts?.length
+          ? usageQuery.data.modelEfforts
+          : (usageQuery.data?.models ?? []),
       ),
-    [allModels, localDashQuery.data?.modelEfforts, localDashQuery.data?.models],
+    [allModels, usageQuery.data?.modelEfforts, usageQuery.data?.models],
   );
 
   // Dimensions that actually have non-null data in this snapshot
@@ -959,13 +961,19 @@ export function BenchmarksWorkspace() {
             >
               <div className="bm-kpi-label">
                 <Gauge size={13} />
-                本机已用模型对照
+                全部设备已用模型
               </div>
-              <div className="bm-kpi-value">{summary.localCount} 款</div>
+              <div className="bm-kpi-value">
+                {usageQuery.data ? summary.localCount + " 款" : "—"}
+              </div>
               <div className="bm-kpi-sub">
-                {summary.topLocal
-                  ? `最高分：${summary.topLocal.name} (${formatScore(summary.topLocal.intelligenceIndex)})`
-                  : "暂未匹配到本机调用记录"}
+                {usageQuery.isError
+                  ? "设备用量加载失败"
+                  : usageQuery.isPending
+                    ? "正在读取设备用量…"
+                    : summary.topLocal
+                      ? `最高分：${summary.topLocal.name} (${formatScore(summary.topLocal.intelligenceIndex)})`
+                      : "暂未匹配到调用记录"}
               </div>
             </div>
           </div>
@@ -1617,7 +1625,9 @@ export function BenchmarksWorkspace() {
                         className="col-num sortable"
                         onClick={() => toggleSort("localRequests")}
                       >
-                        <span>本机实测 {renderSortIcon("localRequests")}</span>
+                        <span>
+                          全部设备实测 {renderSortIcon("localRequests")}
+                        </span>
                       </th>
                       <th
                         className="col-date sortable"
@@ -1703,9 +1713,7 @@ export function BenchmarksWorkspace() {
                                   {f.familyName}
                                 </span>
                                 {local && (
-                                  <span className="bm-local-badge">
-                                    本机已用
-                                  </span>
+                                  <span className="bm-local-badge">已用</span>
                                 )}
                               </div>
                               <div className="bm-model-sub">
@@ -1882,7 +1890,9 @@ export function BenchmarksWorkspace() {
                         className="col-num sortable"
                         onClick={() => toggleSort("localRequests")}
                       >
-                        <span>本机实测 {renderSortIcon("localRequests")}</span>
+                        <span>
+                          全部设备实测 {renderSortIcon("localRequests")}
+                        </span>
                       </th>
                       <th
                         className="col-date sortable"
@@ -1966,9 +1976,7 @@ export function BenchmarksWorkspace() {
                                   {parsed.tierLabel}
                                 </span>
                                 {local && (
-                                  <span className="bm-local-badge">
-                                    本机已用
-                                  </span>
+                                  <span className="bm-local-badge">已用</span>
                                 )}
                               </div>
                               <div className="bm-model-sub">
@@ -2115,7 +2123,7 @@ function ModelDetailPanel({
                 {activeDimLabel} #{rank}
               </span>
             )}
-            {localMatch && <span className="bm-local-badge">本机已用</span>}
+            {localMatch && <span className="bm-local-badge">已用</span>}
           </div>
           <p className="bm-detail-sub">
             {benchmarkCreatorLabel(model.creatorName)} ·{" "}
@@ -2331,12 +2339,12 @@ function ModelDetailPanel({
 
         {/* Local Usage Comparison */}
         <div className="bm-detail-card">
-          <h4>本机实测对照</h4>
+          <h4>全部设备实测对照</h4>
           {localMatch ? (
             <>
               <dl className="bm-kv-grid">
                 <div>
-                  <dt>本机请求数</dt>
+                  <dt>总请求数</dt>
                   <dd>{localMatch.requests.toLocaleString()}</dd>
                 </div>
                 <div>
@@ -2348,7 +2356,7 @@ function ModelDetailPanel({
                   <dd>${localMatch.totalCostUsd.toFixed(2)}</dd>
                 </div>
                 <div>
-                  <dt>本机实测速度</dt>
+                  <dt>全部设备实测速度</dt>
                   <dd>
                     {localMatch.localSpeedTps != null
                       ? `${localMatch.localSpeedEstimated ? "≈ " : ""}${Math.round(localMatch.localSpeedTps)} tok/s`
@@ -2372,12 +2380,12 @@ function ModelDetailPanel({
                   </dd>
                 </div>
                 <div>
-                  <dt>本机首字中位</dt>
+                  <dt>首字中位</dt>
                   <dd>{formatSeconds(localMatch.localTtftS)}</dd>
                 </div>
               </dl>
               <div className="bm-matched-ids">
-                <span>匹配本机模型名：</span>
+                <span>匹配模型名：</span>
                 {localMatch.matchedLocalNames.map((n) => (
                   <code key={n}>{n}</code>
                 ))}
@@ -2385,7 +2393,7 @@ function ModelDetailPanel({
             </>
           ) : (
             <p className="bm-muted">
-              本机历史用量中暂未匹配到该模型记录。调用过对应模型后，这里会自动展示你的实测速度、延迟与花费对比。
+              全部设备历史用量中暂未匹配到该模型记录。调用过对应模型后，这里会自动展示你的实测速度、延迟与花费对比。
             </p>
           )}
         </div>
