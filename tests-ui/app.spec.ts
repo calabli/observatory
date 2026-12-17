@@ -389,10 +389,15 @@ test("Benchmarks links scores to usage metrics and date ranges", async ({
       {
         model: "alpha",
         requestCount: args.startDate ? 3 : 13,
-        totalTokens: 200,
+        totalTokens: 1_234_567_890,
         totalCost: "2",
       },
-      { model: "beta", requestCount: 7, totalTokens: 100, totalCost: "8" },
+      {
+        model: "beta",
+        requestCount: 7,
+        totalTokens: 98_765_432,
+        totalCost: "8",
+      },
     ];
     await route.fulfill({ json: { result: { models } } });
   });
@@ -400,15 +405,33 @@ test("Benchmarks links scores to usage metrics and date ranges", async ({
   const chart = page.locator(".bm-chart-panel");
   const row = chart.locator("tbody tr").first();
   const rank = row.locator("td").nth(2);
+  const period = page.getByLabel("全部设备用量周期");
+  await expect(period).toHaveValue("all");
+  await expect(row.locator("td").nth(3)).toHaveText("13");
+  await expect(rank).toHaveText("#1");
+  await period.selectOption("7d");
   await expect(rank).toHaveText("#2");
   await expect(chart.locator(".bm-usage-line circle")).toHaveCount(2);
+  const point = chart.locator(".bm-usage-point").first();
+  await point.hover();
+  const tip = page.getByRole("tooltip");
+  await expect(tip.locator("dd")).toHaveText(["3", "1.23B", "$2.00"]);
+  await page.keyboard.press("Escape");
+  await expect(tip).toBeHidden();
   await chart.getByRole("button", { name: "Token", exact: true }).click();
   await expect(rank).toHaveText("#1");
+  await expect(chart.locator("tbody tr td:nth-child(5)")).toHaveText([
+    "1.23B",
+    "98.77M",
+  ]);
+  await expect(chart.locator(".bm-usage-line text").last()).toHaveText("1.60B");
+  await chart.locator(".bm-bar-col").first().hover();
+  await expect(chart.locator(".bm-hover-readout")).toContainText("1.23B");
   await chart.getByRole("button", { name: "费用", exact: true }).click();
   await expect(rank).toHaveText("#2");
   await row.getByRole("button").click();
   await expect(chart.locator(".bm-hover-readout")).toContainText("20.0%");
-  await page.getByLabel("全部设备用量周期").selectOption("all");
+  await period.selectOption("all");
   await expect(row.locator("td").nth(3)).toHaveText("13");
   await chart.getByRole("button", { name: "请求次数", exact: true }).click();
   await expect(rank).toHaveText("#1");

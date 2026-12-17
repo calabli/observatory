@@ -1,4 +1,10 @@
-import React, { useId, useMemo, useState } from "react";
+import React, {
+  useId,
+  useMemo,
+  useState,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import {
   benchmarkCountryLabel,
   benchmarkCreatorCountry,
@@ -6,6 +12,7 @@ import {
   type BenchmarkCountryCode,
 } from "./benchmarkCreatorCountries";
 import { BENCHMARK_FLAGS } from "./benchmarkFlags";
+import { formatTokens } from "../usage/ui";
 import {
   blendedPrice1m,
   computeParetoFrontier,
@@ -34,6 +41,7 @@ const usageMetrics = {
 } as const;
 type UsageMetric = keyof typeof usageMetrics;
 function usageText(value: number, metric: UsageMetric) {
+  if (metric === "totalTokens") return formatTokens(value);
   if (metric === "totalCostUsd")
     return (
       "$" +
@@ -43,6 +51,85 @@ function usageText(value: number, metric: UsageMetric) {
       })
     );
   return value.toLocaleString("en-US");
+}
+
+function useUsageTooltip(
+  onHover: (id: string | null) => void,
+  matches: Map<string, LocalModelMatch>,
+  ready: boolean,
+) {
+  const [target, setTarget] = useState<{
+    model: BenchmarkModel;
+    element: SVGGraphicsElement;
+  } | null>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  const close = React.useCallback(() => {
+    setTarget(null);
+    onHover(null);
+  }, [onHover]);
+  useLayoutEffect(() => {
+    const tip = ref.current;
+    if (!target || !tip) return;
+    if (!target.element.isConnected) {
+      close();
+      return;
+    }
+    const anchor = target.element.getBoundingClientRect();
+    const x = anchor.left + anchor.width / 2;
+    const y = anchor.top + anchor.height / 2;
+    const left =
+      x + 16 + tip.offsetWidth <= window.innerWidth - 8
+        ? x + 16
+        : x - 16 - tip.offsetWidth;
+    tip.style.left =
+      Math.max(8, Math.min(left, window.innerWidth - tip.offsetWidth - 8)) +
+      "px";
+    tip.style.top =
+      Math.max(
+        8,
+        Math.min(
+          y - tip.offsetHeight / 2,
+          window.innerHeight - tip.offsetHeight - 8,
+        ),
+      ) + "px";
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("keydown", escape);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("keydown", escape);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [target, close, matches, ready]);
+  const match = target && matches.get(target.model.id);
+  const tooltip = target && (
+    <div className="bm-point-tip" role="tooltip" ref={ref}>
+      <strong>{target.model.name}</strong>
+      <small>
+        {benchmarkCreatorLabel(target.model.creatorName)} · 全部设备
+      </small>
+      {match ? (
+        <dl>
+          {(Object.keys(usageMetrics) as UsageMetric[]).map((key) => (
+            <React.Fragment key={key}>
+              <dt>{usageMetrics[key]}</dt>
+              <dd>{usageText(match[key], key)}</dd>
+            </React.Fragment>
+          ))}
+        </dl>
+      ) : (
+        <span>{ready ? "当前周期未匹配到用量" : "用量数据暂不可用"}</span>
+      )}
+    </div>
+  );
+  function show(model: BenchmarkModel, element: SVGGraphicsElement) {
+    onHover(model.id);
+    setTarget({ model, element });
+  }
+  return { tooltip, show, close };
 }
 interface BenchmarkChartProps {
   globalRanks: ReadonlyMap<string, number>;
@@ -289,6 +376,7 @@ export function BenchmarkChartsPanel({
         />
       ) : (
         <ScatterPlot
+          usageReady={usageReady}
           models={models}
           dimension={dimension}
           dimensionLabel={dimensionLabel}
@@ -338,6 +426,11 @@ function OfficialBarChart({
   onToggleCompare?: (id: string) => void;
   localMatches: Map<string, LocalModelMatch>;
 }) {
+  const { tooltip, show, close } = useUsageTooltip(
+    onHover,
+    localMatches,
+    usageReady,
+  );
   const legendId = useId();
   const { bars, maxY, yTicks, countries, totalScored } = useMemo(() => {
     const scored = models
@@ -497,6 +590,7 @@ function OfficialBarChart({
   const currentValue = current ? (localMatches.get(current)?.[metric] ?? 0) : 0;
   return (
     <div className="bm-scatter-wrap">
+      {tooltip}
       <ChartCountryLegend id={legendId} countries={countries} showFlags />
       {peak > 0 && (
         <div className="bm-usage-key">
@@ -723,7 +817,9 @@ function OfficialBarChart({
                   fontSize={11}
                 >
                   {metric === "totalCostUsd" ? "$" : ""}
-                  {axisFormat.format((axisMax * tick) / 4)}
+                  {metric === "totalTokens"
+                    ? formatTokens((axisMax * tick) / 4)
+                    : axisFormat.format((axisMax * tick) / 4)}
                 </text>
               ))}
               <polyline
@@ -736,6 +832,19 @@ function OfficialBarChart({
               {points.map((point, index) => (
                 <circle
                   key={bars[index].model.id}
+                  pointerEvents="all"
+                  className="bm-usage-point"
+                  onMouseEnter={(e) => show(bars[index].model, e.currentTarget)}
+                  onMouseLeave={close}
+                  onClick={(e) => {
+                    const id = bars[index].model.id;
+                    if (
+                      (e.metaKey || e.ctrlKey || e.shiftKey) &&
+                      onToggleCompare
+                    )
+                      onToggleCompare(id);
+                    else onSelectModel(id);
+                  }}
                   cx={point.x}
                   cy={point.y}
                   r={bars[index].model.id === current ? 6 : 4}
@@ -879,6 +988,7 @@ function OfficialBarChart({
 }
 
 function ScatterPlot({
+  usageReady,
   models,
   dimension,
   dimensionLabel,
@@ -892,6 +1002,7 @@ function ScatterPlot({
   onToggleCompare,
   localMatches,
 }: {
+  usageReady: boolean;
   models: BenchmarkModel[];
   dimension: BenchmarkDimensionKey;
   dimensionLabel: string;
@@ -905,6 +1016,11 @@ function ScatterPlot({
   onToggleCompare?: (id: string) => void;
   localMatches: Map<string, LocalModelMatch>;
 }) {
+  const { tooltip, show, close } = useUsageTooltip(
+    onHover,
+    localMatches,
+    usageReady,
+  );
   const legendId = useId();
   const { points, frontierPath, xTicks, yTicks, countries, totalPlottable } =
     useMemo(() => {
@@ -1109,6 +1225,7 @@ function ScatterPlot({
 
   return (
     <div className="bm-scatter-wrap">
+      {tooltip}
       <ChartCountryLegend id={legendId} countries={countries} showFlags />
       <div className="bm-scatter-scroll">
         <svg
@@ -1208,8 +1325,8 @@ function ScatterPlot({
                 key={p.id}
                 className="bm-dot-group"
                 style={{ opacity: dimmed && !p.isUsed ? 0.28 : 1 }}
-                onMouseEnter={() => onHover(p.id)}
-                onMouseLeave={() => onHover(null)}
+                onMouseEnter={(e) => show(p.model, e.currentTarget)}
+                onMouseLeave={close}
                 onClick={(e) => {
                   if (
                     (e.metaKey || e.ctrlKey || e.shiftKey) &&
@@ -1222,7 +1339,6 @@ function ScatterPlot({
                   onSelectModel(p.id);
                 }}
               >
-                <title>{`${p.model.name} · ${benchmarkCreatorLabel(p.model.creatorName)} · ${formatScore(p.y)}`}</title>
                 {isCompared && (
                   <circle
                     cx={p.cx}

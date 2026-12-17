@@ -1730,3 +1730,41 @@
   background: transparent;
   cursor: pointer;
 }
+
+.bm-usage-point {
+  cursor: pointer;
+}
+.bm-point-tip {
+  position: fixed;
+  z-index: 1000;
+  pointer-events: none;
+  width: min(234px, calc(100vw - 16px));
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 6px 24px #0003;
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.bm-point-tip :is(small, dt, span) {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.bm-point-tip dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 5px;
+  margin: 4px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.bm-point-tip dd {
+  margin: 0;
+  text-align: right;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}

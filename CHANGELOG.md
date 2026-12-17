@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.54] - 2026-12-17
+
+- The model leaderboard now defaults to all-time usage across synced devices. Hover over a usage line point or scatter point to see requests, tokens, and cost together. Token counts use compact K, M, and B units in charts and tables.
+
 ## [0.1.53] - 2026-12-17
 
 - Model leaderboard: compare benchmark scores with requests, tokens, or cost across synced devices. Choose today, the last 7 or 30 days, or all time. Select a model to see its usage rank and share across matched models. The chart table lists both rankings and all three usage metrics.

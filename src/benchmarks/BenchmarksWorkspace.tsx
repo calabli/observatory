@@ -116,7 +116,7 @@ export function BenchmarksWorkspace() {
   // Include synced device snapshots and invalidate with the other usage queries.
   const [dayKey] = useLocalDayKey();
   const [usageRange, setUsageRange] = useState<"today" | "7d" | "30d" | "all">(
-    "7d",
+    "all",
   );
   const usageQuery = useQuery({
     queryKey: ["usage", "benchmark-models", "all-devices", usageRange, dayKey],
