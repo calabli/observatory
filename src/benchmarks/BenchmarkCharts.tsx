@@ -88,15 +88,9 @@ function VendorLegendItems({
 
 function UsageLegend({ used, total }: { used: number; total: number }) {
   return (
-    <>
-      <span className="bm-legend-item">
-        <b className="bm-used-check">✓</b> 任一设备用过 {used} / {total}
-      </span>
-      <span className="bm-legend-item">
-        <i style={{ background: "var(--bm-unused)" }} />
-        未匹配到记录
-      </span>
-    </>
+    <span className="bm-legend-item">
+      <b className="bm-used-check">✓</b> 任一设备用过 {used} / {total}
+    </span>
   );
 }
 
@@ -520,13 +514,7 @@ function OfficialBarChart({
                   height={h}
                   rx={4}
                   ry={4}
-                  fill={
-                    hasUsage
-                      ? b.isUsed
-                        ? "var(--bm-used)"
-                        : "var(--bm-unused)"
-                      : color
-                  }
+                  fill={color}
                 />
                 {b.isUsed && (
                   <rect
@@ -639,14 +627,11 @@ function OfficialBarChart({
       {/* Bottom Legend + Active Bar Readout */}
       <div className="bm-chart-foot">
         <div className="bm-chart-status">
-          {usedCount ? (
+          <VendorLegendItems
+            vendors={vendorLegend(bars.map((entry) => entry.model.creatorName))}
+          />
+          {usedCount > 0 && (
             <UsageLegend used={usedCount} total={bars.length} />
-          ) : (
-            <VendorLegendItems
-              vendors={vendorLegend(
-                bars.map((entry) => entry.model.creatorName),
-              )}
-            />
           )}
           {(comparedIds?.size ?? 0) > 0 && (
             <span className="bm-legend-item bm-legend-compared">
@@ -989,7 +974,7 @@ function ScatterPlot({
             <path
               d={siblingCurve.path}
               fill="none"
-              stroke={usedCount ? "var(--text-secondary)" : activePoint.color}
+              stroke={activePoint.color}
               strokeWidth={2}
               strokeOpacity={0.85}
               pointerEvents="none"
@@ -1062,13 +1047,7 @@ function ScatterPlot({
                   cx={p.cx}
                   cy={p.cy}
                   r={r}
-                  fill={
-                    usedCount
-                      ? p.isUsed
-                        ? "var(--bm-used)"
-                        : "var(--bm-unused)"
-                      : p.color
-                  }
+                  fill={p.color}
                   stroke={
                     isCompared
                       ? "var(--accent)"
@@ -1128,14 +1107,13 @@ function ScatterPlot({
 
       <div className="bm-chart-foot">
         <div className="bm-chart-status">
-          {usedCount ? (
+          <VendorLegendItems
+            vendors={vendorLegend(
+              points.map((entry) => entry.model.creatorName),
+            )}
+          />
+          {usedCount > 0 && (
             <UsageLegend used={usedCount} total={points.length} />
-          ) : (
-            <VendorLegendItems
-              vendors={vendorLegend(
-                points.map((entry) => entry.model.creatorName),
-              )}
-            />
           )}
           {(comparedIds?.size ?? 0) > 0 && (
             <span className="bm-legend-item bm-legend-compared">

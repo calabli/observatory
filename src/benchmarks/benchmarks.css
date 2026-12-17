@@ -632,7 +632,6 @@
 /* Scatter Chart */
 .bm-chart-panel {
   --bm-used: light-dark(#00835f, #45dfaa);
-  --bm-unused: light-dark(#adb4be, #545964);
   display: flex;
   flex-direction: column;
   gap: 10px;

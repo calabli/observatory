@@ -303,7 +303,7 @@ test("Benchmarks highlights synced usage across devices and filters the chart", 
       id,
       name: id,
       slug: id,
-      creatorName: "OpenAI",
+      creatorName: id === "alpha" ? "Anthropic" : "OpenAI",
       intelligenceIndex: 50,
       medianTps: 40,
     })),
@@ -333,12 +333,35 @@ test("Benchmarks highlights synced usage across devices and filters the chart", 
   await expect(used.locator(".bm-bar-xlabel")).toHaveText("beta");
   await expect(used.locator(".bm-bar-used")).toBeVisible();
   await expect(used.locator(".bm-used-rim")).toBeVisible();
-  await expect(used.locator('rect[fill="var(--bm-used)"]')).toHaveCount(1);
+  const legend = page.locator(".bm-chart-status");
+  const colors = await page
+    .locator(".bm-bar-col")
+    .evaluateAll((columns) =>
+      columns.map(
+        (column) => getComputedStyle(column.querySelectorAll("rect")[1]).fill,
+      ),
+    );
+  expect(new Set(colors).size).toBe(2);
+  for (const [index, vendor] of ["Anthropic", "OpenAI"].entries()) {
+    await expect(
+      legend
+        .locator(".bm-legend-item")
+        .filter({ hasText: vendor })
+        .locator("i"),
+    ).toHaveCSS("background-color", colors[index]);
+  }
+  await page.getByRole("button", { name: "速度散点" }).click();
   await expect(
-    page.locator(
-      '.bm-bar-col[data-used="false"] rect[fill="var(--bm-unused)"]',
-    ),
+    page.locator('.bm-dot-group circle[stroke="var(--bm-used)"]'),
   ).toHaveCount(1);
+  for (const color of colors) {
+    await expect(
+      page
+        .locator(".bm-dot-group circle:last-child")
+        .evaluateAll((dots) => dots.map((dot) => getComputedStyle(dot).fill)),
+    ).resolves.toContain(color);
+  }
+  await page.getByRole("button", { name: "排行柱形图" }).click();
   await expect(page.locator(".bm-bar-used")).toHaveCount(1);
   await page.getByRole("button", { name: /仅看我用过的/ }).click();
   await expect(page.locator(".bm-bar-col")).toHaveCount(1);

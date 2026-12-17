@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.52] - 2026-12-17
+
+- Restored vendor colors and legends in the model leaderboard's bar and scatter charts. Green outlines, checkmarks, and rings still identify models used on this device or any synced device.
+
 ## [0.1.51] - 2026-12-17
 
 - Model leaderboard charts now highlight models used on any synced device in green and show other models in gray when matches are available. Used bars have a separate green outline and a checkmark below the baseline.
