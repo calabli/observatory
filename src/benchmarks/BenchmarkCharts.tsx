@@ -86,6 +86,20 @@ function VendorLegendItems({
   );
 }
 
+function UsageLegend({ used, total }: { used: number; total: number }) {
+  return (
+    <>
+      <span className="bm-legend-item">
+        <b className="bm-used-check">✓</b> 任一设备用过 {used} / {total}
+      </span>
+      <span className="bm-legend-item">
+        <i style={{ background: "var(--bm-unused)" }} />
+        未匹配到记录
+      </span>
+    </>
+  );
+}
+
 function ChartCountryLegend({
   id,
   countries,
@@ -376,18 +390,20 @@ function OfficialBarChart({
 
   const padL = 104;
   const padR = 24;
-  const hasUsage = bars.some((bar) => bar.isUsed);
-  const padB = 162;
+  const usedCount = bars.filter((bar) => bar.isUsed).length;
+  const hasUsage = usedCount > 0;
+  const usageRow = hasUsage ? 28 : 0;
+  const padB = 162 + usageRow;
   const chartH = 215;
   // Keep every bar comfortably wide; scroll horizontally when showing >22 bars
   const slotW = bars.length <= 20 ? 40 : 34;
   const svgW = Math.max(820, padL + padR + bars.length * slotW);
   const actualSlot = (svgW - padL - padR) / bars.length;
-  const barW = Math.min(50, actualSlot - 8);
+  const barW = Math.min(50, actualSlot - (hasUsage ? 12 : 8));
   // The flag sits on top of its bar (never inside it), so bar height stays the score.
   const flagW = Math.min(barW, 24);
   const flagH = flagW * 0.75;
-  const flagGap = 3;
+  const flagGap = hasUsage ? 6 : 3;
   const flagClipId = `${legendId}-flag`;
   // 2 px rounded corners in the flag's normalized bounds.
   const cornerX = 2 / flagW;
@@ -471,7 +487,7 @@ function OfficialBarChart({
                 key={b.model.id}
                 className="bm-bar-col"
                 data-used={b.isUsed}
-                style={{ opacity: dimmed ? 0.36 : 1 }}
+                style={{ opacity: dimmed && !b.isUsed ? 0.36 : 1 }}
                 onMouseEnter={() => onHover(b.model.id)}
                 onMouseLeave={() => onHover(null)}
                 onClick={(e) => {
@@ -504,15 +520,28 @@ function OfficialBarChart({
                   height={h}
                   rx={4}
                   ry={4}
-                  fill={color}
-                  fillOpacity={
-                    isSelected || isCompared || isHovered || isSameFamily
-                      ? 1
-                      : hasUsage && !b.isUsed
-                        ? 0.38
-                        : 0.88
+                  fill={
+                    hasUsage
+                      ? b.isUsed
+                        ? "var(--bm-used)"
+                        : "var(--bm-unused)"
+                      : color
                   }
                 />
+                {b.isUsed && (
+                  <rect
+                    className="bm-used-rim"
+                    x={x - 3}
+                    y={top - 3}
+                    width={barW + 6}
+                    height={h + 6}
+                    rx={6}
+                    fill="none"
+                    stroke="var(--bm-used)"
+                    strokeWidth={1.6}
+                    pointerEvents="none"
+                  />
+                )}
 
                 {flag && (
                   <image
@@ -563,28 +592,34 @@ function OfficialBarChart({
                   />
                 )}
 
-                <rect
-                  x={cx - (b.isUsed ? 15 : 11)}
-                  y={baseline + 5}
-                  width={b.isUsed ? 30 : 22}
-                  height={16}
-                  rx={4}
-                  fill={b.isUsed ? "#5ae6b0" : "var(--surface)"}
-                  stroke={b.isUsed ? "none" : color}
-                />
+                {b.isUsed && (
+                  <g
+                    className="bm-bar-used"
+                    transform={`translate(${cx}, ${baseline + 16})`}
+                  >
+                    <circle r={11} fill="#5ae6b0" />
+                    <path
+                      d="M-5 0 L-1.5 3.5 L5.5 -4"
+                      fill="none"
+                      stroke="#063b2c"
+                      strokeWidth={2.6}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </g>
+                )}
                 <text
                   x={cx}
-                  y={baseline + 16.5}
+                  y={baseline + usageRow + 14}
                   textAnchor="middle"
                   className="bm-bar-country"
                 >
-                  {b.isUsed && <tspan aria-hidden="true">✓ </tspan>}
                   {countryMark(b.country)}
                 </text>
 
                 {/* Angled X-axis model label */}
                 <g
-                  transform={`translate(${cx + 3}, ${baseline + 32}) rotate(-42)`}
+                  transform={`translate(${cx + 3}, ${baseline + usageRow + 26}) rotate(-42)`}
                 >
                   <text
                     x={0}
@@ -604,12 +639,15 @@ function OfficialBarChart({
       {/* Bottom Legend + Active Bar Readout */}
       <div className="bm-chart-foot">
         <div className="bm-chart-status">
-          <VendorLegendItems
-            vendors={vendorLegend(bars.map((b) => b.model.creatorName))}
-          />
-          <span className="bm-legend-item">
-            <b className="bm-used-check">✓</b> 任一设备用过
-          </span>
+          {usedCount ? (
+            <UsageLegend used={usedCount} total={bars.length} />
+          ) : (
+            <VendorLegendItems
+              vendors={vendorLegend(
+                bars.map((entry) => entry.model.creatorName),
+              )}
+            />
+          )}
           {(comparedIds?.size ?? 0) > 0 && (
             <span className="bm-legend-item bm-legend-compared">
               <i style={{ background: "var(--accent)" }} />
@@ -878,6 +916,7 @@ function ScatterPlot({
     );
   }
 
+  const usedCount = points.filter((point) => point.isUsed).length;
   const hasVisibleCompared = points.some(
     (p) => comparedIds?.has(p.id) ?? false,
   );
@@ -950,7 +989,7 @@ function ScatterPlot({
             <path
               d={siblingCurve.path}
               fill="none"
-              stroke={activePoint.color}
+              stroke={usedCount ? "var(--text-secondary)" : activePoint.color}
               strokeWidth={2}
               strokeOpacity={0.85}
               pointerEvents="none"
@@ -982,7 +1021,7 @@ function ScatterPlot({
               <g
                 key={p.id}
                 className="bm-dot-group"
-                style={{ opacity: dimmed ? 0.28 : 1 }}
+                style={{ opacity: dimmed && !p.isUsed ? 0.28 : 1 }}
                 onMouseEnter={() => onHover(p.id)}
                 onMouseLeave={() => onHover(null)}
                 onClick={(e) => {
@@ -1016,20 +1055,19 @@ function ScatterPlot({
                     r={r + (isCompared ? 8 : 4)}
                     fill="none"
                     stroke="var(--bm-used)"
-                    strokeWidth={2.5}
+                    strokeWidth={3}
                   />
                 )}
                 <circle
                   cx={p.cx}
                   cy={p.cy}
                   r={r}
-                  fill={p.color}
-                  fillOpacity={
-                    isSelected || isCompared || isHovered || isSibling
-                      ? 1
-                      : p.isPareto
-                        ? 0.92
-                        : 0.86
+                  fill={
+                    usedCount
+                      ? p.isUsed
+                        ? "var(--bm-used)"
+                        : "var(--bm-unused)"
+                      : p.color
                   }
                   stroke={
                     isCompared
@@ -1090,13 +1128,15 @@ function ScatterPlot({
 
       <div className="bm-chart-foot">
         <div className="bm-chart-status">
-          <VendorLegendItems
-            vendors={vendorLegend(points.map((p) => p.model.creatorName))}
-          />
-          <span className="bm-legend-item bm-legend-local">
-            <i />
-            任一设备用过
-          </span>
+          {usedCount ? (
+            <UsageLegend used={usedCount} total={points.length} />
+          ) : (
+            <VendorLegendItems
+              vendors={vendorLegend(
+                points.map((entry) => entry.model.creatorName),
+              )}
+            />
+          )}
           {(comparedIds?.size ?? 0) > 0 && (
             <span className="bm-legend-item bm-legend-compared">
               <i style={{ background: "var(--accent)" }} />

@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.51] - 2026-12-17
+
+- Model leaderboard charts now highlight models used on any synced device in green and show other models in gray when matches are available. Used bars have a separate green outline and a checkmark below the baseline.
+
 ## [0.1.50] - 2026-12-17
 
 - Model leaderboard: green checks on bars and green rings on scatter plots highlight models used on this device or any synced device. The usage filter, model details, and comparisons now include synced history.

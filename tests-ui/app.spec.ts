@@ -331,7 +331,15 @@ test("Benchmarks highlights synced usage across devices and filters the chart", 
   await openPage(page, "模型榜单");
   const used = page.locator('.bm-bar-col[data-used="true"]');
   await expect(used.locator(".bm-bar-xlabel")).toHaveText("beta");
-  await expect(used.locator(".bm-bar-country")).toContainText("✓");
+  await expect(used.locator(".bm-bar-used")).toBeVisible();
+  await expect(used.locator(".bm-used-rim")).toBeVisible();
+  await expect(used.locator('rect[fill="var(--bm-used)"]')).toHaveCount(1);
+  await expect(
+    page.locator(
+      '.bm-bar-col[data-used="false"] rect[fill="var(--bm-unused)"]',
+    ),
+  ).toHaveCount(1);
+  await expect(page.locator(".bm-bar-used")).toHaveCount(1);
   await page.getByRole("button", { name: /仅看我用过的/ }).click();
   await expect(page.locator(".bm-bar-col")).toHaveCount(1);
   await expect(used).toBeVisible();

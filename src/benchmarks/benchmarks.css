@@ -631,7 +631,8 @@
 
 /* Scatter Chart */
 .bm-chart-panel {
-  --bm-used: light-dark(#007453, #5ae6b0);
+  --bm-used: light-dark(#00835f, #45dfaa);
+  --bm-unused: light-dark(#adb4be, #545964);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -708,7 +709,7 @@
 }
 
 .bm-bar-col[data-used="true"] .bm-bar-country {
-  fill: #062f23;
+  fill: var(--bm-used);
 }
 
 .bm-bar-col[data-used="true"] .bm-bar-xlabel {
@@ -717,7 +718,7 @@
 }
 
 .bm-bar-country {
-  fill: var(--text);
+  fill: var(--text-secondary);
   font-size: 10px;
   font-weight: 650;
 }
@@ -859,13 +860,6 @@
   width: 8px;
   height: 8px;
   border-radius: 999px;
-}
-
-.bm-legend-local i {
-  width: 9px;
-  height: 9px;
-  border: 2px solid var(--bm-used);
-  background: transparent;
 }
 
 .bm-hover-readout {
