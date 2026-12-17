@@ -1670,3 +1670,63 @@
 .bm-cmp-score-cell .bm-bar-track {
   width: 54px;
 }
+
+.bm-usage-range {
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+}
+.bm-usage-key,
+.bm-usage-table .bm-usage-key {
+  color: var(--bm-used);
+  font-weight: 600;
+  font-size: 12px;
+}
+.bm-usage-line polyline {
+  filter: drop-shadow(0 1px 1px var(--surface));
+}
+.bm-usage-scroll {
+  max-height: 290px;
+  overflow: auto;
+}
+.bm-usage-table {
+  width: 100%;
+  border-spacing: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.bm-usage-table caption {
+  text-align: left;
+  color: var(--muted);
+  padding: 8px;
+  white-space: normal;
+}
+.bm-usage-table :is(td, th) {
+  text-align: right;
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.bm-usage-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  color: var(--text-secondary);
+}
+.bm-usage-table :is(td, th):nth-child(-n + 2) {
+  text-align: left;
+}
+.bm-usage-table tr.active {
+  background: color-mix(in srgb, var(--bm-used) 10%, transparent);
+}
+#observatory-root .bm-usage-table button {
+  padding: 0;
+  border: 0;
+  font: inherit;
+  color: var(--text);
+  background: transparent;
+  cursor: pointer;
+}

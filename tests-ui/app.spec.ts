@@ -368,6 +368,52 @@ test("Benchmarks highlights synced usage across devices and filters the chart", 
   await expect(used).toBeVisible();
 });
 
+test("Benchmarks links scores to usage metrics and date ranges", async ({
+  page,
+}) => {
+  await mockBenchmarkModels(
+    page,
+    ["alpha", "beta"].map((id, index) => ({
+      id,
+      name: id,
+      slug: id,
+      creatorName: "OpenAI",
+      intelligenceIndex: 60 - index,
+    })),
+  );
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op !== "dashboard" || !args.multiDevice || args.pageSize !== 1)
+      return route.fallback();
+    const models = [
+      {
+        model: "alpha",
+        requestCount: args.startDate ? 3 : 13,
+        totalTokens: 200,
+        totalCost: "2",
+      },
+      { model: "beta", requestCount: 7, totalTokens: 100, totalCost: "8" },
+    ];
+    await route.fulfill({ json: { result: { models } } });
+  });
+  await openPage(page, "模型榜单");
+  const chart = page.locator(".bm-chart-panel");
+  const row = chart.locator("tbody tr").first();
+  const rank = row.locator("td").nth(2);
+  await expect(rank).toHaveText("#2");
+  await expect(chart.locator(".bm-usage-line circle")).toHaveCount(2);
+  await chart.getByRole("button", { name: "Token", exact: true }).click();
+  await expect(rank).toHaveText("#1");
+  await chart.getByRole("button", { name: "费用", exact: true }).click();
+  await expect(rank).toHaveText("#2");
+  await row.getByRole("button").click();
+  await expect(chart.locator(".bm-hover-readout")).toContainText("20.0%");
+  await page.getByLabel("全部设备用量周期").selectOption("all");
+  await expect(row.locator("td").nth(3)).toHaveText("13");
+  await chart.getByRole("button", { name: "请求次数", exact: true }).click();
+  await expect(rank).toHaveText("#1");
+});
+
 test("Benchmarks marks model countries consistently across chart modes", async ({
   page,
 }) => {

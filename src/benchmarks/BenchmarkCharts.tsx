@@ -27,7 +27,27 @@ import {
 export type BenchmarkChartMode = "bar" | "price" | "speed";
 export type BarLimitOption = 20 | 35 | 0;
 
+const usageMetrics = {
+  requests: "请求次数",
+  totalTokens: "Token",
+  totalCostUsd: "费用",
+} as const;
+type UsageMetric = keyof typeof usageMetrics;
+function usageText(value: number, metric: UsageMetric) {
+  if (metric === "totalCostUsd")
+    return (
+      "$" +
+      value.toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: value < 1 ? 4 : 2,
+      })
+    );
+  return value.toLocaleString("en-US");
+}
 interface BenchmarkChartProps {
+  globalRanks: ReadonlyMap<string, number>;
+  usageReady: boolean;
+  rangeControl: React.ReactNode;
   models: BenchmarkModel[];
   dimension: BenchmarkDimensionKey;
   dimensionLabel: string;
@@ -143,6 +163,9 @@ const PLOT_W = SCATTER_W - PAD_L - PAD_R;
 const PLOT_H = SCATTER_H - PAD_T - PAD_B;
 
 export function BenchmarkChartsPanel({
+  globalRanks,
+  usageReady,
+  rangeControl,
   models,
   dimension,
   dimensionLabel,
@@ -155,6 +178,7 @@ export function BenchmarkChartsPanel({
   onlyCompared = false,
   localMatches,
 }: BenchmarkChartProps) {
+  const [metric, setMetric] = useState<UsageMetric>("requests");
   const [chartLimit, setChartLimit] = useState<BarLimitOption>(20);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const comparedCount = comparedIds?.size ?? 0;
@@ -203,6 +227,26 @@ export function BenchmarkChartsPanel({
               速度散点
             </button>
           </div>
+          {rangeControl}
+          {chartMode === "bar" && (
+            <div
+              className="markets-pill-group"
+              role="group"
+              aria-label="用量指标"
+            >
+              {(Object.keys(usageMetrics) as UsageMetric[]).map((key) => (
+                <button
+                  type="button"
+                  key={key}
+                  aria-pressed={metric === key}
+                  className={`markets-pill-btn ${metric === key ? "active" : ""}`}
+                  onClick={() => setMetric(key)}
+                >
+                  {usageMetrics[key]}
+                </button>
+              ))}
+            </div>
+          )}
           {!onlyCompared && (
             <div className="markets-pill-group">
               {(
@@ -228,6 +272,9 @@ export function BenchmarkChartsPanel({
 
       {chartMode === "bar" ? (
         <OfficialBarChart
+          metric={metric}
+          globalRanks={globalRanks}
+          usageReady={usageReady}
           models={models}
           dimension={dimension}
           dimensionLabel={dimensionLabel}
@@ -261,6 +308,9 @@ export function BenchmarkChartsPanel({
 }
 
 function OfficialBarChart({
+  metric,
+  globalRanks,
+  usageReady,
   models,
   dimension,
   dimensionLabel,
@@ -273,6 +323,9 @@ function OfficialBarChart({
   onToggleCompare,
   localMatches,
 }: {
+  metric: UsageMetric;
+  globalRanks: ReadonlyMap<string, number>;
+  usageReady: boolean;
   models: BenchmarkModel[];
   dimension: BenchmarkDimensionKey;
   dimensionLabel: string;
@@ -363,6 +416,22 @@ function OfficialBarChart({
     };
   }, [models, dimension, limit, localMatches, comparedIds, selectedId]);
 
+  const usageStats = useMemo(() => {
+    const entries = [...localMatches.entries()].sort(
+      (a, b) => b[1][metric] - a[1][metric],
+    );
+    const ranks = new Map<string, number>();
+    let total = 0,
+      rank = 0;
+    entries.forEach(([id, match], index) => {
+      const amount = match[metric];
+      if (amount <= 0) return;
+      total += amount;
+      if (!index || amount !== entries[index - 1][1][metric]) rank = index + 1;
+      ranks.set(id, rank);
+    });
+    return { total, ranks };
+  }, [localMatches, metric]);
   if (bars.length === 0) {
     return (
       <div className="bm-chart-empty">
@@ -383,7 +452,14 @@ function OfficialBarChart({
   );
 
   const padL = 104;
-  const padR = 24;
+  const values = bars.map((b) => localMatches.get(b.model.id)?.[metric] ?? 0);
+  const peak = Math.max(...values);
+  const step = Math.max(
+    metric === "totalCostUsd" ? 0.0001 : 1,
+    10 ** Math.floor(Math.log10(peak / 4)),
+  );
+  const axisMax = Math.max(1, Math.ceil(peak / (4 * step))) * 4 * step;
+  const padR = peak > 0 ? 78 : 24;
   const usedCount = bars.filter((bar) => bar.isUsed).length;
   const hasUsage = usedCount > 0;
   const usageRow = hasUsage ? 28 : 0;
@@ -409,9 +485,24 @@ function OfficialBarChart({
 
   const yPos = (val: number) => padT + (1 - val / maxY) * chartH;
 
+  const points = values.map((value, index) => ({
+    x: padL + actualSlot * (index + 0.5),
+    y: baseline - (chartH * value) / axisMax,
+  }));
+  const axisFormat = new Intl.NumberFormat("en-US", {
+    notation: "compact",
+    maximumSignificantDigits: 3,
+  });
+  const current = activeBar?.model.id;
+  const currentValue = current ? (localMatches.get(current)?.[metric] ?? 0) : 0;
   return (
     <div className="bm-scatter-wrap">
       <ChartCountryLegend id={legendId} countries={countries} showFlags />
+      {peak > 0 && (
+        <div className="bm-usage-key">
+          ━●━ 全部设备 · {usageMetrics[metric]}（右轴）
+        </div>
+      )}
       <div className="bm-bar-scroll">
         <svg
           className="bm-bar-svg"
@@ -419,7 +510,7 @@ function OfficialBarChart({
           height={totalH}
           viewBox={`0 0 ${svgW} ${totalH}`}
           role="img"
-          aria-label={`${dimensionLabel}柱形图`}
+          aria-label={`${dimensionLabel}柱形图${peak > 0 ? "，右轴为全部设备" + usageMetrics[metric] : ""}`}
           aria-describedby={legendId}
         >
           <defs>
@@ -621,6 +712,40 @@ function OfficialBarChart({
               </g>
             );
           })}
+          {peak > 0 && (
+            <g className="bm-usage-line" pointerEvents="none">
+              {[0, 1, 2, 3, 4].map((tick) => (
+                <text
+                  key={tick}
+                  x={svgW - padR + 10}
+                  y={baseline - (chartH * tick) / 4 + 4}
+                  fill="var(--bm-used)"
+                  fontSize={11}
+                >
+                  {metric === "totalCostUsd" ? "$" : ""}
+                  {axisFormat.format((axisMax * tick) / 4)}
+                </text>
+              ))}
+              <polyline
+                points={points.map((p) => p.x + "," + p.y).join(" ")}
+                fill="none"
+                stroke="var(--bm-used)"
+                strokeWidth={2.5}
+                strokeLinejoin="round"
+              />
+              {points.map((point, index) => (
+                <circle
+                  key={bars[index].model.id}
+                  cx={point.x}
+                  cy={point.y}
+                  r={bars[index].model.id === current ? 6 : 4}
+                  fill="var(--bm-used)"
+                  stroke="var(--surface)"
+                  strokeWidth={1.8}
+                />
+              ))}
+            </g>
+          )}
         </svg>
       </div>
 
@@ -647,6 +772,19 @@ function OfficialBarChart({
         {activeBar && (
           <div className="bm-hover-readout">
             <strong>{activeBar.model.name}</strong>
+            {usageReady && (
+              <span className="bm-usage-key">
+                能力 #{globalRanks.get(activeBar.model.id)} · 用量{" "}
+                {usageStats.ranks.has(activeBar.model.id)
+                  ? "#" + usageStats.ranks.get(activeBar.model.id)
+                  : "—"}{" "}
+                · {usageMetrics[metric]} {usageText(currentValue, metric)} ·
+                占比{" "}
+                {usageStats.total
+                  ? ((100 * currentValue) / usageStats.total).toFixed(1) + "%"
+                  : "—"}
+              </span>
+            )}
             <span>{benchmarkCreatorLabel(activeBar.model.creatorName)}</span>
             <span>
               {dimensionLabel} <b>{formatScore(activeBar.score)}</b>
@@ -673,6 +811,69 @@ function OfficialBarChart({
           </div>
         )}
       </div>
+      {usageReady && (
+        <div className="bm-usage-scroll">
+          <table className="bm-usage-table">
+            <caption>
+              图中模型 · 按等级匹配，{usageMetrics[metric]}
+              排名与占比按全部已匹配模型计算。等级缺失时按模型名估算。
+            </caption>
+            <thead>
+              <tr>
+                {[
+                  "能力排名",
+                  "模型",
+                  "用量排名",
+                  "请求次数",
+                  "Token",
+                  "费用",
+                ].map((label) => (
+                  <th
+                    key={label}
+                    scope="col"
+                    className={
+                      label === usageMetrics[metric] ? "bm-usage-key" : ""
+                    }
+                  >
+                    {label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {bars.map(({ model }) => {
+                const match = localMatches.get(model.id);
+                const rank = usageStats.ranks.get(model.id);
+                return (
+                  <tr
+                    key={model.id}
+                    className={current === model.id ? "active" : ""}
+                  >
+                    <td>#{globalRanks.get(model.id)}</td>
+                    <td>
+                      <button
+                        type="button"
+                        onClick={() => onSelectModel(model.id)}
+                      >
+                        {model.name}
+                      </button>
+                    </td>
+                    <td>{rank ? "#" + rank : "—"}</td>
+                    {(Object.keys(usageMetrics) as UsageMetric[]).map((key) => (
+                      <td
+                        key={key}
+                        className={metric === key ? "bm-usage-key" : ""}
+                      >
+                        {match ? usageText(match[key], key) : "—"}
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.53] - 2026-12-17
+
+- Model leaderboard: compare benchmark scores with requests, tokens, or cost across synced devices. Choose today, the last 7 or 30 days, or all time. Select a model to see its usage rank and share across matched models. The chart table lists both rankings and all three usage metrics.
+
 ## [0.1.52] - 2026-12-17
 
 - Restored vendor colors and legends in the model leaderboard's bar and scatter charts. Green outlines, checkmarks, and rings still identify models used on this device or any synced device.

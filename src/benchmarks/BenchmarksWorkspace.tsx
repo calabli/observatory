@@ -23,6 +23,8 @@ import {
   X,
 } from "lucide-react";
 import { usageCall } from "../native/usageClient";
+import { localDayStart, useLocalDayKey } from "../usage/useLocalDayKey";
+import { presetRange, RANGE_PRESETS } from "../usage/timeRange";
 import type { Dashboard } from "../usage/types";
 import { formatTokens } from "../usage/ui";
 import {
@@ -112,10 +114,17 @@ export function BenchmarksWorkspace() {
   });
 
   // Include synced device snapshots and invalidate with the other usage queries.
+  const [dayKey] = useLocalDayKey();
+  const [usageRange, setUsageRange] = useState<"today" | "7d" | "30d" | "all">(
+    "7d",
+  );
   const usageQuery = useQuery({
-    queryKey: ["usage", "benchmark-models", "all-devices"],
+    queryKey: ["usage", "benchmark-models", "all-devices", usageRange, dayKey],
     queryFn: () =>
       usageCall<Dashboard>("dashboard", {
+        ...(usageRange === "all"
+          ? {}
+          : presetRange(usageRange, localDayStart(dayKey), "open")),
         multiDevice: true,
         page: 1,
         pageSize: 1,
@@ -961,7 +970,10 @@ export function BenchmarksWorkspace() {
             >
               <div className="bm-kpi-label">
                 <Gauge size={13} />
-                全部设备已用模型
+                全部设备已用 ·{" "}
+                {usageRange === "all"
+                  ? "全部时间"
+                  : RANGE_PRESETS[usageRange].label}
               </div>
               <div className="bm-kpi-value">
                 {usageQuery.data ? summary.localCount + " 款" : "—"}
@@ -1263,6 +1275,24 @@ export function BenchmarksWorkspace() {
 
           {/* Official Bar Chart & Pareto Scatter Plot */}
           <BenchmarkChartsPanel
+            globalRanks={globalRankMap}
+            usageReady={Boolean(usageQuery.data)}
+            rangeControl={
+              <select
+                className="bm-usage-range"
+                aria-label="全部设备用量周期"
+                value={usageRange}
+                onChange={(e) =>
+                  setUsageRange(e.target.value as typeof usageRange)
+                }
+              >
+                {(["today", "7d", "30d", "all"] as const).map((key) => (
+                  <option key={key} value={key}>
+                    {key === "all" ? "全部时间" : RANGE_PRESETS[key].label}
+                  </option>
+                ))}
+              </select>
+            }
             models={filteredModels}
             dimension={activeDimKey}
             dimensionLabel={activeDimDef.label}
