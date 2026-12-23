@@ -3,7 +3,7 @@
 //! Strictly read-only, zero network calls, and never returns prompt text, secrets, or message
 //! bodies — only token counts, byte sizes, line counts, model/tool names, and home-shortened paths.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -541,19 +541,29 @@ fn audit_claude_dir(
         &|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"),
         &mut files,
     );
+    // A forked session starts with a copy of its parent's history. Reading the oldest file first
+    // leaves the copied messages with the session that produced them.
+    let mut files: Vec<_> = files
+        .into_iter()
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            (file_mtime_secs(&meta) >= cutoff_ts).then_some((path, meta))
+        })
+        .collect();
+    files.sort_by_cached_key(|(path, meta)| {
+        (
+            meta.created().or_else(|_| meta.modified()).ok(),
+            path.clone(),
+        )
+    });
 
     let mut files_scanned = 0usize;
-    let mut large_by_tool: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut sessions = Vec::new();
+    let mut audited = Vec::new();
+    // Both maps span all files: message and tool-result IDs are copied along with the history.
+    let mut messages: HashMap<String, (usize, ClaudeAuditTurn)> = HashMap::new();
+    let mut seen_tool_results: HashSet<String> = HashSet::new();
 
-    for path in files {
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let mtime = file_mtime_secs(&meta);
-        if mtime < cutoff_ts {
-            continue;
-        }
+    for (path, meta) in files {
         let Ok(file) = File::open(&path) else {
             continue;
         };
@@ -568,7 +578,6 @@ fn audit_claude_dir(
             file_bytes: meta.len(),
             ..Default::default()
         };
-        let mut messages: HashMap<String, ClaudeAuditTurn> = HashMap::new();
         let mut tool_id_to_name: HashMap<String, String> = HashMap::new();
         let mut file_large_by_tool: HashMap<String, (u64, u64)> = HashMap::new();
         let mut reader = BufReader::with_capacity(256 * 1024, file);
@@ -636,9 +645,13 @@ fn audit_claude_dir(
                         Some("tool_result")
                             if ts_opt.is_some_and(|ts| (cutoff_ts..=now_ts).contains(&ts)) =>
                         {
-                            let tname = blk_obj
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
+                            let tool_use_id = blk_obj.get("tool_use_id").and_then(Value::as_str);
+                            if tool_use_id
+                                .is_some_and(|id| !seen_tool_results.insert(id.to_string()))
+                            {
+                                continue;
+                            }
+                            let tname = tool_use_id
                                 .and_then(|id| tool_id_to_name.get(id))
                                 .map(String::as_str)
                                 .unwrap_or("unknown");
@@ -696,19 +709,37 @@ fn audit_claude_dir(
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
             {
-                if messages.get(id).is_none_or(|old| {
-                    prefer_claude_snapshot(turn.finished, turn.output, old.finished, old.output)
-                }) {
-                    messages.insert(id.to_string(), turn);
+                match messages.entry(id.to_string()) {
+                    Entry::Vacant(slot) => {
+                        slot.insert((audited.len(), turn));
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let old = &mut slot.get_mut().1;
+                        if prefer_claude_snapshot(
+                            turn.finished,
+                            turn.output,
+                            old.finished,
+                            old.output,
+                        ) {
+                            *old = turn;
+                        }
+                    }
                 }
             } else {
                 acc.add_turn(turn.model, turn.fresh, turn.read, turn.write, turn.output);
             }
         }
-        for turn in messages.into_values() {
-            acc.add_turn(turn.model, turn.fresh, turn.read, turn.write, turn.output);
-        }
+        audited.push((path, acc, file_large_by_tool));
+    }
 
+    for (owner, turn) in messages.into_values() {
+        audited[owner]
+            .1
+            .add_turn(turn.model, turn.fresh, turn.read, turn.write, turn.output);
+    }
+    let mut large_by_tool: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut sessions = Vec::new();
+    for (path, acc, file_large_by_tool) in audited {
         if acc.turns > 0 {
             for (tname, (calls, bytes)) in file_large_by_tool {
                 let entry = large_by_tool.entry(tname).or_insert((0, 0));
@@ -1692,6 +1723,58 @@ pub(crate) fn run_audit_with_roots(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn copied_history_of_a_forked_claude_session_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let project = home.join(".claude/projects/demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let now = Utc::now();
+        let message = |id: &str, session: &str| {
+            serde_json::json!({
+                "timestamp": (now - chrono::Duration::hours(1)).to_rfc3339(),
+                "sessionId": session,
+                "message": {
+                    "id": id, "model": "claude-opus-4-6", "stop_reason": "end_turn",
+                    "content": [{"type": "tool_result", "tool_use_id": format!("tool-{id}"), "content": "x".repeat(12_000)}],
+                    "usage": {"input_tokens": 100, "output_tokens": 10}
+                }
+            })
+            .to_string()
+        };
+        std::fs::write(
+            project.join("parent.jsonl"),
+            [message("m1", "parent"), message("m2", "parent")].join("\n"),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            project.join("fork.jsonl"),
+            [
+                message("m1", "fork"),
+                message("m2", "fork"),
+                message("m3", "fork"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let now_ts = now.timestamp();
+        let (summary, sessions, large_tools) =
+            audit_claude_dir(&home.join(".claude"), home, now_ts - 86_400, now_ts);
+        let summary = summary.unwrap();
+        assert_eq!(summary.turns, 3);
+        assert_eq!(summary.total_tokens, 330);
+        assert_eq!(large_tools.iter().map(|tool| tool.calls).sum::<u64>(), 3);
+        let turns = |id: &str| {
+            sessions
+                .iter()
+                .find(|session| session.session_id == id)
+                .map(|session| session.turns)
+        };
+        assert_eq!((turns("parent"), turns("fork")), (Some(2), Some(1)));
+    }
 
     #[test]
     fn audits_claude_codex_markdown_and_automations_read_only() {

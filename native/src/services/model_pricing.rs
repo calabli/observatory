@@ -51,6 +51,32 @@ pub struct ModelPricingInfo {
     pub output_cost_per_million: String,
     pub cache_read_cost_per_million: String,
     pub cache_creation_cost_per_million: String,
+    /// The four prices models.dev supplied when it last wrote this entry. The entry counts as
+    /// imported only while its prices still match them, so an edit made in the app or directly
+    /// in the file turns it into a manual price. An empty list marks a price saved by hand;
+    /// `None` is an entry from a version that did not record the origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_prices: Option<Vec<String>>,
+}
+
+impl ModelPricingInfo {
+    fn price_list(&self) -> Vec<String> {
+        vec![
+            self.input_cost_per_million.clone(),
+            self.output_cost_per_million.clone(),
+            self.cache_read_cost_per_million.clone(),
+            self.cache_creation_cost_per_million.clone(),
+        ]
+    }
+
+    /// Whether a background models.dev sync may replace this entry with `incoming`.
+    fn accepts_background_sync(&self, incoming: &Self) -> bool {
+        match &self.imported_prices {
+            Some(imported) => *imported == self.price_list(),
+            // Origin unknown: identical prices are safe to adopt, anything else may be manual.
+            None => self.price_list() == incoming.price_list(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +209,7 @@ fn normalize_pricing(entry: ModelPricingInfo) -> Result<ModelPricingInfo, AppErr
             "cache_creation_cost",
             &entry.cache_creation_cost_per_million,
         )?,
+        imported_prices: entry.imported_prices,
     })
 }
 
@@ -499,8 +526,11 @@ pub struct PricingKeyRef {
 pub struct BatchUpdateOptions {
     /// Do not resurrect global models recorded in `deleted_model_ids`.
     pub skip_deleted: bool,
-    /// Do not overwrite existing global models (preserves user manual price overrides during background sync).
+    /// Do not overwrite global prices the user set by hand (background sync). Prices that an
+    /// earlier sync imported are still refreshed.
     pub skip_existing: bool,
+    /// The entries come from models.dev rather than from the price editor.
+    pub imported: bool,
 }
 
 fn update_model_pricing_batch_inner(
@@ -516,7 +546,12 @@ fn update_model_pricing_batch_inner(
     let mut global_normalized = BTreeMap::new();
     let mut provider_normalized = BTreeMap::new();
     for entry in entries {
-        let entry = normalize_pricing(entry)?;
+        let mut entry = normalize_pricing(entry)?;
+        entry.imported_prices = Some(if options.imported {
+            entry.price_list()
+        } else {
+            Vec::new()
+        });
         if let Some(provider_id) = entry.provider_id.clone() {
             provider_normalized.insert((provider_id, entry.model_id.clone()), entry);
         } else {
@@ -583,10 +618,10 @@ fn update_model_pricing_batch_inner(
                 if options.skip_deleted && deleted_set.contains(&entry.model_id) {
                     return false;
                 }
-                if options.skip_existing && file_models.contains_key(&entry.model_id) {
-                    return false;
-                }
-                true
+                !options.skip_existing
+                    || file_models
+                        .get(&entry.model_id)
+                        .is_none_or(|existing| existing.accepts_background_sync(entry))
             })
             .collect();
         let updated_global_ids = effective_global_entries
@@ -693,7 +728,16 @@ pub fn update_model_pricing_batch(
     db: &Database,
     entries: Vec<ModelPricingInfo>,
 ) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, entries, true, None, BatchUpdateOptions::default())
+    update_model_pricing_batch_inner(
+        db,
+        entries,
+        true,
+        None,
+        BatchUpdateOptions {
+            imported: true,
+            ..BatchUpdateOptions::default()
+        },
+    )
 }
 
 pub fn update_model_pricing_batch_with_options(
@@ -804,7 +848,72 @@ mod tests {
             output_cost_per_million: "5".to_string(),
             cache_read_cost_per_million: "0.1".to_string(),
             cache_creation_cost_per_million: "1.5".to_string(),
+            imported_prices: None,
         }
+    }
+
+    #[test]
+    #[serial]
+    fn background_sync_refreshes_imported_prices_but_keeps_manual_ones() {
+        with_test_home(|db, path| {
+            let background = BatchUpdateOptions {
+                skip_deleted: true,
+                skip_existing: true,
+                imported: true,
+            };
+            let priced = |input: &str| {
+                let mut entry = sample_pricing();
+                entry.input_cost_per_million = input.to_string();
+                entry
+            };
+            let sync = |input: &str| {
+                update_model_pricing_batch_with_options(db, vec![priced(input)], background)
+                    .expect("background sync")
+            };
+            let stored = || -> String {
+                db.conn
+                    .lock()
+                    .expect("lock test database")
+                    .query_row(
+                        "SELECT input_cost_per_million FROM model_pricing WHERE model_id = ?1",
+                        params!["custom-model"],
+                        |row| row.get(0),
+                    )
+                    .expect("query pricing")
+            };
+
+            // An imported price follows models.dev.
+            sync("1");
+            sync("2");
+            assert_eq!(stored(), "2");
+
+            // A price saved in the app stays, even after models.dev matched it once.
+            update_model_pricing(db, priced("9")).expect("manual price");
+            sync("9");
+            sync("3");
+            assert_eq!(stored(), "9");
+
+            // A manual sync takes over again, then an edit in the file makes it manual.
+            update_model_pricing_batch(db, vec![priced("4")]).expect("manual sync");
+            sync("5");
+            assert_eq!(stored(), "5");
+            let mut file = read_file_unlocked().expect("read").expect("file");
+            file.models[0].input_cost_per_million = "7".to_string();
+            write_file_unlocked(&file).expect("edit file");
+            sync("6");
+            assert_eq!(stored(), "7");
+
+            // Entries of older versions: adopted when identical, otherwise left alone.
+            let mut file = read_file_unlocked().expect("read").expect("file");
+            file.models[0].imported_prices = None;
+            write_file_unlocked(&file).expect("legacy file");
+            sync("8");
+            assert_eq!(stored(), "7");
+            sync("7");
+            sync("8");
+            assert_eq!(stored(), "8");
+            assert!(path.exists());
+        });
     }
 
     #[test]
@@ -910,7 +1019,8 @@ mod tests {
                 .iter()
                 .find(|entry| entry.model_id == "custom-model")
                 .expect("saved synced pricing");
-            assert_eq!(saved, &synced);
+            assert_eq!(saved.price_list(), synced.price_list());
+            assert_eq!(saved.imported_prices, Some(synced.price_list()));
         });
     }
 
@@ -1294,6 +1404,7 @@ mod tests {
                     output_cost_per_million: "2".to_string(),
                     cache_read_cost_per_million: "0".to_string(),
                     cache_creation_cost_per_million: "0".to_string(),
+                    imported_prices: None,
                 },
             )
             .expect("seed provider price");
@@ -1309,6 +1420,7 @@ mod tests {
                     output_cost_per_million: "4".to_string(),
                     cache_read_cost_per_million: "0".to_string(),
                     cache_creation_cost_per_million: "0".to_string(),
+                    imported_prices: None,
                 },
                 Some(PricingKeyRef {
                     provider_id: Some("openrouter".to_string()),

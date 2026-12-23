@@ -936,6 +936,34 @@ test("Usage quota distinguishes a failed read from a zero balance", async ({
   await expect(quota).toContainText("$0.00 / $100.00 (0.0%)");
 });
 
+test("Usage never shows the previous range's figures under a new range", async ({
+  page,
+}) => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let firstStart: number | undefined;
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op !== "dashboard" || args.pageSize === 1) return route.fallback();
+    firstStart ??= args.startDate;
+    const changed = args.startDate !== firstStart;
+    const response = await route.fetch();
+    const body = await response.json();
+    body.result.summary.totalCost = changed ? "77" : "11";
+    if (changed) await held;
+    await route.fulfill({ response, json: body });
+  });
+  await openPage(page, "AI 用量");
+  const cost = page.locator(".usage-metric-strip");
+  await page.getByLabel("统计时间").selectOption("today");
+  await expect(cost).toContainText("$11.00");
+  await page.getByLabel("统计时间").selectOption("7d");
+  await expect(cost).not.toContainText("$11.00");
+  await expect(cost).toContainText("—");
+  release();
+  await expect(cost).toContainText("$77.00");
+});
+
 test("Overview ranks exact model IDs for the chosen time and device scope", async ({
   page,
 }) => {
@@ -1016,7 +1044,7 @@ test("Overview ranks exact model IDs for the chosen time and device scope", asyn
   await expect(firstModel).toHaveText("fixture/model-v1");
   await expect(panel.locator("tfoot")).toContainText("$10.00");
   await expect(panel.locator("tbody tr")).toHaveCount(6);
-  await panel.getByRole("button", { name: "显示全部 7 个模型" }).click();
+  await panel.getByRole("button", { name: "显示全部 7 项" }).click();
   await expect(panel.locator("tbody tr")).toHaveCount(7);
   await panel.getByRole("button", { name: "收起", exact: true }).click();
   expect(scopes[0]).toEqual({ startDate: bounds.today, multiDevice: false });
@@ -1131,6 +1159,7 @@ test("Overview includes cached tokens and the tray offers only paired devices", 
   await expect(options.first()).toHaveText("全部设备 · 2 台");
   await expect(options.last()).toContainText("已配对");
   await expect(page.getByText("等待配对")).toHaveCount(0);
+  await page.getByRole("tab", { name: "应用用量" }).click();
   await expect(page.getByText("费用前三 · USD")).toBeVisible();
   const open = page.getByRole("button", { name: "打开观测台" });
   await expect(open).toHaveCSS("background-color", "rgb(245, 245, 247)");
@@ -2030,6 +2059,11 @@ test("The top bar shows total expense shares and counts paired peers", async ({
   await expect(
     page.getByText("全部设备 · 2 台", { exact: true }).first(),
   ).toBeVisible();
+  await page
+    .getByRole("tablist", { name: "构成维度" })
+    .getByRole("tab")
+    .last()
+    .click();
   const other = page.locator(".tb-app-row").filter({ hasText: "其他" });
   await expect(other).toContainText("10%");
   await expect(other).toContainText("$10.00");

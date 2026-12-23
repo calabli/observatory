@@ -14,6 +14,7 @@ import {
   aggregateEffortTotals,
   buildModelSeries,
   buildStackedModelSeries,
+  MAX_STACKED_BARS,
   effortColor,
   extractTokenParts,
   groupEffortsByModel,
@@ -217,7 +218,7 @@ export function ModelStackedSvg({
                     className={"mu-bar-seg" + (dimmed ? " is-dimmed" : "")}
                   >
                     <title>
-                      {bar.label} · {seg.label}：
+                      {bar.title} · {seg.label}：
                       {formatModelMetric(seg.value, metric)} (
                       {seg.pct.toFixed(1)}%)
                     </title>
@@ -275,7 +276,7 @@ export const ModelUsageSection = memo(function ModelUsageSection({
   );
 
   const stackedBars = useMemo(
-    () => buildStackedModelSeries(modelTrends, series, metric, 31),
+    () => buildStackedModelSeries(modelTrends, series, metric),
     [modelTrends, series, metric],
   );
 
@@ -410,6 +411,8 @@ export const ModelUsageSection = memo(function ModelUsageSection({
                   <h3>按模型切分的时间趋势</h3>
                   <small className="muted">
                     点击图例高亮单模型，悬停柱体查看该时段各模型消耗
+                    {modelTrends.length > MAX_STACKED_BARS &&
+                      "；范围较长，每根柱体合并多天"}
                   </small>
                 </div>
                 <div className="segmented" role="group" aria-label="堆叠方式">
@@ -476,7 +479,7 @@ export const ModelUsageSection = memo(function ModelUsageSection({
                 {hoveredBar ? (
                   <>
                     <span className="mu-readout-detail">
-                      <b>{hoveredBar.label}</b>：
+                      <b>{hoveredBar.title}</b>：
                       {hoveredBar.segments.length > 0
                         ? hoveredBar.segments
                             .slice(0, 3)

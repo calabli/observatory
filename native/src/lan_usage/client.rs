@@ -563,7 +563,48 @@ async fn fetch_peer_fingerprint(
     }
 }
 
+/// How long after answering a pairing request a 403 from the initiator is not a revocation.
+const PAIRING_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+static RECENT_PAIRINGS: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The initiator stores our grant only after it received the pairing response, and its database
+/// may be busy with an import. Until then it answers 403 although nothing was revoked.
+pub(crate) fn note_accepted_pairing(device_id: &str) {
+    let mut recent = RECENT_PAIRINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    recent.retain(|_, at| at.elapsed() < PAIRING_GRACE);
+    recent.insert(device_id.to_string(), std::time::Instant::now());
+}
+
+fn in_pairing_grace(device_id: &str) -> bool {
+    RECENT_PAIRINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(device_id)
+        .is_some_and(|at| at.elapsed() < PAIRING_GRACE)
+}
+
+/// First pull after answering a pairing request: retries while the initiator still answers 403.
+pub(crate) async fn sync_after_pairing(db: &Arc<Database>, device_id: &str) {
+    let mut delay = std::time::Duration::from_millis(600);
+    loop {
+        tokio::time::sleep(delay).await;
+        match sync_device(db, device_id).await {
+            Err(AppError::HttpStatus { status: 403, .. }) if in_pairing_grace(device_id) => {
+                delay = (delay * 2).min(std::time::Duration::from_secs(20));
+            }
+            _ => return,
+        }
+    }
+}
+
 fn clear_revoked_token(db: &Database, device_id: &str, token: &str) -> Result<(), AppError> {
+    if in_pairing_grace(device_id) {
+        return Ok(());
+    }
     let conn = crate::database::lock_conn!(db.conn);
     conn.execute(
         "DELETE FROM settings WHERE key = ?1 AND value = ?2",
@@ -602,6 +643,29 @@ pub async fn sync_all(db: &Arc<Database>) -> Vec<(String, Result<usize, String>)
         out.push((device.device_id.clone(), result));
     }
     out
+}
+
+#[cfg(test)]
+mod pairing_grace_tests {
+    use super::*;
+
+    #[test]
+    fn a_403_right_after_pairing_keeps_the_token() {
+        let db = Database::memory().unwrap();
+        let stored = |peer: &str| {
+            db.get_setting(&format!("lan_outgoing_token_v1:{peer}"))
+                .unwrap()
+        };
+        for peer in ["grace-new-peer", "grace-old-peer"] {
+            db.set_setting(&format!("lan_outgoing_token_v1:{peer}"), "token")
+                .unwrap();
+        }
+        note_accepted_pairing("grace-new-peer");
+        clear_revoked_token(&db, "grace-new-peer", "token").unwrap();
+        clear_revoked_token(&db, "grace-old-peer", "token").unwrap();
+        assert_eq!(stored("grace-new-peer").as_deref(), Some("token"));
+        assert_eq!(stored("grace-old-peer"), None);
+    }
 }
 
 #[cfg(test)]

@@ -185,31 +185,53 @@ export interface StackedBucketSegment {
 
 export interface StackedTrendBar {
   date: string;
+  /** Axis label: the first bucket of the bar. */
   label: string;
+  /** Full label: the whole period when the bar combines several buckets. */
+  title: string;
   total: number;
   segments: StackedBucketSegment[];
 }
+
+/** Longest series the trend chart draws one bar per bucket; more are combined. */
+export const MAX_STACKED_BARS = 31;
 
 export function buildStackedModelSeries(
   buckets: readonly ModelTrendBucket[],
   series: readonly ModelSeriesMeta[],
   metric: ModelUsageMetric,
-  maxBars = 31,
+  maxBars = MAX_STACKED_BARS,
 ): StackedTrendBar[] {
-  const trimmed =
-    buckets.length > maxBars
-      ? buckets.slice(buckets.length - maxBars)
-      : buckets;
-  const hourly = trimmed.some(
-    (b) => b.date.includes("T") && !b.date.includes("T00:00:00"),
-  );
+  // Hourly series never exceed one day; a daily one can start at 01:00 on a clock change.
+  const hourly =
+    buckets.length <= 25 &&
+    buckets.some((b) => b.date.includes("T") && !b.date.includes("T00:00:00"));
   const topIds = new Set(
     series.filter((s) => s.id !== OTHER_MODELS_ID).map((s) => s.id),
   );
 
-  return trimmed.map((bucket) => {
+  const spansYears =
+    buckets.length > 0 &&
+    buckets[0].date.slice(0, 4) !==
+      buckets[buckets.length - 1].date.slice(0, 4);
+  const fullLabel = (date: string) =>
+    (spansYears && !hourly ? `${date.slice(0, 4)}/` : "") +
+    formatBucketLabel(date, hourly);
+
+  // Combine neighbouring buckets of a long range, so the bars still add up to its total.
+  const barCount = Math.min(buckets.length, Math.max(1, maxBars));
+  const groups = Array.from({ length: barCount }, (_, i) =>
+    buckets.slice(
+      Math.floor((i * buckets.length) / barCount),
+      Math.floor(((i + 1) * buckets.length) / barCount),
+    ),
+  );
+
+  return groups.map((group) => {
+    const first = group[0].date;
+    const last = group[group.length - 1].date;
     const byId = new Map<string, number>();
-    for (const slice of bucket.models) {
+    for (const slice of group.flatMap((bucket) => bucket.models)) {
       const targetId = topIds.has(slice.model) ? slice.model : OTHER_MODELS_ID;
       byId.set(
         targetId,
@@ -230,8 +252,12 @@ export function buildStackedModelSeries(
       })
       .filter((seg) => seg.value > 0);
     return {
-      date: bucket.date,
-      label: formatBucketLabel(bucket.date, hourly),
+      date: first,
+      label: formatBucketLabel(first, hourly),
+      title:
+        first === last
+          ? fullLabel(first)
+          : `${fullLabel(first)} – ${fullLabel(last)}`,
       total,
       segments,
     };

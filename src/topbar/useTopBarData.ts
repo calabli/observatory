@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  keepPreviousData,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { usageCall } from "../native/usageClient";
+import { keepSelectionData } from "../lib/keepSelectionData";
 import {
   USAGE_PUSHED,
   useUsageDataEvents,
@@ -184,6 +181,19 @@ export function useTopBarData({
   const needModels = expanded;
   const cycleApp = cycleRange ? activePlan.appType || undefined : undefined;
 
+  // A rolling window moves with every clock tick, so it is identified by its length.
+  const cycleSelection = JSON.stringify([
+    config.scope,
+    activePlan.id,
+    activePlan.appType,
+    activePlan.type === "rolling"
+      ? activePlan.rollingHours
+      : [cycleWindow.startDate, cycleWindow.endDate],
+  ]);
+  const statsSelection = cycleRange
+    ? cycleSelection
+    : JSON.stringify([config.scope, config.range, dayKey]);
+
   const stats = useQuery({
     queryKey: [
       "top-bar",
@@ -196,6 +206,7 @@ export function useTopBarData({
       needModels,
       queryBounds,
       cycleApp,
+      statsSelection,
     ],
     queryFn: () =>
       usageCall<TopBarData>("tray_dashboard", {
@@ -208,7 +219,7 @@ export function useTopBarData({
         appType: cycleApp,
       }),
     enabled: live && !!status.data && (!cycleRange || !!cyclesQuery.data),
-    placeholderData: keepPreviousData,
+    placeholderData: keepSelectionData(statsSelection),
     // The hourly spend slides with time even without new records.
     refetchInterval: live
       ? hiddenNow
@@ -232,6 +243,7 @@ export function useTopBarData({
       cycleWindow.startDate,
       cycleWindow.endDate,
       dayKey,
+      cycleSelection,
     ],
     queryFn: () =>
       usageCall<TopBarData>("tray_dashboard", {
@@ -246,7 +258,7 @@ export function useTopBarData({
       !!status.data &&
       !cycleRange &&
       (config.modules.quota || expanded),
-    placeholderData: keepPreviousData,
+    placeholderData: keepSelectionData(cycleSelection),
     refetchInterval: live
       ? hiddenNow || USAGE_PUSHED
         ? 120_000
@@ -380,10 +392,10 @@ export function useTopBarData({
       });
     }
     const bars = buildStackedModelSeries(
-      stats.data?.modelTrends ?? [],
+      // The same latest buckets as the token trend beside it.
+      (stats.data?.modelTrends ?? []).slice(-10),
       series,
       "cost",
-      10,
     );
     const eff = aggregateEffortTotals(stats.data?.modelEfforts ?? [], "cost");
     return {

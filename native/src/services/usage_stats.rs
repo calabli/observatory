@@ -1670,8 +1670,19 @@ impl Database {
             total_cost += cost;
         }
         report.total_cost = format!("{total_cost:.6}");
-        report.model_efforts =
-            Self::model_effort_stats_impl(conn, start, Some(end), None, None, None, None, false)?;
+        // The rows above are keyed by the recorded model ID, so the efforts have to be as well:
+        // the page joins the two by name.
+        report.model_efforts = Self::model_effort_stats_grouped(
+            conn,
+            start,
+            Some(end),
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+        )?;
         Ok(report)
     }
 
@@ -3491,6 +3502,33 @@ impl Database {
         reasoning_effort: Option<&str>,
         with_medians: bool,
     ) -> Result<Vec<ModelEffortStats>, AppError> {
+        Self::model_effort_stats_grouped(
+            conn,
+            start_date,
+            end_date,
+            app_type,
+            provider_name,
+            model,
+            reasoning_effort,
+            with_medians,
+            false,
+        )
+    }
+
+    /// `by_recorded_model` groups by the model ID recorded in the usage row instead of the
+    /// effective pricing model.
+    #[allow(clippy::too_many_arguments)]
+    fn model_effort_stats_grouped(
+        conn: &Connection,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        with_medians: bool,
+        by_recorded_model: bool,
+    ) -> Result<Vec<ModelEffortStats>, AppError> {
         let mut detail_conditions = vec![effective_usage_log_filter_for_range(
             conn, "l", start_date, end_date,
         )?];
@@ -3569,8 +3607,11 @@ impl Database {
         let real_total_rollup = real_total_tokens_sql("r");
         let fresh_input_detail = fresh_input_sql("l");
         let fresh_input_rollup = fresh_input_sql("r");
-        let detail_model = effective_model_sql("l");
-        let rollup_model = effective_model_sql("r");
+        let (detail_model, rollup_model) = if by_recorded_model {
+            ("l.model".to_string(), "r.model".to_string())
+        } else {
+            (effective_model_sql("l"), effective_model_sql("r"))
+        };
         let detail_effort = "COALESCE(NULLIF(LOWER(TRIM(l.reasoning_effort)), ''), '')";
         let speed_ok = speed_eligible_sql("l");
         let est_ok = speed_estimate_eligible_sql("l");

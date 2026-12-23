@@ -795,12 +795,8 @@ async fn pair_handler(
     };
     let db = state.db.clone();
     let peer = req.device_id.clone();
-    tokio::spawn(async move {
-        // Give the initiator a moment to persist our reverse grant after receiving HTTP 200
-        // so our first reverse pull does not race ahead and trip 403.
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        let _ = super::client::sync_device(&db, &peer).await;
-    });
+    super::client::note_accepted_pairing(&peer);
+    tokio::spawn(async move { super::client::sync_after_pairing(&db, &peer).await });
     Ok(Json(serde_json::json!({"token": token})))
 }
 /// Validate a pairing token and return the peer device_id. Reading the settings needs the connection lock, so it goes to the blocking thread pool.

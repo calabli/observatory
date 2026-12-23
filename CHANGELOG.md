@@ -6,6 +6,16 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.55] - 2026-12-23
+
+- Model prices: the automatic models.dev sync updates prices it imported earlier and still leaves prices you set yourself alone. For models imported by older versions whose price has changed since, run one manual sync.
+- Usage and top bar: switching app, device, range or plan no longer shows the previous selection's figures under the new label while the data loads.
+- Usage: the model trend chart covers the whole range. Long ranges combine several days into one bar instead of dropping everything before the last 31 days.
+- Overview: models that share a price entry show their reasoning-effort breakdown again.
+- Token audit: history copied into a forked Claude session is counted once.
+- Devices: a newly paired device is no longer unpaired when its first sync arrives before the other side has finished saving the pairing.
+- Markets: all-time highs and lows are corrected after a stock split. During a CoinGecko outage, charts no longer switch to an unrelated coin with the same ticker.
+
 ## [0.1.54] - 2026-12-17
 
 - The model leaderboard now defaults to all-time usage across synced devices. Hover over a usage line point or scatter point to see requests, tokens, and cost together. Token counts use compact K, M, and B units in charts and tables.

@@ -1616,6 +1616,7 @@ impl UsageBackend {
                                 output_cost_per_million: r.get(4)?,
                                 cache_read_cost_per_million: r.get(5)?,
                                 cache_creation_cost_per_million: r.get(6)?,
+                                imported_prices: None,
                             })
                         })?;
                         for row in rows {
@@ -1639,6 +1640,7 @@ impl UsageBackend {
                                 output_cost_per_million: r.get(3)?,
                                 cache_read_cost_per_million: r.get(4)?,
                                 cache_creation_cost_per_million: r.get(5)?,
+                                imported_prices: None,
                             })
                         })?;
                         for row in rows {
@@ -1691,6 +1693,8 @@ impl UsageBackend {
                         .get("skipExisting")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    // Only the models.dev sync and catalog import use the batch call.
+                    imported: true,
                 };
                 self.call_blocking(move |db| {
                     to_json(model_pricing::update_model_pricing_batch_with_options(
@@ -2627,7 +2631,16 @@ mod tests {
             assert_eq!(models[0]["totalCost"], model_a_cost);
             assert!(models[0]["inputTokens"].as_u64().unwrap() > 0);
             assert!(models[0]["outputTokens"].as_u64().unwrap() > 0);
-            assert!(report["modelEfforts"].is_array());
+            let effort_models: std::collections::BTreeSet<&str> = report["modelEfforts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["model"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                effort_models.into_iter().collect::<Vec<_>>(),
+                ["model-a", "model-b"]
+            );
             assert_eq!(models[1]["modelId"], "model-b");
 
             let expected_effective = if multi { 2 } else { 1 };

@@ -130,3 +130,26 @@ test("aggregateEffortTotals rolls up reasoning efforts and computes high-tier sh
   const grouped = groupEffortsByModel(efforts);
   assert.equal(grouped.get("sonnet")?.length, 2);
 });
+
+test("buildStackedModelSeries combines long ranges so the bars add up to the total", () => {
+  const models = [
+    { model: "opus", totalCost: "120", totalTokens: 120, requestCount: 120 },
+  ];
+  const { series, total } = buildModelSeries(models, "cost", (id) => id, 5);
+  const day = (i) =>
+    new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10);
+  const buckets = Array.from({ length: 120 }, (_, i) => ({
+    date: `${day(i)}T00:00:00+08:00`,
+    models: [
+      { model: "opus", totalCost: "1", totalTokens: 1, requestCount: 1 },
+    ],
+  }));
+  const bars = buildStackedModelSeries(buckets, series, "cost");
+  assert.equal(bars.length, 31);
+  assert.equal(
+    bars.reduce((sum, bar) => sum + bar.total, 0),
+    total,
+  );
+  assert.equal(bars[0].title, "01/01 – 01/03");
+  assert.ok(bars.at(-1).title.endsWith("04/30"));
+});

@@ -14,12 +14,7 @@ import {
   type UsageScope,
 } from "./usageShared";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  keepPreviousData,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   customTimeRange,
   parseRangePreset,
@@ -38,6 +33,7 @@ import type { UsageSummary } from "../types/usage";
 import { useLocalDayKey } from "./useLocalDayKey";
 import { formatMoney, formatTokens, friendlyError, UsageDialog } from "./ui";
 import { syncModelsDevPricingOnStartup } from "../lib/modelsDevAutoSync";
+import { keepSelectionData } from "../lib/keepSelectionData";
 import { effortLabel } from "./effortDisplay";
 import { modelDisplayName } from "./modelDisplay";
 import {
@@ -306,8 +302,30 @@ function UsageWorkspaceImpl({
     page,
     pageSize: size,
   };
+  // A rolling window moves with every clock tick, so it is identified by its length.
+  const cycleIdentity =
+    activeCyclePlan.type === "rolling"
+      ? `rolling:${activeCyclePlan.rollingHours}:${cycleOffset}`
+      : `${activeCycleWindow.startDate}-${activeCycleWindow.endDate}`;
+  const scopeSelection = [scope, activeDevices, app, provider, model, effort];
+  const dashboardSelection = JSON.stringify([
+    range,
+    range === "cycle"
+      ? [activeCyclePlan.id, cycleIdentity]
+      : range === "custom"
+        ? [customStart, customEnd]
+        : dayKey,
+    scopeSelection,
+  ]);
   const dashboard = useQuery({
-    queryKey: ["usage", "dashboard", range, dayKey, filters],
+    queryKey: [
+      "usage",
+      "dashboard",
+      range,
+      dayKey,
+      filters,
+      dashboardSelection,
+    ],
     queryFn: () => {
       const liveBounds =
         range === "custom" || range === "cycle"
@@ -319,7 +337,7 @@ function UsageWorkspaceImpl({
       });
     },
     enabled: !!status.data && validPeriod && !noSelectedDevices,
-    placeholderData: keepPreviousData,
+    placeholderData: keepSelectionData(dashboardSelection),
     staleTime: 5000,
     refetchOnWindowFocus: false,
     retry: false,
@@ -338,6 +356,12 @@ function UsageWorkspaceImpl({
   const historyKey = historyWindows
     .map((w) => `${w.window.startDate}-${w.window.endDate}`)
     .join(",");
+  const historySelection = JSON.stringify([
+    activeCyclePlan.id,
+    historyWindows[0].offset,
+    activeCyclePlan.type === "rolling" ? cycleIdentity : historyKey,
+    scopeSelection,
+  ]);
   const cycleHistory = useQuery({
     queryKey: [
       "usage",
@@ -350,6 +374,7 @@ function UsageWorkspaceImpl({
       model,
       effort,
       historyKey,
+      historySelection,
     ],
     queryFn: () =>
       usageCall<UsageSummary[]>("usage_cycle_history", {
@@ -365,7 +390,7 @@ function UsageWorkspaceImpl({
         deviceIds: scope === "multi" ? (activeDevices ?? undefined) : undefined,
       }),
     enabled: !!status.data && range === "cycle" && !noSelectedDevices,
-    placeholderData: keepPreviousData,
+    placeholderData: keepSelectionData(historySelection),
     staleTime: 5000,
     refetchOnWindowFocus: false,
     retry: false,

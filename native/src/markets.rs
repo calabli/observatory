@@ -426,6 +426,9 @@ pub struct PriceExtremes {
     pub atl: f64,
     pub atl_ts: Option<i64>,
     pub fetched_at: i64,
+    /// The source did not cover the whole price history, so the cached extremes may lie outside it.
+    #[serde(skip)]
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1752,6 +1755,9 @@ async fn fetch_yahoo_quote(
     fallback_name: &str,
     max_points: usize,
 ) -> Result<StockQuote, String> {
+    if yahoo_ticker_collides(symbol) {
+        return Err("行情源暂不可用，请稍后重试".into());
+    }
     let (meta, points) = fetch_yahoo_chart_raw(symbol, "1d", false).await?;
     let market = detect_market(symbol).to_string();
     let price = meta["regularMarketPrice"]
@@ -2290,6 +2296,58 @@ fn parse_coinpaprika_tickers(bytes: &[u8]) -> HashMap<String, CryptoMarketSnap> 
     out
 }
 
+/// CoinPaprika entries have no CoinGecko ID, and without one the CoinGecko charts stop working
+/// until the cache expires. Keep the IDs of the previous snapshot; a coin that CoinPaprika does
+/// not list stays as an ID-only entry without quotes.
+fn carry_over_coingecko_ids(
+    parsed: &mut HashMap<String, CryptoMarketSnap>,
+    known: &HashMap<String, CryptoMarketSnap>,
+) {
+    for (symbol, old) in known {
+        if old.coingecko_id.is_none() {
+            continue;
+        }
+        parsed
+            .entry(symbol.clone())
+            .and_modify(|snap| snap.coingecko_id.clone_from(&old.coingecko_id))
+            .or_insert_with(|| CryptoMarketSnap {
+                price: None,
+                market_cap: None,
+                turnover_24h: None,
+                change_24h: None,
+                change_pct_24h: None,
+                high_24h: None,
+                low_24h: None,
+                ..old.clone()
+            });
+    }
+}
+
+/// Coins whose bare `{BASE}-USD` ticker on Yahoo belongs to an unrelated coin.
+const YAHOO_COLLIDING_CRYPTO: &[&str] = &[
+    "HYPE", "MNT", "UNI", "TON", "ARB", "SUI", "APT", "PEPE", "GRT", "STX", "TAO", "IMX", "COMP",
+    "JUP", "POL",
+];
+
+/// Tickers with Yahoo's own numeric suffix (`TON11419-USD`) are unambiguous and stay allowed.
+fn yahoo_ticker_collides(symbol: &str) -> bool {
+    let upper = symbol.trim().to_ascii_uppercase();
+    upper.split_once('-').is_some_and(|(base, quote)| {
+        quote.starts_with("USD") && YAHOO_COLLIDING_CRYPTO.contains(&base)
+    })
+}
+
+/// Yahoo history of a coin, refused for the tickers known to be another coin there.
+async fn fetch_yahoo_crypto_chart_raw(
+    symbol: &str,
+    range: &str,
+) -> Result<(Value, Vec<ChartPoint>), String> {
+    if yahoo_ticker_collides(symbol) {
+        return Err("行情源暂不可用，请稍后重试".into());
+    }
+    fetch_yahoo_chart_raw(symbol, range, false).await
+}
+
 /// Cached Top-250 crypto market snapshot (market cap, circulating supply, ATH/ATL, fallback quotes).
 /// Returns `(map, quotes_fresh)` where `quotes_fresh` indicates the snapshot is recent enough
 /// to serve fallback prices for coins not listed on Binance.
@@ -2326,9 +2384,12 @@ async fn fetch_crypto_meta_cached() -> (HashMap<String, CryptoMarketSnap>, bool)
         let url = "https://api.coinpaprika.com/v1/tickers?limit=250";
         match traced_get_bytes("CoinPaprika 市值", url, None).await {
             Ok(bytes) if !looks_blocked(&bytes) => {
-                let parsed = parse_coinpaprika_tickers(&bytes);
+                let mut parsed = parse_coinpaprika_tickers(&bytes);
                 if !parsed.is_empty() {
                     coinpaprika_report(true);
+                    if let Some((_, known)) = &cached {
+                        carry_over_coingecko_ids(&mut parsed, known);
+                    }
                     if let Ok(mut guard) = crypto_meta_cache().lock() {
                         *guard = Some((std::time::Instant::now(), parsed.clone()));
                     }
@@ -3123,7 +3184,7 @@ pub async fn fetch_chart(symbol: &str, range: &str) -> Result<StockChartDetail, 
                 fifty_two_week_low: None,
             });
         }
-        let (meta, points) = fetch_yahoo_chart_raw(sym, range, false)
+        let (meta, points) = fetch_yahoo_crypto_chart_raw(sym, range)
             .await
             .map_err(AppError::Message)?;
         let fifty_two_week_high = meta["fiftyTwoWeekHigh"]
@@ -3239,11 +3300,13 @@ fn extremes_save_lock() -> &'static std::sync::Mutex<()> {
     EXTREMES_SAVE_LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
+/// A full history replaces the cached values: after a split or a re-adjusted history the old
+/// prices are on another scale. Only partial data is combined with what is already known.
 fn merge_extremes_pair(
     existing: Option<&PriceExtremes>,
     mut incoming: PriceExtremes,
 ) -> PriceExtremes {
-    if let Some(prev) = existing {
+    if let Some(prev) = existing.filter(|_| incoming.partial) {
         if prev.ath > incoming.ath {
             incoming.ath = prev.ath;
             incoming.ath_ts = prev.ath_ts;
@@ -3256,13 +3319,17 @@ fn merge_extremes_pair(
     incoming
 }
 
+/// Exchange history starts at the listing (and CoinGecko's free chart covers one year), so a
+/// crypto result is complete only when the market metadata supplied both extremes.
 fn merge_crypto_meta_extremes(symbol: &str, mut ext: PriceExtremes) -> PriceExtremes {
+    ext.partial = true;
     if let Some(base) = crypto_base_asset(symbol) {
         let meta_snap = crypto_meta_cache()
             .lock()
             .ok()
             .and_then(|g| g.as_ref().and_then(|(_, map)| map.get(&base).cloned()));
         if let Some(snap) = meta_snap {
+            ext.partial = snap.ath.is_none() || snap.atl.is_none();
             if let Some(ath) = snap.ath.filter(|v| v.is_finite() && *v > ext.ath) {
                 ext.ath = ath;
                 ext.ath_ts = snap.ath_ts;
@@ -3374,6 +3441,7 @@ fn compute_extremes_from_points(
         atl: atl_val,
         atl_ts,
         fetched_at: chrono::Utc::now().timestamp(),
+        partial: false,
     })
 }
 
@@ -3444,6 +3512,7 @@ async fn fetch_single_extremes(symbol: &str) -> Option<PriceExtremes> {
                             atl,
                             atl_ts: snap.atl_ts,
                             fetched_at: chrono::Utc::now().timestamp(),
+                            partial: false,
                         });
                     }
                 }
@@ -3455,7 +3524,7 @@ async fn fetch_single_extremes(symbol: &str) -> Option<PriceExtremes> {
             }
         }
         if ext.is_none() {
-            if let Ok((meta, points)) = fetch_yahoo_chart_raw(symbol, "max", false).await {
+            if let Ok((meta, points)) = fetch_yahoo_crypto_chart_raw(symbol, "max").await {
                 let h52 = meta["fiftyTwoWeekHigh"].as_f64();
                 let l52 = meta["fiftyTwoWeekLow"].as_f64();
                 ext = compute_extremes_from_points(&points, h52, l52);
@@ -3546,6 +3615,7 @@ pub async fn fetch_extremes_batch(
                                     atl,
                                     atl_ts: snap.atl_ts,
                                     fetched_at: now,
+                                    partial: false,
                                 };
                                 if let Ok(mut fail_map) = extremes_fail().lock() {
                                     fail_map.remove(&sym);
@@ -3583,6 +3653,7 @@ pub async fn fetch_extremes_batch(
         for (sym, opt) in fetched {
             fetched_ok += usize::from(opt.is_some());
             if let Some(ext) = opt {
+                let ext = merge_extremes_pair(cached.get(&sym), ext);
                 if let Ok(mut fail_map) = extremes_fail().lock() {
                     fail_map.remove(&sym);
                 }
@@ -5085,7 +5156,7 @@ async fn fetch_one_sparkline(symbol: &str) -> Option<Vec<ChartPoint>> {
                 return Some(downsample_points(points, SPARKLINE_POINTS));
             }
         }
-        if let Ok((_, points)) = fetch_yahoo_chart_raw(symbol, "1d", false).await {
+        if let Ok((_, points)) = fetch_yahoo_crypto_chart_raw(symbol, "1d").await {
             if points.len() >= 2 {
                 return Some(downsample_points(points, SPARKLINE_POINTS));
             }
@@ -6275,6 +6346,45 @@ mod tests {
         assert_eq!(merged["USDT-USD"].market_cap, Some(140_000_000_000.0));
         // PEPE resolves from Binance even without a CoinGecko entry
         assert_eq!(merged["PEPE-USD"].price, Some(0.0000132));
+    }
+
+    #[test]
+    fn full_history_replaces_cached_extremes_and_partial_data_extends_them() {
+        let ext = |ath: f64, atl: f64, partial: bool| PriceExtremes {
+            ath,
+            ath_ts: Some(1),
+            atl,
+            atl_ts: Some(1),
+            fetched_at: 1,
+            partial,
+        };
+        let cached = ext(1000.0, 50.0, false);
+        // A 10:1 split puts the whole history on a new scale.
+        let split = merge_extremes_pair(Some(&cached), ext(100.0, 5.0, false));
+        assert_eq!((split.ath, split.atl), (100.0, 5.0));
+        let year_only = merge_extremes_pair(Some(&cached), ext(900.0, 40.0, true));
+        assert_eq!((year_only.ath, year_only.atl), (1000.0, 40.0));
+    }
+
+    #[test]
+    fn coinpaprika_fallback_keeps_known_coingecko_ids() {
+        let gecko = serde_json::json!([
+            {"id": "hyperliquid", "symbol": "hype", "name": "Hyperliquid", "current_price": 30.0, "market_cap": 9.0e9},
+            {"id": "mantle", "symbol": "mnt", "name": "Mantle", "current_price": 1.0, "market_cap": 3.0e9}
+        ]);
+        let known = parse_coingecko_markets(&serde_json::to_vec(&gecko).unwrap());
+        let paprika = serde_json::json!([
+            {"id": "hype-hyperliquid", "name": "Hyperliquid", "symbol": "HYPE", "quotes": {"USD": {"price": 31.0}}}
+        ]);
+        let mut parsed = parse_coinpaprika_tickers(&serde_json::to_vec(&paprika).unwrap());
+        carry_over_coingecko_ids(&mut parsed, &known);
+        assert_eq!(parsed["HYPE"].coingecko_id.as_deref(), Some("hyperliquid"));
+        assert_eq!(parsed["HYPE"].price, Some(31.0));
+        assert_eq!(parsed["MNT"].coingecko_id.as_deref(), Some("mantle"));
+        assert_eq!(parsed["MNT"].price, None);
+        assert!(yahoo_ticker_collides("hype-usd"));
+        assert!(!yahoo_ticker_collides("TON11419-USD"));
+        assert!(!yahoo_ticker_collides("BTC-USD"));
     }
 
     #[test]
