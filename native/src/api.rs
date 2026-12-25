@@ -430,6 +430,12 @@ impl UsageBackend {
                 }
             }
         }
+        // Before anything can recalculate costs or change prices, and after the initial import.
+        match db.restore_cache_1h_tokens() {
+            Ok(0) => {}
+            Ok(rows) => log::info!("已补回 {rows} 条历史用量的 1 小时缓存写入 Token"),
+            Err(e) => log::warn!("补回 1 小时缓存写入 Token 失败，下次启动重试: {e}"),
+        }
         Ok(Self {
             db,
             scan_lock: Arc::new(tokio::sync::Mutex::new(())),

@@ -28,6 +28,27 @@ fn parse_cost_decimal(raw: &str) -> rust_decimal::Decimal {
         .unwrap_or(rust_decimal::Decimal::ZERO)
 }
 
+/// How many of `tokens` cache writes were 1-hour writes, given what all of them cost together
+/// (USD x 1,000,000) and the standard price. `None` when there were none or when the cost does
+/// not fit the price (it changed since).
+fn one_hour_share(
+    tokens: i64,
+    cost: rust_decimal::Decimal,
+    price: rust_decimal::Decimal,
+) -> Option<i64> {
+    use rust_decimal::prelude::ToPrimitive;
+    if price <= rust_decimal::Decimal::ZERO {
+        return None;
+    }
+    let extra = cost - rust_decimal::Decimal::from(tokens) * price;
+    let one_hour = (extra / (price * rust_decimal::Decimal::new(6, 1)))
+        .round()
+        .to_i64()?;
+    // Stored costs are rounded to 6 decimals; allow for 1% plus that rounding.
+    let slack = tokens / 100 + (rust_decimal::Decimal::from(2) / price).ceil().to_i64()?;
+    (one_hour > slack && one_hour <= tokens + slack).then_some(one_hour.min(tokens))
+}
+
 /// Mirror `sql_helpers::fresh_input_sql` in Rust so merged daily rollups never mix
 /// TOTAL/LEGACY/FRESH `input_token_semantics`.
 fn normalize_rollup_fresh_input(
@@ -552,6 +573,111 @@ impl Database {
             }
             updated += 1;
         }
+        Ok(updated)
+    }
+
+    /// Restore the 1-hour share of Claude cache writes for rows stored before it was recorded.
+    ///
+    /// Those rows were priced correctly (1-hour writes cost 1.6 times the standard rate), but
+    /// only the total token count was kept, so a full recalculation would price everything at
+    /// the standard rate and lower the cost. The share follows from the stored cost. Rows whose
+    /// cost does not fit the current price are left alone. Runs once per database; returns the
+    /// number of rows updated.
+    pub(crate) fn restore_cache_1h_tokens(&self) -> Result<u64, AppError> {
+        const DONE_KEY: &str = "usage_cache_1h_restored";
+        if self.get_setting(DONE_KEY)?.is_some() {
+            return Ok(0);
+        }
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let mut cache: HashMap<(String, String), PricingInfo> = HashMap::new();
+        let mut updated = 0u64;
+
+        struct Row {
+            rowid: i64,
+            app_type: String,
+            provider_id: String,
+            model: String,
+            request_model: String,
+            pricing_model: String,
+            input_tokens: i64,
+            output_tokens: i64,
+            cache_read_tokens: i64,
+            cache_creation_tokens: i64,
+            cost: String,
+        }
+        // The detail rows keep the cost of the cache writes on its own (without the multiplier);
+        // the daily rollups only have the total.
+        for (table, cost_column, is_rollup) in [
+            ("proxy_request_logs", "cache_creation_cost_usd", false),
+            ("usage_daily_rollups", "total_cost_usd", true),
+        ] {
+            let rows = tx
+                .prepare(&format!(
+                    "SELECT rowid, app_type, provider_id, model, COALESCE(request_model, ''),
+                            COALESCE(pricing_model, ''), input_tokens, output_tokens,
+                            cache_read_tokens, cache_creation_tokens, {cost_column}
+                     FROM {table}
+                     WHERE app_type IN ('claude', 'claude-desktop')
+                       AND cache_creation_tokens > 0 AND cache_creation_1h_tokens = 0
+                       AND CAST({cost_column} AS REAL) > 0"
+                ))?
+                .query_map([], |r| {
+                    Ok(Row {
+                        rowid: r.get(0)?,
+                        app_type: r.get(1)?,
+                        provider_id: r.get(2)?,
+                        model: r.get(3)?,
+                        request_model: r.get(4)?,
+                        pricing_model: r.get(5)?,
+                        input_tokens: r.get(6)?,
+                        output_tokens: r.get(7)?,
+                        cache_read_tokens: r.get(8)?,
+                        cache_creation_tokens: r.get(9)?,
+                        cost: r.get(10)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut update = tx.prepare(&format!(
+                "UPDATE {table} SET cache_creation_1h_tokens = ?1 WHERE rowid = ?2"
+            ))?;
+            for row in rows {
+                let Some(model) = [&row.pricing_model, &row.model, &row.request_model]
+                    .into_iter()
+                    .find(|model| !is_placeholder_pricing_model(model))
+                else {
+                    continue;
+                };
+                let Some(pricing) =
+                    Self::get_model_pricing_cached(&tx, &mut cache, &row.provider_id, model)?
+                else {
+                    continue;
+                };
+                // In USD per million tokens, like the prices.
+                let mut write_cost =
+                    parse_cost_decimal(&row.cost) * rust_decimal::Decimal::from(1_000_000u64);
+                if is_rollup {
+                    write_cost = write_cost
+                        / Self::latest_cost_multiplier(&tx, &row.app_type, &row.provider_id)?
+                        - rust_decimal::Decimal::from(row.input_tokens) * pricing.input
+                        - rust_decimal::Decimal::from(row.output_tokens) * pricing.output
+                        - rust_decimal::Decimal::from(row.cache_read_tokens) * pricing.cache_read;
+                }
+                if let Some(one_hour) = one_hour_share(
+                    row.cache_creation_tokens,
+                    write_cost,
+                    pricing.cache_creation,
+                ) {
+                    update.execute(params![one_hour, row.rowid])?;
+                    updated += 1;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, '1')",
+            [DONE_KEY],
+        )?;
+        tx.commit()?;
         Ok(updated)
     }
 
@@ -1169,5 +1295,63 @@ impl Database {
             tx.commit()?;
         }
         Ok((moved, simulated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_cache_1h_tokens_keep_the_cost_on_a_full_recalculation() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO model_pricing VALUES ('test-claude', 'Test', '4', '20', '0.4', '5');
+                 INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                    total_cost_usd, cost_multiplier, latency_ms, status_code, created_at)
+                 VALUES
+                    ('all-1h', 'p', 'claude', 'test-claude', 1000, 100, 0, 100000, '0.004', '0.002', '0', '0.8', '0.403', '0.5', 0, 200, 1790000000),
+                    ('mixed', 'p', 'claude', 'test-claude', 0, 0, 0, 100000, '0', '0', '0', '0.65', '0.325', '0.5', 0, 200, 1790000001),
+                    ('standard', 'p', 'claude', 'test-claude', 0, 0, 0, 100000, '0', '0', '0', '0.5', '0.25', '0.5', 0, 200, 1790000002),
+                    ('other-price', 'p', 'claude', 'test-claude', 0, 0, 0, 100000, '0', '0', '0', '2', '1', '0.5', 0, 200, 1790000003);
+                 INSERT INTO usage_daily_rollups (date, app_type, provider_id, model, request_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost_usd)
+                 VALUES ('2026-01-01', 'claude', 'p', 'test-claude', 9, 1000000, 100000, 1000000, 1000000, '7.2');",
+            )?;
+        }
+        assert_eq!(db.restore_cache_1h_tokens()?, 3);
+        let one_hour = |sql: &str| -> i64 {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        for (id, expected) in [
+            ("all-1h", 100_000),
+            ("mixed", 50_000),
+            ("standard", 0),
+            ("other-price", 0),
+        ] {
+            assert_eq!(
+                one_hour(&format!(
+                    "SELECT cache_creation_1h_tokens FROM proxy_request_logs WHERE request_id = '{id}'"
+                )),
+                expected,
+                "{id}"
+            );
+        }
+        assert_eq!(
+            one_hour("SELECT cache_creation_1h_tokens FROM usage_daily_rollups"),
+            1_000_000
+        );
+        // Only the row stored at another price is still recalculated.
+        assert_eq!(db.recalculate_usage_costs(None, None, true, true)?, 1);
+        assert_eq!(db.restore_cache_1h_tokens()?, 0, "runs once");
+        Ok(())
     }
 }

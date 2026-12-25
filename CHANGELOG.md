@@ -6,6 +6,10 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.57] - 2026-12-25
+
+- Model prices: recalculating history with "include records that already have a cost" no longer lowers older Claude costs. Records from before the 1-hour share of cache writes was stored get it back from their saved cost, once, on the next start.
+
 ## [0.1.56] - 2026-12-25
 
 - Model leaderboard: usage without a recorded reasoning effort is no longer added to the model's highest-scoring tier. It appears as "effort unknown" at the end of the chart table, in chart tooltips and in the model details. It counts toward usage shares but is not ranked.
