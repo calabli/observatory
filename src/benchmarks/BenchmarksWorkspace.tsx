@@ -218,7 +218,7 @@ export function BenchmarksWorkspace() {
     return () => window.clearTimeout(t);
   }, [statusMessage]);
 
-  const localMatches = useMemo(
+  const { matches: localMatches, unknownTier } = useMemo(
     () =>
       matchLocalUsage(
         allModels,
@@ -260,8 +260,10 @@ export function BenchmarksWorkspace() {
     const map = new Map<string, LocalModelMatch>();
     for (const f of allFamilies) {
       let combined: LocalModelMatch | null = null;
-      for (const v of f.variants) {
-        const hit = localMatches.get(v.model.id);
+      for (const hit of [
+        ...f.variants.map((v) => localMatches.get(v.model.id)),
+        unknownTier.get(f.familyKey),
+      ]) {
         if (!hit) continue;
         if (!combined) {
           combined = { ...hit, matchedLocalNames: [...hit.matchedLocalNames] };
@@ -290,7 +292,22 @@ export function BenchmarksWorkspace() {
       if (combined) map.set(f.familyKey, combined);
     }
     return map;
-  }, [allFamilies, localMatches]);
+  }, [allFamilies, localMatches, unknownTier]);
+
+  // Families that were used, but only without a recorded effort: no single tier can be marked.
+  const unknownOnlyFamilies = useMemo(
+    () =>
+      new Set(
+        allFamilies
+          .filter(
+            (f) =>
+              unknownTier.has(f.familyKey) &&
+              !f.variants.some((v) => localMatches.has(v.model.id)),
+          )
+          .map((f) => f.familyKey),
+      ),
+    [allFamilies, localMatches, unknownTier],
+  );
 
   const modelById = useMemo(() => {
     const map = new Map<string, BenchmarkModel>();
@@ -513,10 +530,10 @@ export function BenchmarksWorkspace() {
       topIntel,
       topEng,
       topValue,
-      localCount: localMatchedModels.length,
+      localCount: localMatchedModels.length + unknownOnlyFamilies.size,
       topLocal: localMatchedModels[0] ?? null,
     };
-  }, [allModels, localMatches]);
+  }, [allModels, localMatches, unknownOnlyFamilies]);
 
   // Filtered flat list (used by scatter plot + flat view)
   const filteredModels = useMemo(() => {
@@ -529,7 +546,12 @@ export function BenchmarksWorkspace() {
           if (!matchesVendorFilters(m.creatorName)) return false;
           if (!matchesMultiTiers(parseModelVariant(m).tierKey, selectedTiers))
             return false;
-          if (onlyLocal && !localMatches.has(m.id)) return false;
+          if (
+            onlyLocal &&
+            !localMatches.has(m.id) &&
+            !unknownOnlyFamilies.has(parseModelVariant(m).familyKey)
+          )
+            return false;
           if (q) {
             const hay = `${m.name} ${m.slug} ${m.creatorName}`.toLowerCase();
             if (!hay.includes(q)) return false;
@@ -578,6 +600,7 @@ export function BenchmarksWorkspace() {
     selectedTiers,
     onlyLocal,
     localMatches,
+    unknownOnlyFamilies,
     searchText,
     sortCol,
     sortDir,
@@ -985,7 +1008,9 @@ export function BenchmarksWorkspace() {
                     ? "正在读取设备用量…"
                     : summary.topLocal
                       ? `最高分：${summary.topLocal.name} (${formatScore(summary.topLocal.intelligenceIndex)})`
-                      : "暂未匹配到调用记录"}
+                      : summary.localCount > 0
+                        ? "用量均未记录推理等级"
+                        : "暂未匹配到调用记录"}
               </div>
             </div>
           </div>
@@ -1306,6 +1331,7 @@ export function BenchmarksWorkspace() {
             onToggleCompare={toggleCompare}
             onlyCompared={onlyComparedActive}
             localMatches={localMatches}
+            unknownTier={unknownTier}
           />
 
           {/* Side-by-Side Multi-Model Comparison Panel */}
@@ -1331,6 +1357,10 @@ export function BenchmarksWorkspace() {
               activeDimKey={activeDimKey}
               activeDimLabel={activeDimDef.shortLabel}
               localMatch={localMatches.get(selectedModel.id) ?? null}
+              unknownTierMatch={
+                unknownTier.get(parseModelVariant(selectedModel).familyKey) ??
+                null
+              }
               isCompared={comparedIdSet.has(selectedModel.id)}
               comparedIds={comparedIdSet}
               onToggleCompare={toggleCompare}
@@ -2103,6 +2133,7 @@ function ModelDetailPanel({
   activeDimKey,
   activeDimLabel,
   localMatch,
+  unknownTierMatch,
   isCompared,
   comparedIds,
   onToggleCompare,
@@ -2115,6 +2146,7 @@ function ModelDetailPanel({
   activeDimKey: BenchmarkDimensionKey;
   activeDimLabel: string;
   localMatch: LocalModelMatch | null;
+  unknownTierMatch: LocalModelMatch | null;
   isCompared: boolean;
   comparedIds: ReadonlySet<string>;
   onToggleCompare: (id: string) => void;
@@ -2421,9 +2453,17 @@ function ModelDetailPanel({
                 ))}
               </div>
             </>
-          ) : (
+          ) : unknownTierMatch ? null : (
             <p className="bm-muted">
               全部设备历史用量中暂未匹配到该模型记录。调用过对应模型后，这里会自动展示你的实测速度、延迟与花费对比。
+            </p>
+          )}
+          {unknownTierMatch && (
+            <p className="bm-muted">
+              该模型另有等级未知的用量：
+              {unknownTierMatch.requests.toLocaleString()} 次 ·{" "}
+              {formatTokens(unknownTierMatch.totalTokens)} Token · $
+              {unknownTierMatch.totalCostUsd.toFixed(2)}，未计入任何等级。
             </p>
           )}
         </div>

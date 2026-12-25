@@ -562,6 +562,16 @@ function hasOnlySafeSuffix(longer: string, shorter: string): boolean {
   );
 }
 
+export interface LocalUsageMatches {
+  /** Usage per benchmark model ID. */
+  matches: Map<string, LocalModelMatch>;
+  /**
+   * Usage per family key whose effort tier was never recorded, for families the leaderboard
+   * lists with several tiers. It belongs to the model, but to none of its tiers.
+   */
+  unknownTier: Map<string, LocalModelMatch>;
+}
+
 /**
  * Match local usage `ModelStats` or `ModelEffortStats` rows to the best corresponding
  * `BenchmarkModel` so users can compare benchmark scores/speeds against their real local measurements.
@@ -569,10 +579,20 @@ function hasOnlySafeSuffix(longer: string, shorter: string): boolean {
 export function matchLocalUsage(
   benchmarks: BenchmarkModel[],
   localModels: LocalUsageSource[],
-): Map<string, LocalModelMatch> {
-  const result = new Map<string, LocalModelMatch>();
+): LocalUsageMatches {
+  const matches = new Map<string, LocalModelMatch>();
+  const unknownTier = new Map<string, LocalModelMatch>();
   const speedMeasuredRequests = new Map<string, number>();
-  if (benchmarks.length === 0 || localModels.length === 0) return result;
+  if (benchmarks.length === 0 || localModels.length === 0)
+    return { matches, unknownTier };
+
+  const familyKeyById = new Map<string, string>();
+  const familySize = new Map<string, number>();
+  for (const bm of benchmarks) {
+    const { familyKey } = parseModelVariant(bm);
+    familyKeyById.set(bm.id, familyKey);
+    familySize.set(familyKey, (familySize.get(familyKey) ?? 0) + 1);
+  }
 
   // Build candidate index for benchmarks
   const exactSlug = new Map<string, BenchmarkModel[]>();
@@ -663,17 +683,26 @@ export function matchLocalUsage(
 
     if (!matched) continue;
 
+    // Without a recorded effort, and without one in the model name itself, the usage cannot be
+    // assigned to one of several tiers.
+    const namesTier = norm !== base && Boolean(exactHit?.length);
+    const familyKey = familyKeyById.get(matched.id)!;
+    const isUnknownTier =
+      !hasExplicitEffort && !namesTier && familySize.get(familyKey)! > 1;
+    const result = isUnknownTier ? unknownTier : matches;
+    const key = isUnknownTier ? familyKey : matched.id;
+
     const label = local.reasoningEffort?.trim()
       ? `${local.model} (${local.reasoningEffort.trim()})`
       : local.model;
     const cost = Number.parseFloat(local.totalCost) || 0;
     const speedInfo = localModelSpeed(local);
-    const prev = result.get(matched.id);
+    const prev = result.get(key);
     if (!prev) {
       if (speedInfo.speed != null) {
-        speedMeasuredRequests.set(matched.id, local.requestCount);
+        speedMeasuredRequests.set(key, local.requestCount);
       }
-      result.set(matched.id, {
+      result.set(key, {
         requests: local.requestCount,
         totalTokens: local.totalTokens,
         totalCostUsd: cost,
@@ -690,18 +719,18 @@ export function matchLocalUsage(
       let nextSpeed = prev.localSpeedTps;
       let nextEst = prev.localSpeedEstimated;
       if (speedInfo.speed != null) {
-        const prevSpeedReqs = speedMeasuredRequests.get(matched.id) ?? 0;
+        const prevSpeedReqs = speedMeasuredRequests.get(key) ?? 0;
         if (nextSpeed == null || prevSpeedReqs <= 0) {
           nextSpeed = speedInfo.speed;
           nextEst = speedInfo.estimated;
-          speedMeasuredRequests.set(matched.id, local.requestCount);
+          speedMeasuredRequests.set(key, local.requestCount);
         } else {
           const nextSpeedReqs = prevSpeedReqs + local.requestCount;
           nextSpeed =
             (nextSpeed * prevSpeedReqs + speedInfo.speed * local.requestCount) /
             nextSpeedReqs;
           nextEst = nextEst || speedInfo.estimated;
-          speedMeasuredRequests.set(matched.id, nextSpeedReqs);
+          speedMeasuredRequests.set(key, nextSpeedReqs);
         }
       }
       const nextTtft =
@@ -710,7 +739,7 @@ export function matchLocalUsage(
       const nextNames = prev.matchedLocalNames.includes(label)
         ? prev.matchedLocalNames
         : [...prev.matchedLocalNames, label];
-      result.set(matched.id, {
+      result.set(key, {
         requests: totalReq,
         totalTokens: prev.totalTokens + local.totalTokens,
         totalCostUsd: prev.totalCostUsd + cost,
@@ -722,7 +751,7 @@ export function matchLocalUsage(
     }
   }
 
-  return result;
+  return { matches, unknownTier };
 }
 
 const CREATOR_PALETTE: Array<[RegExp, string]> = [

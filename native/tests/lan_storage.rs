@@ -121,6 +121,7 @@ fn stores_events_and_summarizes_per_device() {
         shared_app_types: None,
         events: vec![event("r1", ts, 100), event("r2", ts + 60, 200)],
         daily: vec![],
+        daily_by_effort: None,
     };
     assert_eq!(store_export(&db, &export).unwrap(), 2);
 
@@ -146,6 +147,7 @@ fn daily_rollup_replaces_detail_rows_for_the_same_day() {
         shared_app_types: None,
         events: vec![event("r1", ts, 100), event("r2", ts + 60, 200)],
         daily: vec![],
+        daily_by_effort: None,
     };
     store_export(&db, &detail).unwrap();
     assert_eq!(stored_totals(&db, "dev-a").unwrap().total_requests, 2);
@@ -156,6 +158,7 @@ fn daily_rollup_replaces_detail_rows_for_the_same_day() {
         shared_app_types: None,
         events: vec![],
         daily: vec![daily("2024-05-01", 7, 999)],
+        daily_by_effort: None,
     };
     store_export(&db, &rolled).unwrap();
 
@@ -179,6 +182,7 @@ fn detail_rows_are_ignored_when_the_day_already_has_a_rollup() {
         shared_app_types: None,
         events: vec![],
         daily: vec![daily("2024-05-01", 7, 999)],
+        daily_by_effort: None,
     };
     store_export(&db, &rolled).unwrap();
 
@@ -188,6 +192,7 @@ fn detail_rows_are_ignored_when_the_day_already_has_a_rollup() {
         shared_app_types: None,
         events: vec![event("r1", ts, 100)],
         daily: vec![],
+        daily_by_effort: None,
     };
     store_export(&db, &detail).unwrap();
 
@@ -209,6 +214,7 @@ fn disconnecting_a_device_clears_its_rows() {
             shared_app_types: None,
             events: vec![event("a1", ts, 100)],
             daily: vec![],
+            daily_by_effort: None,
         },
     )
     .unwrap();
@@ -309,6 +315,7 @@ fn source_revocation_clears_only_that_peers_unselected_copies() {
         shared_app_types: None,
         events: vec![event("dsh", ts, 20), zcode],
         daily: vec![daily("2024-05-01", 3, 30)],
+        daily_by_effort: None,
     };
     store_export(&db, &export).unwrap();
     export.device = device("b");
@@ -338,6 +345,7 @@ fn one_apps_rollup_does_not_remove_another_apps_same_day_details() {
         shared_app_types: None,
         events: vec![event("dsh", ts, 20), zcode.clone()],
         daily: vec![],
+        daily_by_effort: None,
     };
     store_export(&db, &export).unwrap();
     export.events.clear();

@@ -119,10 +119,17 @@ test("normalizeModelSlug and matchLocalUsage correlate local model IDs cleanly",
     },
   ];
 
-  const matched = matchLocalUsage(benchmarks, localModels);
-  assert.equal(matched.size, 2);
-  const opus = matched.get("bm-opus-max");
-  assert.ok(opus, "prefers highest-scoring variant for base slug match");
+  const { matches: matched, unknownTier } = matchLocalUsage(
+    benchmarks,
+    localModels,
+  );
+  assert.equal(matched.size, 1);
+  assert.equal(unknownTier.size, 1);
+  const opus = unknownTier.get("anthropic::claude opus 5.5");
+  assert.ok(
+    opus,
+    "usage without an effort is not assigned to one of the tiers",
+  );
   assert.equal(opus.requests, 42);
   assert.equal(opus.totalCostUsd, 12.5);
   assert.equal(opus.localSpeedTps, 100);
@@ -308,7 +315,7 @@ test("matchLocalUsage matches local reasoningEffort to exact benchmark tier vari
       intelligenceIndex: 69.0,
     },
   ];
-  const matched = matchLocalUsage(benchmarks, [
+  const { matches: matched } = matchLocalUsage(benchmarks, [
     {
       model: "gpt-6.2-astra",
       reasoningEffort: "high",
@@ -349,6 +356,42 @@ test("matchLocalUsage matches local reasoningEffort to exact benchmark tier vari
   assert.equal(matched.get("opus-max")?.requests, 5);
 });
 
+test("matchLocalUsage keeps usage without an effort apart from the tiers", () => {
+  const tier = (id, name, slug, intelligenceIndex) => ({
+    id,
+    name,
+    slug,
+    creatorName: "OpenAI",
+    intelligenceIndex,
+  });
+  const usage = (model, requestCount, reasoningEffort) => ({
+    model,
+    reasoningEffort,
+    requestCount,
+    totalTokens: requestCount * 10,
+    totalCost: "1",
+  });
+  const { matches, unknownTier } = matchLocalUsage(
+    [
+      tier("max", "GPT-6.2 Astra (Max)", "gpt-6-2-astra-max", 74),
+      tier("low", "GPT-6.2 Astra (Low)", "gpt-6-2-astra", 60),
+      tier("single", "GPT-5", "gpt-5", 50),
+    ],
+    [
+      usage("gpt-6.2-astra", 100, null),
+      usage("openai/gpt-6.2-astra", 5, null),
+      usage("gpt-6.2-astra", 7, "low"),
+      usage("gpt-6.2-astra-max", 3, null),
+      usage("gpt-5", 9, null),
+    ],
+  );
+  assert.equal(matches.get("max").requests, 3, "tier named in the model ID");
+  assert.equal(matches.get("low").requests, 7);
+  assert.equal(matches.get("single").requests, 9, "only one tier exists");
+  assert.equal(unknownTier.size, 1);
+  assert.equal(unknownTier.get("openai::gpt-6.2 astra").requests, 105);
+});
+
 test("matchLocalUsage does not conflate distinct model tiers and weights measured speed accurately", () => {
   const benchmarks = [
     {
@@ -366,7 +409,7 @@ test("matchLocalUsage does not conflate distinct model tiers and weights measure
       intelligenceIndex: 75,
     },
   ];
-  const matched = matchLocalUsage(benchmarks, [
+  const { matches: matched } = matchLocalUsage(benchmarks, [
     {
       model: "o3-mini",
       requestCount: 10,

@@ -368,6 +368,50 @@ test("Benchmarks highlights synced usage across devices and filters the chart", 
   await expect(used).toBeVisible();
 });
 
+test("Benchmarks lists usage without a recorded effort apart from the tiers", async ({
+  page,
+}) => {
+  await mockBenchmarkModels(
+    page,
+    ["Max", "Low"].map((tier, index) => ({
+      id: tier,
+      name: `GPT-6.2 Astra (${tier})`,
+      slug: `gpt-6-2-astra-${tier.toLowerCase()}`,
+      creatorName: "OpenAI",
+      intelligenceIndex: 60 - index,
+    })),
+  );
+  const usage = (requestCount: number, reasoningEffort: string | null) => ({
+    model: "gpt-6.2-astra",
+    reasoningEffort,
+    requestCount,
+    totalTokens: 1000,
+    totalCost: "2",
+  });
+  let modelEfforts = [usage(40, null), usage(3, "low")];
+  await page.route("**/__observatory/usage", async (route) => {
+    const { op, args } = route.request().postDataJSON();
+    if (op !== "dashboard" || !args.multiDevice || args.pageSize !== 1)
+      return route.fallback();
+    await route.fulfill({ json: { result: { models: [], modelEfforts } } });
+  });
+  await openPage(page, "模型榜单");
+  const rows = page.locator(".bm-chart-panel tbody tr");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0).locator("td").nth(3)).toHaveText("—");
+  await expect(rows.nth(1).locator("td").nth(3)).toHaveText("3");
+  await expect(rows.nth(2)).toContainText("GPT-6.2 Astra（等级未知）");
+  await expect(rows.nth(2).locator("td").nth(3)).toHaveText("40");
+  await expect(page.locator(".bm-bar-used")).toHaveCount(1);
+
+  // Only unknown usage: the model still counts as used, no tier is marked.
+  modelEfforts = [usage(40, null)];
+  await page.getByLabel("全部设备用量周期").selectOption("7d");
+  await expect(page.locator(".bm-bar-used")).toHaveCount(0);
+  await page.getByRole("button", { name: "仅看我用过的 (1)" }).click();
+  await expect(page.locator(".bm-bar-col")).toHaveCount(2);
+});
+
 test("Benchmarks links scores to usage metrics and date ranges", async ({
   page,
 }) => {
@@ -1283,9 +1327,9 @@ test("The effort filter says when older daily totals are left out", async ({
     "High",
     "Medium",
   ]);
-  await expect(page.getByText(/等级筛选只统计/)).toHaveCount(0);
+  await expect(page.getByText(/没有记录推理等级/)).toHaveCount(0);
   await effort.selectOption("high");
-  await expect(page.getByText(/等级筛选只统计/)).toBeVisible();
+  await expect(page.getByText(/没有记录推理等级/)).toBeVisible();
 });
 
 test("The auto-hiding top bar tucks into a strip and slides out on hover", async ({

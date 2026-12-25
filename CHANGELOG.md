@@ -6,6 +6,11 @@ rename it to the new version (`## [x.y.z] - YYYY-MM-DD`) before tagging.
 
 ## Unreleased
 
+## [0.1.56] - 2026-12-25
+
+- Model leaderboard: usage without a recorded reasoning effort is no longer added to the model's highest-scoring tier. It appears as "effort unknown" at the end of the chart table, in chart tooltips and in the model details. It counts toward usage shares but is not ranked.
+- Usage history: the reasoning effort is now kept when records older than 30 days are combined into daily totals, on this device and in device sync. Effort filters and breakdowns include that history. Totals combined by earlier versions have no effort and stay unknown.
+
 ## [0.1.55] - 2026-12-23
 
 - Model prices: the automatic models.dev sync updates prices it imported earlier and still leaves prices you set yourself alone. For models imported by older versions whose price has changed since, run one manual sync.

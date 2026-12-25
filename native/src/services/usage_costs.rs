@@ -353,7 +353,8 @@ impl Database {
         let mut sql = String::from(
             "SELECT date, app_type, provider_id, model, request_model, pricing_model,
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                    cache_creation_1h_tokens, input_token_semantics, total_cost_usd
+                    cache_creation_1h_tokens, input_token_semantics, total_cost_usd,
+                    reasoning_effort
              FROM usage_daily_rollups
              WHERE (input_tokens > 0 OR output_tokens > 0
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)",
@@ -384,6 +385,7 @@ impl Database {
             cache_creation_1h_tokens: i64,
             input_token_semantics: i64,
             total_cost_usd: String,
+            reasoning_effort: String,
         }
 
         let rows = {
@@ -403,6 +405,7 @@ impl Database {
                     cache_creation_1h_tokens: row.get(10)?,
                     input_token_semantics: row.get(11)?,
                     total_cost_usd: row.get(12)?,
+                    reasoning_effort: row.get(13)?,
                 })
             };
             if filter_provider_in_sql {
@@ -533,7 +536,8 @@ impl Database {
                     "UPDATE usage_daily_rollups
                      SET total_cost_usd = ?1
                      WHERE date = ?2 AND app_type = ?3 AND provider_id = ?4
-                       AND model = ?5 AND request_model = ?6 AND pricing_model = ?7",
+                       AND model = ?5 AND request_model = ?6 AND pricing_model = ?7
+                       AND reasoning_effort = ?8",
                 )?
                 .execute(params![
                     new_total,
@@ -542,7 +546,8 @@ impl Database {
                     row.provider_id,
                     row.model,
                     row.request_model,
-                    row.pricing_model
+                    row.pricing_model,
+                    row.reasoning_effort
                 ])?;
             }
             updated += 1;
@@ -899,7 +904,8 @@ pub(crate) fn move_rollup_rows(
         }
     }
 
-    type TargetKey = (String, String, String); // (date, target_request_model, pricing_model)
+    // (date, target_request_model, pricing_model, reasoning_effort)
+    type TargetKey = (String, String, String, String);
     let mut grouped: BTreeMap<TargetKey, MergedRollup> = BTreeMap::new();
     let mut source_count = 0usize;
     {
@@ -907,7 +913,7 @@ pub(crate) fn move_rollup_rows(
             "SELECT date, request_model, pricing_model,
                     request_count, success_count, input_tokens, output_tokens,
                     cache_read_tokens, cache_creation_tokens, input_token_semantics,
-                    total_cost_usd, avg_latency_ms
+                    total_cost_usd, avg_latency_ms, reasoning_effort
              FROM usage_daily_rollups
              WHERE app_type = ?1 AND provider_id = ?2 AND model = ?3",
         )?;
@@ -916,11 +922,12 @@ pub(crate) fn move_rollup_rows(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(12)?,
                 MergedRollup::from_row(app_type, row, 3)?,
             ))
         })?;
         for row in rows {
-            let (date, request_model, pricing_model, entry) = row?;
+            let (date, request_model, pricing_model, effort, entry) = row?;
             source_count += 1;
             let target_request_model = if keep_old_model && request_model.is_empty() {
                 from_model.to_string()
@@ -928,7 +935,7 @@ pub(crate) fn move_rollup_rows(
                 request_model
             };
             grouped
-                .entry((date, target_request_model, pricing_model))
+                .entry((date, target_request_model, pricing_model, effort))
                 .and_modify(|existing| existing.merge(entry.clone()))
                 .or_insert(entry);
         }
@@ -942,7 +949,7 @@ pub(crate) fn move_rollup_rows(
         params![app_type, from_provider, from_model],
     )?;
 
-    for ((date, request_model, pricing_model), incoming) in grouped {
+    for ((date, request_model, pricing_model, effort), incoming) in grouped {
         let existing: Option<MergedRollup> = conn
             .query_row(
                 "SELECT request_count, success_count, input_tokens, output_tokens,
@@ -950,14 +957,16 @@ pub(crate) fn move_rollup_rows(
                         total_cost_usd, avg_latency_ms
                  FROM usage_daily_rollups
                  WHERE date = ?1 AND app_type = ?2 AND provider_id = ?3
-                   AND model = ?4 AND request_model = ?5 AND pricing_model = ?6",
+                   AND model = ?4 AND request_model = ?5 AND pricing_model = ?6
+                   AND reasoning_effort = ?7",
                 params![
                     date,
                     app_type,
                     to_provider,
                     to_model,
                     request_model,
-                    pricing_model
+                    pricing_model,
+                    effort
                 ],
                 |row| MergedRollup::from_row(app_type, row, 0),
             )
@@ -972,7 +981,8 @@ pub(crate) fn move_rollup_rows(
                      output_tokens = ?4, cache_read_tokens = ?5, cache_creation_tokens = ?6,
                      input_token_semantics = ?7, total_cost_usd = ?8, avg_latency_ms = ?9
                  WHERE date = ?10 AND app_type = ?11 AND provider_id = ?12
-                   AND model = ?13 AND request_model = ?14 AND pricing_model = ?15",
+                   AND model = ?13 AND request_model = ?14 AND pricing_model = ?15
+                   AND reasoning_effort = ?16",
                 params![
                     target_row.request_count,
                     target_row.success_count,
@@ -989,6 +999,7 @@ pub(crate) fn move_rollup_rows(
                     to_model,
                     request_model,
                     pricing_model,
+                    effort,
                 ],
             )?;
         } else {
@@ -1001,8 +1012,8 @@ pub(crate) fn move_rollup_rows(
                     date, app_type, provider_id, model, request_model, pricing_model,
                     request_count, success_count, input_tokens, output_tokens,
                     cache_read_tokens, cache_creation_tokens, input_token_semantics,
-                    total_cost_usd, avg_latency_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    total_cost_usd, avg_latency_ms, reasoning_effort
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     date,
                     app_type,
@@ -1019,6 +1030,7 @@ pub(crate) fn move_rollup_rows(
                     semantics,
                     cost,
                     avg_latency,
+                    effort,
                 ],
             )?;
         }

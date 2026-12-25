@@ -4,7 +4,7 @@ use super::{DailyRollupRow, LanDeviceStatus, UsageEventRow, UsageExport, UsageMe
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::sql_helpers::fresh_input_sql;
-use rusqlite::params;
+use rusqlite::{params, Connection};
 
 /// Register or update one peer device.
 pub fn register_device(
@@ -337,6 +337,9 @@ fn store_export_inner(
         let apps = super::normalize_shared_app_types(apps);
         sanitized.events.retain(|row| apps.contains(&row.app_type));
         sanitized.daily.retain(|row| apps.contains(&row.app_type));
+        if let Some(rows) = &mut sanitized.daily_by_effort {
+            rows.retain(|row| apps.contains(&row.app_type));
+        }
         sanitized.shared_app_types = Some(apps);
     }
     let payload =
@@ -603,6 +606,57 @@ fn store_export_inner(
     Ok(written)
 }
 
+/// The daily rollups of the shared apps, summed per provider and model and, with `by_effort`,
+/// per reasoning effort as well.
+fn export_daily_rows(
+    conn: &Connection,
+    app_types: &str,
+    by_effort: bool,
+) -> Result<Vec<DailyRollupRow>, AppError> {
+    let fresh_input = fresh_input_sql("r");
+    let provider_name = crate::services::usage_stats::provider_name_coalesce("r", "p");
+    let (effort, effort_group) = if by_effort {
+        ("NULLIF(r.reasoning_effort, '')", ", r.reasoning_effort")
+    } else {
+        ("NULL", "")
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT r.date, r.app_type, r.model, SUM(r.request_count), SUM(r.success_count),
+                SUM({fresh_input}), SUM(r.output_tokens), SUM(r.cache_read_tokens), SUM(r.cache_creation_tokens),
+                2, CAST(SUM(CAST(r.total_cost_usd AS REAL)) AS TEXT),
+                CAST(COALESCE(SUM(r.avg_latency_ms * r.request_count) * 1.0 / NULLIF(SUM(r.request_count), 0), 0) AS INTEGER),
+                r.provider_id, {provider_name}, r.request_model, r.pricing_model, {effort}
+         FROM usage_daily_rollups r LEFT JOIN providers p ON r.provider_id = p.id AND r.app_type = p.app_type
+         WHERE r.app_type IN ({app_types})
+         GROUP BY r.date, r.app_type, r.model, r.provider_id, r.request_model, r.pricing_model{effort_group}"
+    ))?;
+    let rows = stmt.query_map([], |row| {
+        Ok(DailyRollupRow {
+            metadata: UsageMetadata {
+                provider_id: row.get(12)?,
+                provider_name: row.get(13)?,
+                request_model: row.get(14)?,
+                pricing_model: row.get(15)?,
+                reasoning_effort: row.get(16)?,
+                ..Default::default()
+            },
+            date: row.get(0)?,
+            app_type: row.get(1)?,
+            model: row.get(2)?,
+            request_count: row.get(3)?,
+            success_count: row.get(4)?,
+            input_tokens: row.get(5)?,
+            output_tokens: row.get(6)?,
+            cache_read_tokens: row.get(7)?,
+            cache_creation_tokens: row.get(8)?,
+            input_token_semantics: row.get(9)?,
+            total_cost_usd: row.get(10)?,
+            avg_latency_ms: row.get(11)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The local sharing export: filters the detail records and the historical rollups by the
 /// selected apps and only reads the statistics columns.
 ///
@@ -620,6 +674,7 @@ pub fn export_local_usage(db: &Database) -> Result<UsageExport, AppError> {
             shared_app_types: Some(selected),
             events: Vec::new(),
             daily: Vec::new(),
+            daily_by_effort: None,
         });
     }
     let selected_refs: Vec<&str> = selected.iter().map(String::as_str).collect();
@@ -628,7 +683,7 @@ pub fn export_local_usage(db: &Database) -> Result<UsageExport, AppError> {
     // runs in a read snapshot on the read-only connection, keeps the detail records and the daily
     // rollups consistent and does not hold the write connection, so scans and UI actions do not
     // have to queue.
-    let (events, daily) = db.with_read_connection(|conn| -> Result<_, AppError> {
+    let (events, daily, daily_by_effort) = db.with_read_connection(|conn| -> Result<_, AppError> {
     let mut events = Vec::new();
     let provider_name = crate::services::usage_stats::provider_name_coalesce("l", "p");
     let effective = crate::services::usage_stats::effective_usage_log_filter("l");
@@ -688,52 +743,16 @@ pub fn export_local_usage(db: &Database) -> Result<UsageExport, AppError> {
         }
     }
 
-    let mut daily = Vec::new();
-    let fresh_input = fresh_input_sql("r");
-    let provider_name = crate::services::usage_stats::provider_name_coalesce("r", "p");
-    {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT r.date, r.app_type, r.model, SUM(r.request_count), SUM(r.success_count),
-                        SUM({fresh_input}), SUM(r.output_tokens), SUM(r.cache_read_tokens), SUM(r.cache_creation_tokens),
-                        2, CAST(SUM(CAST(r.total_cost_usd AS REAL)) AS TEXT),
-                        CAST(COALESCE(SUM(r.avg_latency_ms * r.request_count) * 1.0 / NULLIF(SUM(r.request_count), 0), 0) AS INTEGER),
-                        r.provider_id, {provider_name}, r.request_model, r.pricing_model
-                 FROM usage_daily_rollups r LEFT JOIN providers p ON r.provider_id = p.id AND r.app_type = p.app_type
-                 WHERE r.app_type IN ({app_types})
-                 GROUP BY r.date, r.app_type, r.model, r.provider_id, r.request_model, r.pricing_model"
-            ))
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(DailyRollupRow {
-                    metadata: UsageMetadata {
-                        provider_id: row.get(12)?,
-                        provider_name: row.get(13)?,
-                        request_model: row.get(14)?,
-                        pricing_model: row.get(15)?,
-                        ..Default::default()
-                    },
-                    date: row.get(0)?,
-                    app_type: row.get(1)?,
-                    model: row.get(2)?,
-                    request_count: row.get(3)?,
-                    success_count: row.get(4)?,
-                    input_tokens: row.get(5)?,
-                    output_tokens: row.get(6)?,
-                    cache_read_tokens: row.get(7)?,
-                    cache_creation_tokens: row.get(8)?,
-                    input_token_semantics: row.get(9)?,
-                    total_cost_usd: row.get(10)?,
-                    avg_latency_ms: row.get(11)?,
-                })
-            })
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        for row in rows {
-            daily.push(row.map_err(|e| AppError::Database(e.to_string()))?);
-        }
-    }
-    Ok((events, daily))
+    let daily = export_daily_rows(conn, &app_types, false)?;
+    let has_efforts: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM usage_daily_rollups WHERE reasoning_effort <> '' AND app_type IN ({app_types}))"),
+        [],
+        |row| row.get(0),
+    )?;
+    let daily_by_effort = has_efforts
+        .then(|| export_daily_rows(conn, &app_types, true))
+        .transpose()?;
+    Ok((events, daily, daily_by_effort))
     })?;
 
     Ok(UsageExport {
@@ -742,5 +761,6 @@ pub fn export_local_usage(db: &Database) -> Result<UsageExport, AppError> {
         shared_app_types: Some(selected),
         events,
         daily,
+        daily_by_effort,
     })
 }

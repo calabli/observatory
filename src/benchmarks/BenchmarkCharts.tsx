@@ -56,6 +56,7 @@ function usageText(value: number, metric: UsageMetric) {
 function useUsageTooltip(
   onHover: (id: string | null) => void,
   matches: Map<string, LocalModelMatch>,
+  unknownTier: Map<string, LocalModelMatch>,
   ready: boolean,
 ) {
   const [target, setTarget] = useState<{
@@ -105,6 +106,8 @@ function useUsageTooltip(
     };
   }, [target, close, matches, ready]);
   const match = target && matches.get(target.model.id);
+  const unknown =
+    target && unknownTier.get(parseModelVariant(target.model).familyKey);
   const tooltip = target && (
     <div className="bm-point-tip" role="tooltip" ref={ref}>
       <strong>{target.model.name}</strong>
@@ -122,6 +125,13 @@ function useUsageTooltip(
         </dl>
       ) : (
         <span>{ready ? "当前周期未匹配到用量" : "用量数据暂不可用"}</span>
+      )}
+      {unknown && (
+        <small>
+          同模型另有等级未知：{usageText(unknown.requests, "requests")} 次 ·{" "}
+          {usageText(unknown.totalTokens, "totalTokens")} Token ·{" "}
+          {usageText(unknown.totalCostUsd, "totalCostUsd")}
+        </small>
       )}
     </div>
   );
@@ -146,6 +156,8 @@ interface BenchmarkChartProps {
   onToggleCompare?: (id: string) => void;
   onlyCompared?: boolean;
   localMatches: Map<string, LocalModelMatch>;
+  /** Usage per family key whose effort tier was not recorded. */
+  unknownTier: Map<string, LocalModelMatch>;
 }
 
 interface PlotItem {
@@ -264,6 +276,7 @@ export function BenchmarkChartsPanel({
   onToggleCompare,
   onlyCompared = false,
   localMatches,
+  unknownTier,
 }: BenchmarkChartProps) {
   const [metric, setMetric] = useState<UsageMetric>("requests");
   const [chartLimit, setChartLimit] = useState<BarLimitOption>(20);
@@ -373,6 +386,7 @@ export function BenchmarkChartsPanel({
           comparedIds={comparedIds}
           onToggleCompare={onToggleCompare}
           localMatches={localMatches}
+          unknownTier={unknownTier}
         />
       ) : (
         <ScatterPlot
@@ -389,6 +403,7 @@ export function BenchmarkChartsPanel({
           comparedIds={comparedIds}
           onToggleCompare={onToggleCompare}
           localMatches={localMatches}
+          unknownTier={unknownTier}
         />
       )}
     </section>
@@ -410,6 +425,7 @@ function OfficialBarChart({
   comparedIds,
   onToggleCompare,
   localMatches,
+  unknownTier,
 }: {
   metric: UsageMetric;
   globalRanks: ReadonlyMap<string, number>;
@@ -425,10 +441,13 @@ function OfficialBarChart({
   comparedIds?: ReadonlySet<string>;
   onToggleCompare?: (id: string) => void;
   localMatches: Map<string, LocalModelMatch>;
+  /** Usage per family key whose effort tier was not recorded. */
+  unknownTier: Map<string, LocalModelMatch>;
 }) {
   const { tooltip, show, close } = useUsageTooltip(
     onHover,
     localMatches,
+    unknownTier,
     usageReady,
   );
   const legendId = useId();
@@ -523,8 +542,9 @@ function OfficialBarChart({
       if (!index || amount !== entries[index - 1][1][metric]) rank = index + 1;
       ranks.set(id, rank);
     });
+    for (const usage of unknownTier.values()) total += usage[metric];
     return { total, ranks };
-  }, [localMatches, metric]);
+  }, [localMatches, unknownTier, metric]);
   if (bars.length === 0) {
     return (
       <div className="bm-chart-empty">
@@ -543,6 +563,18 @@ function OfficialBarChart({
   const hasVisibleCompared = bars.some(
     (b) => comparedIds?.has(b.model.id) ?? false,
   );
+
+  const unknownRows = [
+    ...new Map(
+      bars.map((bar) => [
+        bar.familyKey,
+        parseModelVariant(bar.model).familyName,
+      ]),
+    ),
+  ].flatMap(([key, name]) => {
+    const usage = unknownTier.get(key);
+    return usage ? [{ key, name, usage }] : [];
+  });
 
   const padL = 104;
   const values = bars.map((b) => localMatches.get(b.model.id)?.[metric] ?? 0);
@@ -925,7 +957,9 @@ function OfficialBarChart({
           <table className="bm-usage-table">
             <caption>
               图中模型 · 按等级匹配，{usageMetrics[metric]}
-              排名与占比按全部已匹配模型计算。等级缺失时按模型名估算。
+              排名与占比按全部已匹配模型计算。
+              {unknownRows.length > 0 &&
+                "没有记录等级的用量单列在表格末尾，计入占比，不参与排名。"}
             </caption>
             <thead>
               <tr>
@@ -979,6 +1013,21 @@ function OfficialBarChart({
                   </tr>
                 );
               })}
+              {unknownRows.map(({ key: familyKey, name, usage }) => (
+                <tr key={familyKey} className="bm-usage-unknown">
+                  <td>—</td>
+                  <td>{name}（等级未知）</td>
+                  <td>—</td>
+                  {(Object.keys(usageMetrics) as UsageMetric[]).map((key) => (
+                    <td
+                      key={key}
+                      className={metric === key ? "bm-usage-key" : ""}
+                    >
+                      {usageText(usage[key], key)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
@@ -1001,6 +1050,7 @@ function ScatterPlot({
   comparedIds,
   onToggleCompare,
   localMatches,
+  unknownTier,
 }: {
   usageReady: boolean;
   models: BenchmarkModel[];
@@ -1015,10 +1065,13 @@ function ScatterPlot({
   comparedIds?: ReadonlySet<string>;
   onToggleCompare?: (id: string) => void;
   localMatches: Map<string, LocalModelMatch>;
+  /** Usage per family key whose effort tier was not recorded. */
+  unknownTier: Map<string, LocalModelMatch>;
 }) {
   const { tooltip, show, close } = useUsageTooltip(
     onHover,
     localMatches,
+    unknownTier,
     usageReady,
   );
   const legendId = useId();

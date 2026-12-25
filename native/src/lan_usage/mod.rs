@@ -308,8 +308,14 @@ pub struct UsageExport {
     pub shared_app_types: Option<Vec<String>>,
     /// The request level records that are still in the detail table.
     pub events: Vec<UsageEventRow>,
-    /// The historical records that were already rolled up into the per-day table.
+    /// The historical records that were already rolled up into the per-day table, without the
+    /// reasoning effort: versions up to 0.1.55 key these rows without it, and several rows per
+    /// key would overwrite each other there.
     pub daily: Vec<DailyRollupRow>,
+    /// The same history split by reasoning effort. Replaces `daily` when present; left out when
+    /// no rollup has a recorded effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_by_effort: Option<Vec<DailyRollupRow>>,
 }
 
 /// Return local LAN IPv4 addresses sorted with private LAN subnets first.

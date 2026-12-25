@@ -100,6 +100,7 @@ fn build_peer_base(read: &Connection, rows: Vec<PeerRow>) -> Result<Connection, 
                 shared_app_types: None,
                 events: legacy_rows(read, "lan_usage_events", &id)?,
                 daily: legacy_rows(read, "lan_usage_daily", &id)?,
+                daily_by_effort: None,
             }
         };
         import_peer(&tx, &export)?;
@@ -222,8 +223,9 @@ fn import_peer(target: &Connection, export: &UsageExport) -> Result<(), AppError
             "INSERT OR REPLACE INTO usage_daily_rollups (
                 date, app_type, provider_id, model, request_model, pricing_model,
                 request_count, success_count, input_tokens, output_tokens, cache_read_tokens,
-                cache_creation_tokens, input_token_semantics, total_cost_usd, avg_latency_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                cache_creation_tokens, input_token_semantics, total_cost_usd, avg_latency_ms,
+                reasoning_effort)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         )
         .map_err(sql_error)?;
     for row in &export.events {
@@ -275,7 +277,7 @@ fn import_peer(target: &Connection, export: &UsageExport) -> Result<(), AppError
             ])
             .map_err(sql_error)?;
     }
-    for row in &export.daily {
+    for row in export.daily_by_effort.as_ref().unwrap_or(&export.daily) {
         if selection
             .as_ref()
             .is_some_and(|apps| !apps.contains(&row.app_type))
@@ -306,7 +308,11 @@ fn import_peer(target: &Connection, export: &UsageExport) -> Result<(), AppError
                 row.cache_creation_tokens,
                 row.input_token_semantics,
                 row.total_cost_usd,
-                row.avg_latency_ms
+                row.avg_latency_ms,
+                meta.reasoning_effort
+                    .as_deref()
+                    .and_then(crate::services::session_usage::normalize_reasoning_effort)
+                    .unwrap_or_default()
             ])
             .map_err(sql_error)?;
     }
@@ -591,13 +597,14 @@ fn build_or_reuse(
             SUM({fresh}) AS input_tokens, SUM(r.output_tokens) AS output_tokens,
             SUM(r.cache_read_tokens) AS cache_read_tokens, SUM(r.cache_creation_tokens) AS cache_creation_tokens,
             2 AS input_token_semantics, CAST(SUM(CAST(r.total_cost_usd AS REAL)) AS TEXT) AS total_cost_usd,
-            CAST(COALESCE(SUM(CAST(r.avg_latency_ms AS REAL) * r.request_count) / NULLIF(SUM(r.request_count), 0), 0) AS INTEGER) AS avg_latency_ms
+            CAST(COALESCE(SUM(CAST(r.avg_latency_ms AS REAL) * r.request_count) / NULLIF(SUM(r.request_count), 0), 0) AS INTEGER) AS avg_latency_ms,
+            r.reasoning_effort
         FROM usage_daily_rollups r JOIN providers p ON r.provider_id = p.id AND r.app_type = p.app_type
-        GROUP BY r.date, r.app_type, p.name, r.model, r.request_model, r.pricing_model;
+        GROUP BY r.date, r.app_type, p.name, r.model, r.request_model, r.pricing_model, r.reasoning_effort;
         DELETE FROM usage_daily_rollups;
         INSERT INTO usage_daily_rollups (date,app_type,provider_id,model,request_model,pricing_model,
             request_count,success_count,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
-            input_token_semantics,total_cost_usd,avg_latency_ms)
+            input_token_semantics,total_cost_usd,avg_latency_ms,reasoning_effort)
         SELECT * FROM merged_rollups;
         DROP TABLE merged_rollups;"))
         .map_err(sql_error)?;
@@ -1050,6 +1057,44 @@ mod tests {
                 .total_requests,
             1
         );
+    }
+
+    #[test]
+    fn rollup_efforts_reach_peers_without_breaking_older_versions() {
+        let peer = Database::memory().unwrap();
+        seed(&peer, "proxy");
+        peer.conn.lock().unwrap().execute_batch("INSERT INTO usage_daily_rollups (date,app_type,provider_id,model,
+                request_model,pricing_model,reasoning_effort,request_count,success_count,input_token_semantics,total_cost_usd)
+            VALUES ('2024-04-01','codex','shared','raw-model','','','high',4,4,2,'4'),
+                   ('2024-04-01','codex','shared','raw-model','','','',3,3,2,'3');").unwrap();
+        let efforts = |db: &Database| {
+            let projected = database(db).unwrap();
+            let conn = projected.conn.lock().unwrap();
+            let mut rows: Vec<(String, i64)> = conn
+                .prepare("SELECT reasoning_effort, request_count FROM usage_daily_rollups")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            rows.sort();
+            rows
+        };
+        let receiver = Database::memory().unwrap();
+        let export = connect(&receiver, &peer);
+        // Older versions read `daily` only: one row per key with the full total.
+        assert_eq!(export.daily.len(), 1);
+        assert_eq!(export.daily[0].request_count, 7);
+        assert_eq!(efforts(&receiver), [("".into(), 3), ("high".into(), 4)]);
+
+        // An export of an older version has no `dailyByEffort`.
+        let mut json = serde_json::to_value(&export).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("dailyByEffort")
+            .unwrap();
+        storage::store_export(&receiver, &serde_json::from_value(json).unwrap()).unwrap();
+        assert_eq!(efforts(&receiver), [("".into(), 7)]);
     }
 
     #[test]

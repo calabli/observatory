@@ -1165,7 +1165,7 @@ function UsageWorkspaceImpl({
       )}
       {effort && dashboard.data?.effortSkipsRollups && (
         <div className="usage-note" role="status">
-          等级筛选只统计保留明细的近期记录；更早的历史已合并为按日汇总，不含等级，未计入当前结果。
+          所选时间内有部分历史用量没有记录推理等级，未计入当前结果。
         </div>
       )}
       {(status.error || dashboard.error || importHistory.error) && (

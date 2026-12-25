@@ -674,8 +674,12 @@ fn push_effort_filter(
     detail_conditions.push(format!("{log_alias}.reasoning_effort = ?"));
     detail_params.push(Box::new(raw.to_ascii_lowercase()));
     if let Some(rc) = rollup_conditions {
-        // Daily rollups aggregate pre-30d totals without per-tier columns.
-        rc.push("1 = 0".to_string());
+        // A literal instead of a parameter: the callers bind the rollup parameters in their own
+        // order. Rollups written before the effort was kept have '' and never match.
+        rc.push(format!(
+            "r.reasoning_effort = '{}'",
+            raw.to_ascii_lowercase().replace('\'', "''")
+        ));
     }
 }
 
@@ -1220,16 +1224,16 @@ fn push_rollup_date_filters(
     }
 }
 
-/// Whether daily rollups (history older than the detail window) fall inside the range.
-/// Rollups keep no reasoning effort, so an effort filter leaves them out; the dashboard
+/// Whether daily rollups without a recorded reasoning effort fall inside the range (history
+/// rolled up before the effort was kept). An effort filter leaves them out; the dashboard
 /// uses this to say so instead of showing silently shorter totals.
-pub(crate) fn rollups_exist_in_range(
+pub(crate) fn rollups_without_effort_in_range(
     conn: &Connection,
     start_date: Option<i64>,
     end_date: Option<i64>,
     app_type: Option<&str>,
 ) -> Result<bool, AppError> {
-    let mut conditions = Vec::new();
+    let mut conditions = vec!["r.reasoning_effort = ''".to_string()];
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     push_rollup_date_filters(
         &mut conditions,
@@ -1918,7 +1922,7 @@ impl Database {
         }
 
         let duration = end_ts - start_ts;
-        let has_rollups_for_day = if duration <= 24 * 60 * 60 && reasoning_effort.is_none() {
+        let has_rollups_for_day = if duration <= 24 * 60 * 60 {
             match compute_rollup_date_bounds(Some(start_ts), Some(end_ts)) {
                 Ok(bounds) if !bounds.is_empty => {
                     if let (Some(r_start), Some(r_end)) = (bounds.start, bounds.end) {
@@ -2297,7 +2301,7 @@ impl Database {
             start_ts = end_ts - 24 * 60 * 60;
         }
         let duration = end_ts - start_ts;
-        let has_rollups_for_day = if duration <= 24 * 60 * 60 && reasoning_effort.is_none() {
+        let has_rollups_for_day = if duration <= 24 * 60 * 60 {
             match compute_rollup_date_bounds(Some(start_ts), Some(end_ts)) {
                 Ok(bounds) if !bounds.is_empty => {
                     if let (Some(r_start), Some(r_end)) = (bounds.start, bounds.end) {
@@ -3652,7 +3656,7 @@ impl Database {
                 GROUP BY {detail_model}, {detail_effort}
                 UNION ALL
                 SELECT {rollup_model} as model,
-                    '' as effort,
+                    r.reasoning_effort as effort,
                     COALESCE(SUM(r.request_count), 0),
                     COALESCE(SUM({real_total_rollup}), 0),
                     COALESCE(SUM(CAST(r.total_cost_usd AS REAL)), 0),
@@ -3668,7 +3672,7 @@ impl Database {
                 FROM usage_daily_rollups r
                 {rollup_join}
                 {rollup_where}
-                GROUP BY {rollup_model}
+                GROUP BY {rollup_model}, r.reasoning_effort
             )
             GROUP BY model, effort
             ORDER BY total_cost DESC, total_tokens DESC"
@@ -3772,9 +3776,23 @@ impl Database {
             conditions.push(format!("{} = ?", folded_app_type_sql("l.app_type")));
             params_vec.push(Box::new(at.to_string()));
         }
+        let mut rollup_conditions = vec!["r.reasoning_effort <> ''".to_string()];
+        push_rollup_date_filters(
+            &mut rollup_conditions,
+            &mut params_vec,
+            "r.date",
+            &compute_rollup_date_bounds(start_date, end_date)?,
+        );
+        if let Some(at) = app_type {
+            rollup_conditions.push(format!("{} = ?", folded_app_type_sql("r.app_type")));
+            params_vec.push(Box::new(at.to_string()));
+        }
         let sql = format!(
-            "SELECT DISTINCT LOWER(TRIM(l.reasoning_effort)) FROM proxy_request_logs l WHERE {}",
-            conditions.join(" AND ")
+            "SELECT LOWER(TRIM(l.reasoning_effort)) FROM proxy_request_logs l WHERE {}
+             UNION
+             SELECT r.reasoning_effort FROM usage_daily_rollups r WHERE {}",
+            conditions.join(" AND "),
+            rollup_conditions.join(" AND ")
         );
         let param_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
         let mut stmt = conn.prepare(&sql)?;
@@ -4220,6 +4238,7 @@ impl Database {
         let rollup_sql = format!(
             "INSERT INTO usage_daily_rollups (
                 date, app_type, provider_id, model, request_model, pricing_model,
+                reasoning_effort,
                 request_count, success_count, input_tokens, output_tokens,
                 cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens,
                 input_token_semantics, total_cost_usd, avg_latency_ms)
@@ -4227,6 +4246,7 @@ impl Database {
                 date(l.created_at, 'unixepoch', 'localtime'),
                 l.app_type, l.provider_id, l.model,
                 COALESCE(l.request_model, ''), COALESCE(l.pricing_model, ''),
+                COALESCE(LOWER(TRIM(l.reasoning_effort)), ''),
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300
                     THEN 1 ELSE 0 END), 0),
@@ -4242,8 +4262,10 @@ impl Database {
             WHERE {prune_set} AND {visibility}
             GROUP BY date(l.created_at, 'unixepoch', 'localtime'),
                 l.app_type, l.provider_id, l.model,
-                COALESCE(l.request_model, ''), COALESCE(l.pricing_model, '')
-            ON CONFLICT(date, app_type, provider_id, model, request_model, pricing_model) DO UPDATE SET
+                COALESCE(l.request_model, ''), COALESCE(l.pricing_model, ''),
+                COALESCE(LOWER(TRIM(l.reasoning_effort)), '')
+            ON CONFLICT(date, app_type, provider_id, model, request_model, pricing_model,
+                reasoning_effort) DO UPDATE SET
                 request_count = usage_daily_rollups.request_count + excluded.request_count,
                 success_count = usage_daily_rollups.success_count + excluded.success_count,
                 input_tokens = ({old_fresh}) + excluded.input_tokens,
@@ -8556,25 +8578,25 @@ mod tests {
     }
 
     #[test]
-    fn rollups_exist_in_range_follows_the_date_and_app_filters() -> Result<(), AppError> {
+    fn rollups_without_effort_in_range_follows_the_date_and_app_filters() -> Result<(), AppError> {
         let db = Database::memory()?;
         let conn = lock_conn!(db.conn);
         insert_rollup(&conn, "2026-01-10", "codex", "openai", "gpt-6", 1, 10, "1")?;
         let day = |d: u32| local_ts(2026, 1, d, 0, 0, 0);
-        assert!(rollups_exist_in_range(&conn, None, None, None)?);
-        assert!(rollups_exist_in_range(
+        assert!(rollups_without_effort_in_range(&conn, None, None, None)?);
+        assert!(rollups_without_effort_in_range(
             &conn,
             Some(day(1)),
             Some(day(20)),
             Some("codex")
         )?);
-        assert!(!rollups_exist_in_range(
+        assert!(!rollups_without_effort_in_range(
             &conn,
             Some(day(1)),
             Some(day(20)),
             Some("claude")
         )?);
-        assert!(!rollups_exist_in_range(
+        assert!(!rollups_without_effort_in_range(
             &conn,
             Some(day(11)),
             Some(day(20)),
@@ -8778,6 +8800,81 @@ mod tests {
             assert_eq!(speed.est_speed_output_tokens, 500);
             assert_eq!(speed.est_speed_duration_ms, 10000);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rollup_keeps_the_reasoning_effort() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let old_ts = local_ts(2026, 1, 10, 12, 0, 0);
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, effort) in [
+                ("a", Some("high")),
+                ("b", Some("high")),
+                ("c", Some("low")),
+                ("d", None),
+            ] {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                        total_cost_usd, latency_ms, status_code, created_at, reasoning_effort
+                     ) VALUES (?1, 'openai', 'codex', 'gpt-6', 100, 10, '1', 0, 200, ?2, ?3)",
+                    params![id, old_ts, effort],
+                )?;
+            }
+        }
+        assert_eq!(db.rollup_and_prune(30)?, 4);
+
+        let conn = lock_conn!(db.conn);
+        let mut efforts: Vec<(Option<String>, u64)> =
+            Database::model_effort_stats_impl(&conn, None, None, None, None, None, None, false)?
+                .into_iter()
+                .map(|row| (row.reasoning_effort, row.request_count))
+                .collect();
+        efforts.sort();
+        assert_eq!(
+            efforts,
+            vec![
+                (None, 1),
+                (Some("high".to_string()), 2),
+                (Some("low".to_string()), 1),
+            ]
+        );
+        // The effort filter reaches the rollups, also for a single day.
+        let day = (
+            Some(local_ts(2026, 1, 10, 0, 0, 0)),
+            Some(local_ts(2026, 1, 10, 23, 59, 59)),
+        );
+        for (start, end) in [(None, None), day] {
+            let high = Database::model_effort_stats_impl(
+                &conn,
+                start,
+                end,
+                None,
+                None,
+                None,
+                Some("HIGH"),
+                false,
+            )?;
+            assert_eq!(high.len(), 1);
+            assert_eq!(high[0].request_count, 2);
+        }
+        let trends = Database::daily_trends_with_effort_impl(
+            &conn,
+            day.0,
+            day.1,
+            None,
+            None,
+            None,
+            Some("high"),
+            false,
+        )?;
+        assert_eq!(trends.iter().map(|t| t.request_count).sum::<u64>(), 2);
+        assert_eq!(
+            Database::effort_options_on_conn(&conn, None, None, Some("codex"))?,
+            vec!["high", "low"]
+        );
         Ok(())
     }
 

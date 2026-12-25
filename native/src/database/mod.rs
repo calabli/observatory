@@ -245,6 +245,30 @@ impl Database {
                 "ALTER TABLE usage_daily_rollups ADD COLUMN cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        if !rollup_cols.iter().any(|c| c == "reasoning_effort") {
+            Self::migrate_rollups_reasoning_effort(conn)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the reasoning effort to the key of the daily rollups. SQLite cannot change a primary
+    /// key in place, so the table is rebuilt. The effort of existing rollups was never stored;
+    /// they get an empty one, which means "not recorded".
+    fn migrate_rollups_reasoning_effort(conn: &Connection) -> Result<(), AppError> {
+        const COLUMNS: &str = "date, app_type, provider_id, model, request_model, pricing_model,
+            request_count, success_count, input_tokens, output_tokens, cache_read_tokens,
+            cache_creation_tokens, cache_creation_1h_tokens, input_token_semantics,
+            total_cost_usd, avg_latency_ms";
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("ALTER TABLE usage_daily_rollups RENAME TO usage_daily_rollups_old;")?;
+        // Every statement of the schema is `IF NOT EXISTS`: this only creates the renamed table.
+        tx.execute_batch(include_str!("schema.sql"))?;
+        tx.execute_batch(&format!(
+            "INSERT INTO usage_daily_rollups ({COLUMNS})
+                 SELECT {COLUMNS} FROM usage_daily_rollups_old;
+             DROP TABLE usage_daily_rollups_old;"
+        ))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -542,6 +566,49 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file from before the rollups were keyed by effort is rebuilt once and keeps its rows.
+    #[test]
+    fn old_rollups_are_rebuilt_with_the_effort_in_the_key() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            let old_schema = include_str!("schema.sql")
+                .replace("reasoning_effort TEXT NOT NULL DEFAULT '',", "")
+                .replace("pricing_model, reasoning_effort)", "pricing_model)");
+            conn.execute_batch(&old_schema).unwrap();
+            conn.execute_batch(
+                "INSERT INTO usage_daily_rollups (date, app_type, provider_id, model,
+                    request_count, cache_creation_1h_tokens, total_cost_usd)
+                 VALUES ('2026-01-01', 'codex', 'openai', 'gpt-6', 5, 7, '1.5');",
+            )
+            .unwrap();
+        }
+        // Opening twice: the second time there is nothing left to migrate.
+        for _ in 0..2 {
+            let db = Database::open(&path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            let row: (i64, i64, String, String) = conn
+                .query_row(
+                    "SELECT request_count, cache_creation_1h_tokens, total_cost_usd, reasoning_effort
+                     FROM usage_daily_rollups WHERE model = 'gpt-6'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row, (5, 7, "1.5".into(), String::new()));
+        }
+        let db = Database::open(&path).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO usage_daily_rollups (date, app_type, provider_id, model, reasoning_effort)
+                 VALUES ('2026-01-01', 'codex', 'openai', 'gpt-6', 'high');",
+            )
+            .unwrap();
+    }
 
     /// An old file without auto-vacuum is switched once and its free pages are returned;
     /// afterwards pruning frees pages again and the incremental pass releases them.
